@@ -12,15 +12,20 @@
 3. **Backend: OpenSSL 3.5.x LTS**, vendored, static, on both targets. Native CMake links the vendored `libcrypto.a` (system libcrypto is 3.0.x, no PQ, and distro timelines for 3.5 are unreliable). Wasm staging bumps `/tmp/openssl-3.4.0` → `/tmp/openssl-3.5.0` (same no-asm emcc workflow). ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204) — both natively enabled in 3.5; no new third-party PQ dependency.
 4. **Trust model: unchanged in shape.** The protocol creator already holds the ABE master key. The protocol-seal ML-KEM secret key is held in the same creator trust domain and distributed to machines through the same envelope channel. Post-Shor blast radius: one leaked seal secret retroactively opens that protocol's dual-split artifacts — the *same* exposure the ABE master secret already carries. No new trusted role is introduced.
 5. **Per-protocol seal, not per-recipient:** content PQ halves wrap to the protocol's seal pubkey (one wrap per ciphertext, no recipient enumeration in the encrypt API). Machines decapsulate directly (end-to-end preserved, no re-encryption intermediary). Per-machine lineage keys remain a later tightening option.
+6. **Classical baseline upgraded to P-384** (spec review, 2026-12-03): the guidance in the motivating memo (RSA-3072-or-higher, P-384) exposes that CRABS's secp256k1 is off the NIST approved-curve list entirely, not merely at a lower strength. Phase 1 switches classical defaults (envelope ECDH + node identity ECDSA) to P-384; secp256k1 stays accepted via config masks for existing artifacts. RSA-3072 deliberately not implemented (lower tier; future config value if mandated).
 
 ## Configuration model
 
 All cryptography is selection-driven; nothing is hardcoded at call sites.
 
 ```c
-typedef enum { CRABS_ENVELOPE_ECIES_V3 = 0, CRABS_ENVELOPE_HYBRID_MLKEM_V4 = 1 } envelope_alg_t;
+typedef enum {
+    CRABS_ENVELOPE_ECIES_SECP256K1_V3 = 0,   /* legacy: today's exact format */
+    CRABS_ENVELOPE_ECIES_P384_V4      = 1,   /* new classical default */
+    CRABS_ENVELOPE_HYBRID_MLKEM_V4    = 2,   /* P-384 ECDH + ML-KEM-768 */
+} envelope_alg_t;
 typedef enum { CRABS_CONTENT_ABE_ONLY = 0, CRABS_CONTENT_DUAL_SPLIT_SEALED = 1 } content_alg_t;
-typedef enum { CRABS_SIG_ECDSA_SECP256K1 = 0, CRABS_SIG_MLDSA65 = 1 } sig_alg_t;
+typedef enum { CRABS_SIG_ECDSA_P384 = 0, CRABS_SIG_ECDSA_SECP256K1 = 1, CRABS_SIG_MLDSA65 = 2 } sig_alg_t;
 
 typedef struct {
     envelope_alg_t envelope_write;       /* algorithm for NEW envelopes */
@@ -32,30 +37,35 @@ typedef struct {
 } crypto_config_t;
 ```
 
-- **Write/accept split is the backwards-compatibility mechanism.** New artifacts use `*_write`; reads accept anything in `*_accept_mask`. Defaults: write = classic, accept = everything implemented. Upgrading the library changes no behavior; flipping to PQ is a per-protocol opt-in; a protocol may pin accept to classic-only to refuse PQ artifacts (or PQ-only when its fleet is converted).
+- **Classical baseline upgrade (per the guidance review): secp256k1 is non-compliant for every tier** (not on the NIST/CNSA approved-curve list). Phase 1 therefore *also* upgrades the classical layer: ECDH inside envelopes (classic ECIES and the hybrid's ECDH half) and node identity ECDSA default to **P-384** (192-bit tier, the level where RSA-3072 also sits in SP 800-57 terms). secp256k1 remains an accepted, selectable algorithm — every format carries the algorithm explicitly (see per-seam layouts), so pre-existing artifacts stay verifiable. Identity-key serialization becomes versioned (P-384 private = 48 B / compressed pub = 49 B; old keys deserialize and stay in the accept mask). Pre-release wire breaks are accepted where they land.
+- **Write/accept split is the backwards-compatibility mechanism.** New artifacts use `*_write`; reads accept anything in `*_accept_mask`. Defaults after this design: write = classical-P-384, accept = everything implemented. Flipping to PQ stays a per-protocol opt-in; a protocol may pin accept narrower to refuse classes of artifacts.
+- RSA-3072 is **not** implemented in phase 1: at 128-bit it is a *lower* tier than P-384 and satisfies only "RSA-mandated" policies; it remains a future config value if a compliance requirement appears.
 - Same shape as the existing `hlc.replay_policy` ordering config: **config is never serialized in-band**. Ciphertext/envelope headers carry algorithm/version tags; parses route on the tag, config only governs what is *permitted*.
 - Sig config maps onto the existing `sig_scheme.h` registry (scheme ID 0x09 = ML-DSA-65, the standardized Dilithium3 slot). Registry gains per-scheme `signature_size`; all call sites assuming `CRABS_SIG_SIZE` (64 B) become len-prefixed variable-length.
 - KDF and AEAD are configurable seams with one implemented value each for now: HKDF-SHA-256 and AES-256-GCM.
 - Bindings reach C capability parity (JS↔C parity goal): N-API options gain the crypto-config fields (`Node.create(id, { crypto: ... })`); wasm gains config setters. Config is caller-owned, never serialized.
 
-## Seam 1 — Hybrid key envelope (v3 → v4)
+## Seam 1 — Key envelopes (v3 stays; v4 becomes the unified 0x04 format)
 
-Classic v3 (ECIES: secp256k1 ECDH + AES-256-GCM wrapping the serialized ABE user key) is unchanged and remains default. v4:
+Legacy v3 (ECIES: secp256k1 ECDH + AES-256-GCM wrapping the serialized ABE user key, `format_version 0x03`) is byte-identical and stays in the default accept mask. All *new* envelopes — classic P-384 and hybrid alike — share one self-describing format:
 
 ```
 format_version 0x04
 | header identical to v3 (user_id, state_version, attributes_hash, issued_at, expires_at)
-| enc_alg byte            (0x00 ECIES, 0x01 hybrid)
-| pk_kem_recipient id     (32 B, assigned at registration; binds the wrap to that PQ key)
-| encap: ML-KEM-768 ciphertext blob (1,088 B fixed)
-| sk_abe: AES-256-GCM sealed under ks = HKDF(ECDH_ss ‖ kem_ss)   (len + bytes)
-| envelope signature (now len-prefixed, scheme-specific)
+| enc_alg byte            (0x00 ECIES secp256k1, 0x01 ECIES P-384, 0x02 hybrid: P-384 ECDH + ML-KEM-768)
+| recipient key id (32 B, assigned at registration; hybrid mode: binds the wrap to
+                   that PQ key; ECIES modes: binds to the registered classical key)
+| encap: ML-KEM-768 ciphertext blob (1,088 B fixed; hybrid mode only — absent byte-length 0)
+| sk_abe: AES-256-GCM sealed under ks = HKDF(effort secrets ‖ kem_ss where applicable, len + bytes)
+| envelope signature (len-prefixed, scheme-specific per sig scheme)
 ```
 
-- `CRABS_KEY_ENVELOPE_MAX_SIZE` 8192 → 16384. The fixed ceiling must absorb the +1,122 B hybrid wrap **and** a PQ-signed envelope (an ML-DSA-65 envelope signature adds ~3,245 B over the 64 B ECDSA field), so the ceiling is raised generously rather than tuned to one scheme.
-- Recipient registration gains an optional ML-KEM-768 pubkey (1,184 B). Envelope creation with v4 config and a recipient lacking a registered PQ key fails with `CRABS_ERR_RECIPIENT_UNREGISTERED` — never a silent v3 fallback.
-- v2 (cleartext sk_abe) stays hard-rejected; v3 stays in the default accept mask.
-- Decryption: recipient's ECDSA/ECDH private key + ML-KEM secret both required. ECDH and ML-KEM decapsulation both feed HKDF; either layer alone yields no secret material.
+- `enc_alg`/`recipient key id` make every read route without trusting config; the accept mask only permits or refuses.
+- `CRABS_KEY_ENVELOPE_MAX_SIZE` 8192 → 16384. The fixed ceiling must absorb the +1.1 KB hybrid wrap, a PQ-signed envelope (an ML-DSA-65 envelope signature adds ~3,245 B over the 64 B ECDSA field), and P-384 identity sizes (49 B pk), so the ceiling is raised generously rather than tuned to one scheme.
+- Recipient registration gains an optional ML-KEM-768 pubkey (1,184 B). Envelope creation in *hybrid* mode with a recipient lacking a registered PQ key fails with `CRABS_ERR_RECIPIENT_UNREGISTERED` — never a silent downgrade to a classical-only mode.
+- v2 (cleartext sk_abe) stays hard-rejected for every mode; modes route via `enc_alg` with no fallback between them.
+- New classical default (`enc_alg 0x01`, P-384 ECIES) uses the identical ECIES construction with P-384 keys: shared secret = ECDH(P-384), HKDF-SHA-256, AES-256-GCM. Node identity keypairs mint under P-384 from phase 1 onward; pre-existing secp256k1 identities deserialize, verify, and stay in the accept mask.
+- Hybrid decryption: recipient's P-384 private key + ML-KEM secret both required. ECDH and ML-KEM decapsulation both feed HKDF; either layer alone yields no secret material.
 
 ## Seam 2 — Dual-split content sealing (`crypto_content_seal` / `crypto_content_open`)
 
@@ -87,8 +97,8 @@ magic(4) | ver(1) | policy (var, len-prefixed)
 
 ## Seam 3 — ML-DSA-65 signatures (registry slot 0x09)
 
-- New `sig_scheme` vtable implementation backed by OpenSSL 3.5 EVP; `is_post_quantum = true`.
-- Sizes: sig 3,309 B, pk 1,952 B, sk 4,032 B. Every call site that assumes 64-byte signatures (envelope signature field, op signing, wasm exports) becomes len-prefixed.
+- New `sig_scheme` vtable implementations backed by OpenSSL 3.5 EVP: **ECDSA-P384** (new classical default; DER signatures ~103 B, compressed pk 49 B) and **ML-DSA-65** (`is_post_quantum = true`).
+- Sizes: ML-DSA-65 sig 3,309 B, pk 1,952 B, sk 4,032 B; P-384 pk 49 B, sig ~103 B. Every call site that assumes 64-byte signatures or a single fixed key length (envelope signature field, op signing, wasm exports) becomes len-prefixed with per-scheme `signature_size`.
 - Opt-in via `sig_write`; acceptance via `sig_accept_mask`. Default remains ECDSA secp256k1.
 
 ## Build integration
@@ -101,13 +111,14 @@ magic(4) | ver(1) | policy (var, len-prefixed)
 
 ## Error handling
 
-- New typed errors: `CRABS_ERR_PQ_KEM_SETUP` (malformed seal/recipient pubkey), `CRABS_ERR_ALG_DISABLED` (accept-mask refuses the tagged algorithm), `CRABS_ERR_RECIPIENT_UNREGISTERED` (v4 config, no PQ key registered). Decapsulation failure ≡ AEAD tag failure → `CRABS_ERR_UNAUTHORIZED` family; callers can never distinguish which half failed.
+- New typed errors: `CRABS_ERR_PQ_KEM_SETUP` (malformed seal/recipient pubkey), `CRABS_ERR_ALG_DISABLED` (accept-mask refuses the tagged algorithm), `CRABS_ERR_RECIPIENT_UNREGISTERED` (hybrid-mode envelope, no PQ key registered). Decapsulation failure ≡ AEAD tag failure → `CRABS_ERR_UNAUTHORIZED` family; callers can never distinguish which half failed.
 - Fail closed on ambiguity: a v4-tagged envelope with a wrong-length KEM blob rejects at parse; no fallback to weaker formats.
 - Zeroization: all secret intermediates (`ss`, `K_abe`, `K_pq`, `K`, ML-DSA secret keys) are `OPENSSL_cleanse`d; destroy functions NULL-tolerant per key patterns.
 
 ## Testing
 
-- **Unit (C):** round trips per seam (envelope v4, dual-split, ML-DSA), accept-mask rejection both directions, fail-closed corpus (truncated KEM blobs, wrong-length sigs, v2 cleartext still rejected), zeroization checks under ASan/valgrind.
+- **Unit (C):** round trips per seam (P-384 ECIES envelope, hybrid v4, dual-split, P-384 op signing, ML-DSA), accept-mask rejection in every direction (legacy secp256k1 accepted, narrower pins refuse newer modes), fail-closed corpus (truncated KEM blobs, wrong-length sigs, wrong-length keys, v2 cleartext still rejected), zeroization checks under ASan/valgrind.
+- **Legacy compat:** existing serialized identities, v3 envelopes, and secp256k1-signed ops verify under the default config after the P-384 switch (identity deserialization is versioned); explicit test that old master/user key images load unchanged.
 - **Interop KATs:** known-answer vectors for ML-KEM/ML-DSA generated once against OpenSSL's CLI to prove API usage matches the reference implementation.
 - **Bindings:** wasm + node suites cover every new export (parity goal); run after artifact recopy.
 - **Property:** extend the stress+property harness with dual-split round trips over random policies/seal lineages (encrypt→decrypt identity).
