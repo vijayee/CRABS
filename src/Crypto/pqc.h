@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "../CRABS/crabs.h"
 
 // ML-KEM-768 (FIPS 203) wire sizes.
@@ -26,6 +27,7 @@
 #define CRABS_P384_SK_SIZE  48
 #define CRABS_P384_PK_SIZE  49   // compressed form
 #define CRABS_P384_SIG_SIZE 96   // raw r||s
+#define CRABS_P384_ECDH_SIZE 48
 
 // RFC 5869 HKDF extract-then-expand (SHA-256). salt may be NULL with
 // salt_len 0 (zero salt per RFC); out_len max 255*32.
@@ -33,6 +35,26 @@ crabs_error_e crypto_hkdf_sha256(const uint8_t* ikm, size_t ikm_len,
                                  const uint8_t* salt, size_t salt_len,
                                  const uint8_t* info, size_t info_len,
                                  uint8_t* out, size_t out_len);
+
+// P-384 classical baseline (EC keypair / ECDH / ECDSA), the NIST curve
+// counterpart to the secp256k1 helpers in crypto.h.
+
+crabs_error_e crypto_p384_keypair(uint8_t pk[CRABS_P384_PK_SIZE],
+                                  uint8_t sk[CRABS_P384_SK_SIZE]);
+// ECDH(P-384): 48-byte shared secret from our sk and their compressed pk.
+// Invalid/off-curve peer keys fail cleanly (N-3 audit discipline mirrors
+// src/Crypto/crypto.c's crypto_ecdsa_validate_public_key).
+crabs_error_e crypto_p384_ecdh(const uint8_t sk[CRABS_P384_SK_SIZE],
+                               const uint8_t peer_pk[CRABS_P384_PK_SIZE],
+                               uint8_t out[CRABS_P384_ECDH_SIZE]);
+// SHA-384-digested ECDSA over P-384, raw r||s (48+48 = CRABS_P384_SIG_SIZE),
+// low-S normalization on sign and fail-closed enforced-low-S on verify.
+crabs_error_e crypto_p384_sign(const uint8_t sk[CRABS_P384_SK_SIZE],
+                               const uint8_t* message, size_t message_len,
+                               uint8_t sig[CRABS_P384_SIG_SIZE]);
+bool crypto_p384_verify(const uint8_t pk[CRABS_P384_PK_SIZE],
+                        const uint8_t* message, size_t message_len,
+                        const uint8_t sig[CRABS_P384_SIG_SIZE]);
 
 crabs_error_e crypto_mlkem768_keypair(uint8_t pk[CRABS_MLKEM768_PK_SIZE],
                                       uint8_t sk[CRABS_MLKEM768_SK_SIZE]);

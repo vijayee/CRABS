@@ -1,5 +1,7 @@
 //
-// PQC primitives — OpenSSL 3.5 EVP-based FIPS 203/204 wrappers.
+// PQC primitives — OpenSSL 3.5 EVP-based FIPS 203/204 wrappers — plus the
+// P-384 classical baseline (EC keypair / ECDH / raw ECDSA), whose deprecated
+// EC_KEY plumbing mirrors the secp256k1 discipline in crypto.c.
 //
 #include "pqc.h"
 #include "../Util/allocator.h"
@@ -8,6 +10,9 @@
 #include <openssl/core_names.h>
 #include <openssl/obj_mac.h>
 #include <openssl/crypto.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/sha.h>
 #include <string.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -128,4 +133,276 @@ crabs_error_e crypto_hkdf_sha256(const uint8_t* ikm, size_t ikm_len,
   }
   EVP_PKEY_CTX_free(ctx);
   return rc;
+}
+
+// ============================================================
+// P-384 classical baseline
+// ============================================================
+
+#define CRABS_P384_ORDER_BYTES 48
+
+// Build an EC_KEY over secp384r1 from a fixed-width big-endian private
+// scalar. Rejects zero and anything >= the group order; derives the public
+// point so sign/verify output is self-consistent.
+static EC_KEY* _p384_eckey_from_sk(const uint8_t sk[CRABS_P384_SK_SIZE]) {
+  EC_KEY* eckey = EC_KEY_new_by_curve_name(NID_secp384r1);
+  if (!eckey) return NULL;
+  BIGNUM* priv = BN_bin2bn(sk, CRABS_P384_SK_SIZE, NULL);
+  if (!priv || BN_is_zero(priv)) {
+    BN_clear_free(priv);
+    EC_KEY_free(eckey);
+    return NULL;
+  }
+  const EC_GROUP* group = EC_KEY_get0_group(eckey);
+  BIGNUM* order = BN_new();
+  if (!order || !group || EC_GROUP_get_order(group, order, NULL) != 1 ||
+      BN_cmp(priv, order) >= 0) {
+    BN_free(order);
+    BN_clear_free(priv);
+    EC_KEY_free(eckey);
+    return NULL;
+  }
+  BN_free(order);
+  if (EC_KEY_set_private_key(eckey, priv) != 1) {
+    BN_clear_free(priv);
+    EC_KEY_free(eckey);
+    return NULL;
+  }
+  EC_POINT* point = EC_POINT_new(group);
+  if (!point ||
+      EC_POINT_mul(group, point, priv, NULL, NULL, NULL) != 1 ||
+      EC_KEY_set_public_key(eckey, point) != 1) {
+    EC_POINT_free(point);
+    BN_clear_free(priv);
+    EC_KEY_free(eckey);
+    return NULL;
+  }
+  EC_POINT_free(point);
+  BN_clear_free(priv);
+  return eckey;
+}
+
+// Build an EC_KEY over secp384r1 from a compressed public key. Membership is
+// re-checked by callers (N-3 discipline: never trust decode success alone).
+static EC_KEY* _p384_eckey_from_pk(const uint8_t pk[CRABS_P384_PK_SIZE]) {
+  EC_KEY* eckey = EC_KEY_new_by_curve_name(NID_secp384r1);
+  if (!eckey) return NULL;
+  const unsigned char* cursor = pk;
+  if (o2i_ECPublicKey(&eckey, &cursor, CRABS_P384_PK_SIZE) == NULL) {
+    EC_KEY_free(eckey);
+    return NULL;
+  }
+  return eckey;
+}
+
+crabs_error_e crypto_p384_keypair(uint8_t pk[CRABS_P384_PK_SIZE],
+                                  uint8_t sk[CRABS_P384_SK_SIZE]) {
+  if (!pk || !sk) return CRABS_ERR_INVALID_PARAM;
+  EC_KEY* eckey = EC_KEY_new_by_curve_name(NID_secp384r1);
+  if (!eckey || EC_KEY_generate_key(eckey) != 1) {
+    EC_KEY_free(eckey);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  const BIGNUM* priv = EC_KEY_get0_private_key(eckey);
+  if (!priv || BN_num_bytes(priv) > CRABS_P384_SK_SIZE ||
+      BN_bn2binpad(priv, sk, CRABS_P384_SK_SIZE) != CRABS_P384_SK_SIZE) {
+    OPENSSL_cleanse(sk, CRABS_P384_SK_SIZE);
+    EC_KEY_free(eckey);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  size_t written = EC_POINT_point2oct(
+    EC_KEY_get0_group(eckey), EC_KEY_get0_public_key(eckey),
+    POINT_CONVERSION_COMPRESSED, pk, CRABS_P384_PK_SIZE, NULL);
+  EC_KEY_free(eckey);
+  if (written != CRABS_P384_PK_SIZE) {
+    OPENSSL_cleanse(sk, CRABS_P384_SK_SIZE);
+    OPENSSL_cleanse(pk, CRABS_P384_PK_SIZE);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  return CRABS_SUCCESS;
+}
+
+crabs_error_e crypto_p384_ecdh(const uint8_t sk[CRABS_P384_SK_SIZE],
+                               const uint8_t peer_pk[CRABS_P384_PK_SIZE],
+                               uint8_t out[CRABS_P384_ECDH_SIZE]) {
+  if (!sk || !peer_pk || !out) return CRABS_ERR_INVALID_PARAM;
+  EC_KEY* mine = _p384_eckey_from_sk(sk);
+  if (!mine) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  EC_KEY* theirs = _p384_eckey_from_pk(peer_pk);
+  if (!theirs) {
+    EC_KEY_free(mine);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  const EC_POINT* peer_point = EC_KEY_get0_public_key(theirs);
+  const EC_GROUP* group = EC_KEY_get0_group(theirs);
+  // N-3 discipline: reject the point at infinity (predictable zero secret)
+  // and any point off the curve before feeding ECDH.
+  if (!peer_point || !group || EC_POINT_is_at_infinity(group, peer_point) ||
+      EC_POINT_is_on_curve(group, peer_point, NULL) != 1) {
+    EC_KEY_free(mine);
+    EC_KEY_free(theirs);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  int written = ECDH_compute_key(out, CRABS_P384_ECDH_SIZE, peer_point, mine, NULL);
+  EC_KEY_free(mine);
+  EC_KEY_free(theirs);
+  if (written == CRABS_P384_ECDH_SIZE) {
+    return CRABS_SUCCESS;
+  }
+  // A short/partial derive may have already written into out — cleanse it.
+  OPENSSL_cleanse(out, CRABS_P384_ECDH_SIZE);
+  return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+}
+
+crabs_error_e crypto_p384_sign(const uint8_t sk[CRABS_P384_SK_SIZE],
+                               const uint8_t* message, size_t message_len,
+                               uint8_t sig[CRABS_P384_SIG_SIZE]) {
+  if (!sk || !message || !sig) return CRABS_ERR_INVALID_PARAM;
+  uint8_t digest[CRABS_P384_ORDER_BYTES];
+  if (SHA384(message, message_len, digest) != digest) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  EC_KEY* eckey = _p384_eckey_from_sk(sk);
+  if (!eckey) {
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  ECDSA_SIG* ec_sig = ECDSA_do_sign(digest, CRABS_P384_ORDER_BYTES, eckey);
+  EC_KEY_free(eckey);
+  OPENSSL_cleanse(digest, sizeof(digest));
+  if (!ec_sig) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  const BIGNUM* sig_r = NULL;
+  const BIGNUM* sig_s = NULL;
+  ECDSA_SIG_get0(ec_sig, &sig_r, &sig_s);
+
+  // Low-S normalization (BIP-62): if s > order/2, replace s with order - s,
+  // eliminating signature malleability (same discipline as crypto.c). A
+  // failed check/normalization is a hard error, not a high-S fallback — the
+  // result must be verifiable under our own enforced-low-S verify.
+  BIGNUM* s_out = NULL;
+  crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  EC_GROUP* group = EC_GROUP_new_by_curve_name(NID_secp384r1);
+  BIGNUM* order = BN_new();
+  BIGNUM* half = BN_new();
+  if (!group || !order || !half || EC_GROUP_get_order(group, order, NULL) != 1) {
+    goto sign_cleanup;
+  }
+  if (BN_rshift1(half, order) != 1 || BN_cmp(sig_s, half) > 0) {
+    s_out = BN_new();
+    if (!s_out || BN_sub(s_out, order, sig_s) != 1) {
+      goto sign_cleanup;
+    }
+  } else {
+    s_out = BN_dup(sig_s);
+    if (!s_out) {
+      goto sign_cleanup;
+    }
+  }
+  if (BN_bn2binpad(sig_r, sig, CRABS_P384_ORDER_BYTES) != CRABS_P384_ORDER_BYTES ||
+      BN_bn2binpad(s_out, sig + CRABS_P384_ORDER_BYTES, CRABS_P384_ORDER_BYTES)
+          != CRABS_P384_ORDER_BYTES) {
+    goto sign_cleanup;
+  }
+  rc = CRABS_SUCCESS;
+
+sign_cleanup:
+  BN_free(order);
+  BN_free(half);
+  EC_GROUP_free(group);
+  BN_free(s_out);
+  ECDSA_SIG_free(ec_sig);
+  if (rc != CRABS_SUCCESS) {
+    OPENSSL_cleanse(sig, CRABS_P384_SIG_SIZE);
+  }
+  return rc;
+}
+
+bool crypto_p384_verify(const uint8_t pk[CRABS_P384_PK_SIZE],
+                        const uint8_t* message, size_t message_len,
+                        const uint8_t sig[CRABS_P384_SIG_SIZE]) {
+  if (!pk || !message || !sig) return false;
+  uint8_t digest[CRABS_P384_ORDER_BYTES];
+  if (SHA384(message, message_len, digest) != digest) {
+    return false;
+  }
+  bool verified = false;
+  EC_KEY* eckey = _p384_eckey_from_pk(pk);
+  if (!eckey) {
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return false;
+  }
+  const EC_POINT* peer_point = EC_KEY_get0_public_key(eckey);
+  const EC_GROUP* group = EC_KEY_get0_group(eckey);
+  // N-3 discipline: a well-formed prefix byte does not guarantee a valid
+  // point — verify membership explicitly.
+  if (!peer_point || !group || EC_POINT_is_at_infinity(group, peer_point) ||
+      EC_POINT_is_on_curve(group, peer_point, NULL) != 1) {
+    EC_KEY_free(eckey);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return false;
+  }
+
+  // Enforce low-S (BIP-62) BEFORE the verify trial: reject high-S signatures
+  // to prevent malleability. Fail closed on allocation failure — inability to
+  // check must not silently let a high-S signature through (mirrors the
+  // high-S check in crypto.c's _ecdsa_verify_prepared_digest).
+  {
+    EC_GROUP* order_group = EC_GROUP_new_by_curve_name(NID_secp384r1);
+    bool low_s_checked = false;
+    bool high_s = false;
+    if (order_group) {
+      BIGNUM* order = BN_new();
+      BIGNUM* half = BN_new();
+      BIGNUM* sig_s = BN_bin2bn(sig + CRABS_P384_ORDER_BYTES,
+                                CRABS_P384_ORDER_BYTES, NULL);
+      if (order && half && sig_s &&
+          EC_GROUP_get_order(order_group, order, NULL) == 1 &&
+          BN_rshift1(half, order) == 1) {
+        high_s = (BN_cmp(sig_s, half) > 0);
+        low_s_checked = true;
+      }
+      BN_free(order);
+      BN_free(half);
+      BN_free(sig_s);
+      EC_GROUP_free(order_group);
+    }
+    if (!low_s_checked || high_s) {
+      EC_KEY_free(eckey);
+      OPENSSL_cleanse(digest, sizeof(digest));
+      return false;
+    }
+  }
+
+  // Rebuild the ECDSA_SIG from the raw r||s halves. ECDSA_SIG_set0 takes
+  // ownership of the BIGNUMs only on success — on failure it returns 0 and
+  // ownership stays with the caller, so set0 failure frees them here.
+  BIGNUM* sig_r = BN_bin2bn(sig, CRABS_P384_ORDER_BYTES, NULL);
+  BIGNUM* sig_s = BN_bin2bn(sig + CRABS_P384_ORDER_BYTES,
+                            CRABS_P384_ORDER_BYTES, NULL);
+  if (!sig_r || !sig_s) {
+    BN_free(sig_r);
+    BN_free(sig_s);
+    EC_KEY_free(eckey);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return false;
+  }
+  ECDSA_SIG* ec_sig = ECDSA_SIG_new();
+  if (!ec_sig || ECDSA_SIG_set0(ec_sig, sig_r, sig_s) != 1) {
+    // Either there is no signature object to hand the BIGNUMs to, or set0
+    // failed and left ownership with the caller — free them here so neither
+    // branch leaks or double-frees.
+    BN_free(sig_r);
+    BN_free(sig_s);
+    ECDSA_SIG_free(ec_sig);
+    EC_KEY_free(eckey);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return false;
+  }
+  verified = (ECDSA_do_verify(digest, CRABS_P384_ORDER_BYTES, ec_sig, eckey) == 1);
+  ECDSA_SIG_free(ec_sig);
+  EC_KEY_free(eckey);
+  OPENSSL_cleanse(digest, sizeof(digest));
+  return verified;
 }

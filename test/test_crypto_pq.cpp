@@ -89,3 +89,108 @@ TEST(CryptoPq, HkdfNullSaltZeroInfo) {
     0x3c,0x73,0x8d,0x2d};
   ASSERT_EQ(0, memcmp(out, expected_okm, sizeof(out)));
 }
+
+// ============================================================
+// P-384 classical baseline (keypair / ECDH / raw ECDSA)
+// ============================================================
+
+TEST(CryptoPq384, KeypairProducesCompressedPublicKey) {
+  uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+  ASSERT_TRUE(pk[0] == 0x02 || pk[0] == 0x03);
+  ASSERT_TRUE((sk[0] | sk[1]) != 0);
+}
+
+TEST(CryptoPq384, EcdhAgreesBothDirections) {
+  uint8_t pk_a[CRABS_P384_PK_SIZE], sk_a[CRABS_P384_SK_SIZE];
+  uint8_t pk_b[CRABS_P384_PK_SIZE], sk_b[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk_a, sk_a));
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk_b, sk_b));
+  uint8_t secret_ab[CRABS_P384_ECDH_SIZE], secret_ba[CRABS_P384_ECDH_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_ecdh(sk_a, pk_b, secret_ab));
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_ecdh(sk_b, pk_a, secret_ba));
+  ASSERT_EQ(0, memcmp(secret_ab, secret_ba, CRABS_P384_ECDH_SIZE));
+}
+
+TEST(CryptoPq384, EcdhRejectsInvalidPeerKey) {
+  uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+  uint8_t garbage[CRABS_P384_PK_SIZE];
+  memset(garbage, 0x04, sizeof(garbage));   // invalid prefix byte + non-point X
+  uint8_t secret[CRABS_P384_ECDH_SIZE];
+  ASSERT_NE(CRABS_SUCCESS, crypto_p384_ecdh(sk, garbage, secret));
+}
+
+TEST(CryptoPq384, SignVerifyRoundTripAndRejection) {
+  uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+  const uint8_t message[] = "p384 roundtrip";
+  uint8_t sig[CRABS_P384_SIG_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_p384_sign(sk, message, sizeof(message) - 1, sig));
+  ASSERT_TRUE(crypto_p384_verify(pk, message, sizeof(message) - 1, sig));
+  ASSERT_FALSE(crypto_p384_verify(pk, (const uint8_t*)"tampered", 8, sig));
+  uint8_t damaged[CRABS_P384_SIG_SIZE];
+  memcpy(damaged, sig, sizeof(damaged));
+  damaged[10] ^= 0x01;
+  ASSERT_FALSE(crypto_p384_verify(pk, message, sizeof(message) - 1, damaged));
+}
+
+// Low-S discipline (BIP-62): every emitted signature must satisfy
+// s <= order/2. half-order's leading byte is 0x7f (rest 0xff), so low-S
+// exactly corresponds to s[0] <= 0x7f.
+TEST(CryptoPq384, SignEmitsLowS) {
+  for (int attempt_count = 0; attempt_count < 32; ++attempt_count) {
+    uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+    ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+    const uint8_t message[] = "low-s probe";
+    uint8_t sig[CRABS_P384_SIG_SIZE];
+    ASSERT_EQ(CRABS_SUCCESS, crypto_p384_sign(sk, message, sizeof(message) - 1, sig));
+    ASSERT_TRUE(sig[48] <= 0x7f);
+  }
+}
+
+// (r, n-s) is mathematically valid ECDSA but must be rejected by the
+// fail-closed low-S precheck on verify.
+TEST(CryptoPq384, VerifyRejectsHighS) {
+  // P-384 group order, big-endian.
+  static const uint8_t order[48] = {
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xc7,0x63,0x4d,0x81,0xf4,0x37,0x2d,0xdf,0x58,0x1a,0x0d,0xb2,
+    0x48,0xb0,0xa7,0x7a,0xec,0xec,0x19,0x6a,0xcc,0xc5,0x29,0x73};
+  uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+  const uint8_t message[] = "high-s probe";
+  uint8_t sig[CRABS_P384_SIG_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_sign(sk, message, sizeof(message) - 1, sig));
+  uint8_t s[48];
+  memcpy(s, sig + 48, 48);
+  // s_high = order - s (unsigned big-endian subtract with borrow).
+  unsigned borrow_count = 0;
+  for (int byte_index = 47; byte_index >= 0; --byte_index) {
+    unsigned diff = (unsigned)order[byte_index] - (unsigned)s[byte_index] - borrow_count;
+    s[byte_index] = (uint8_t)(diff & 0xff);
+    borrow_count = (diff >> 8) & 0x01;
+  }
+  uint8_t high_s_sig[CRABS_P384_SIG_SIZE];
+  memcpy(high_s_sig, sig, 48);
+  memcpy(high_s_sig + 48, s, 48);
+  ASSERT_FALSE(crypto_p384_verify(pk, message, sizeof(message) - 1, high_s_sig));
+}
+
+// Degenerate scalars (all-zero sk) must fail cleanly, not produce keys or
+// secrets derived from them.
+TEST(CryptoPq384, ZeroSecretKeyRejected) {
+  uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+  uint8_t zero_sk[CRABS_P384_SK_SIZE] = {0};
+  uint8_t sig[CRABS_P384_SIG_SIZE];
+  const uint8_t message[] = "zero sk";
+  ASSERT_NE(CRABS_SUCCESS,
+            crypto_p384_sign(zero_sk, message, sizeof(message) - 1, sig));
+  uint8_t peer_pk[CRABS_P384_PK_SIZE], peer_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(peer_pk, peer_sk));
+  uint8_t secret[CRABS_P384_ECDH_SIZE];
+  ASSERT_NE(CRABS_SUCCESS, crypto_p384_ecdh(zero_sk, peer_pk, secret));
+}
