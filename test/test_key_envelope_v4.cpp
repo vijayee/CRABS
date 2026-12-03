@@ -266,6 +266,185 @@ TEST(EnvelopeV4, DeserializeV4RefusesCraftedWireEndingAfterSkAbe) {
   }
 }
 
+//
+// enc_alg / kem-capsule coherency pin. The frozen v4 layout puts the
+// kem_ct_len u32 (little-endian) after the fixed header:
+//   format_version(1) | enc_alg(1) | user_id(CRABS_MAX_USER_ID) |
+//   state_version(8) | attributes_hash(CRABS_HASH_SIZE) | issued_at(8) |
+//   expires_at(8) | recipient_key_id(CRABS_ENVELOPE_RECIPIENT_ID_SIZE)
+// Each test below starts from a REAL serialized envelope (never a hand-built
+// wire), checks the read-back field to prove the offset matches the layout,
+// patches the bytes, and expects a parse refusal.
+//
+static size_t v4_kem_ct_len_offset(void) {
+  return 1 /* format_version */ + 1 /* enc_alg */ +
+         CRABS_MAX_USER_ID /* user_id */ + 8 /* state_version */ +
+         CRABS_HASH_SIZE /* attributes_hash */ + 8 /* issued_at */ +
+         8 /* expires_at */ +
+         CRABS_ENVELOPE_RECIPIENT_ID_SIZE /* recipient_key_id */;
+}
+
+static uint32_t read_u32_le(const uint8_t* buf, size_t offset) {
+  uint32_t value = 0;
+  for (int byte_index = 0; byte_index < 4; byte_index++) {
+    value |= ((uint32_t)buf[offset + byte_index]) << (byte_index * 8);
+  }
+  return value;
+}
+
+static void write_u32_le(uint8_t* buf, size_t offset, uint32_t value) {
+  for (int byte_index = 0; byte_index < 4; byte_index++) {
+    buf[offset + byte_index] =
+        (uint8_t)((value >> (byte_index * 8)) & 0xFFu);
+  }
+}
+
+TEST(EnvelopeV4, DeserializeV4RefusesCapsuleOnEciesEnvelope) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t node_sk[CRABS_P384_SK_SIZE], node_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(node_pk, node_sk);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = node_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1, 2, 3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, node_sk, sizeof(node_sk), &recipient, recipient_id,
+      "alice", "role:admin", 7, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t wire_len =
+      crypto_key_envelope_serialize_v4(env, wire.data(), wire.size());
+  ASSERT_GT(wire_len, 0U);
+  crypto_key_envelope_destroy(env);
+
+  // The ECIES modes must carry NO kem capsule: the read-back field is 0.
+  const size_t kem_ct_len_offset = v4_kem_ct_len_offset();
+  ASSERT_EQ(0u, read_u32_le(wire.data(), kem_ct_len_offset));
+
+  // Claim a capsule by patching kem_ct_len to the ML-KEM-768 size while the
+  // enc_alg byte still says P-384 ECIES — the capsule contradicts the
+  // classical-only algorithm, so the parse must refuse.
+  write_u32_le(wire.data(), kem_ct_len_offset, CRABS_MLKEM768_CT_SIZE);
+  EXPECT_EQ(nullptr,
+            crypto_key_envelope_deserialize_v4(wire.data(), wire_len));
+
+  // ANY nonzero capsule length is likewise a contradiction for ECIES.
+  write_u32_le(wire.data(), kem_ct_len_offset, 1);
+  EXPECT_EQ(nullptr,
+            crypto_key_envelope_deserialize_v4(wire.data(), wire_len));
+
+  // Restoring the honest 0 parses again — the refusals above come only from
+  // the coherency rule, not collateral damage from the patching.
+  write_u32_le(wire.data(), kem_ct_len_offset, 0);
+  key_envelope_t* loaded =
+      crypto_key_envelope_deserialize_v4(wire.data(), wire_len);
+  ASSERT_NE(nullptr, loaded);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_P384_ECIES, loaded->enc_alg);
+  crypto_key_envelope_destroy(loaded);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, DeserializeV4RefusesHybridWithoutCapsule) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_sk[CRABS_MLKEM768_SK_SIZE], kem_pk[CRABS_MLKEM768_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {4, 5, 6};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &recipient, recipient_id,
+      "alice", "role:admin", 8, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t wire_len =
+      crypto_key_envelope_serialize_v4(env, wire.data(), wire.size());
+  ASSERT_GT(wire_len, 0U);
+  crypto_key_envelope_destroy(env);
+
+  // The hybrid mode must carry an ML-KEM capsule: the read-back field is
+  // exactly CRABS_MLKEM768_CT_SIZE.
+  const size_t kem_ct_len_offset = v4_kem_ct_len_offset();
+  ASSERT_EQ(CRABS_MLKEM768_CT_SIZE,
+            read_u32_le(wire.data(), kem_ct_len_offset));
+
+  // Zero out kem_ct_len while enc_alg still says hybrid. The buffer is now
+  // 1088 bytes longer than the mutated header describes, but that is exactly
+  // the coherency violation under test: the capsule-length check runs before
+  // any downstream field math, so the parse must refuse outright.
+  write_u32_le(wire.data(), kem_ct_len_offset, 0);
+  EXPECT_EQ(nullptr,
+            crypto_key_envelope_deserialize_v4(wire.data(), wire_len));
+  // Even at the length the mutated header would describe (one capsule
+  // shorter) the hybrid-without-capsule inconsistency is refused first.
+  EXPECT_EQ(nullptr, crypto_key_envelope_deserialize_v4(
+                         wire.data(), wire_len - CRABS_MLKEM768_CT_SIZE));
+
+  // Restoring the honest capsule length parses again.
+  write_u32_le(wire.data(), kem_ct_len_offset, CRABS_MLKEM768_CT_SIZE);
+  key_envelope_t* loaded =
+      crypto_key_envelope_deserialize_v4(wire.data(), wire_len);
+  ASSERT_NE(nullptr, loaded);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_HYBRID_MLKEM, loaded->enc_alg);
+  ASSERT_EQ(CRABS_MLKEM768_CT_SIZE, loaded->kem_ct_len);
+  crypto_key_envelope_destroy(loaded);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, DeserializeV4RefusesUnknownEncAlg) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t node_sk[CRABS_P384_SK_SIZE], node_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(node_pk, node_sk);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = node_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1, 2, 3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, node_sk, sizeof(node_sk), &recipient, recipient_id,
+      "alice", "role:admin", 7, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t wire_len =
+      crypto_key_envelope_serialize_v4(env, wire.data(), wire.size());
+  ASSERT_GT(wire_len, 0U);
+  crypto_key_envelope_destroy(env);
+
+  // enc_alg is the byte right after format_version; an algorithm outside the
+  // accepted set must be refused no matter what the rest of the wire says.
+  const size_t enc_alg_offset = 1;
+  wire.data()[enc_alg_offset] = 0x05;
+  EXPECT_EQ(nullptr,
+            crypto_key_envelope_deserialize_v4(wire.data(), wire_len));
+  // The top byte is unassigned too (0x00 is the legacy secp256k1 ECIES
+  // algorithm, so it stays accepted — config gating happens on decrypt).
+  wire.data()[enc_alg_offset] = 0xFF;
+  EXPECT_EQ(nullptr,
+            crypto_key_envelope_deserialize_v4(wire.data(), wire_len));
+
+  // Restoring the honest algorithm byte parses again.
+  wire.data()[enc_alg_offset] = CRABS_ENVELOPE_ENC_P384_ECIES;
+  key_envelope_t* loaded =
+      crypto_key_envelope_deserialize_v4(wire.data(), wire_len);
+  ASSERT_NE(nullptr, loaded);
+  crypto_key_envelope_destroy(loaded);
+  crypto_abe_master_key_destroy(mk);
+}
+
 TEST(EnvelopeV4, HybridMlKemEnvelopeRoundTrip) {
   abe_master_key_t* mk = make_authority();
   ASSERT_NE(nullptr, mk);
