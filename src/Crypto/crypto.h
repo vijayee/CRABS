@@ -269,6 +269,12 @@ crabs_error_e crypto_verify_co_signature(
 // cleartext. v2 (cleartext sk_abe) is rejected by crypto_key_envelope_verify.
 #define KEY_ENVELOPE_FORMAT_V1  0x03
 
+// Envelope enc_alg byte values (format_version 0x04; parsed by
+// crypto_config_envelope_accepts from this task).
+#define CRABS_ENVELOPE_ENC_SECP256K1_ECIES 0x00
+#define CRABS_ENVELOPE_ENC_P384_ECIES      0x01
+#define CRABS_ENVELOPE_ENC_HYBRID_MLKEM    0x02
+
 // Maximum serialized size of a key envelope (used for transport buffers).
 // format_version(1) + user_id(64) + state_version(8) + attributes_hash(32)
 // + issued_at(8) + expires_at(8) + sk_abe_len(4) + sk_abe(<=1024) + signature(64)

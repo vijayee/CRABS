@@ -115,6 +115,8 @@ magic(4) | ver(1) | policy (var, len-prefixed)
 - Fail closed on ambiguity: a v4-tagged envelope with a wrong-length KEM blob rejects at parse; no fallback to weaker formats.
 - Zeroization: all secret intermediates (`ss`, `K_abe`, `K_pq`, `K`, ML-DSA secret keys) are `OPENSSL_cleanse`d; destroy functions NULL-tolerant per key patterns.
 
+**Reconciliation (2026-12-03, plan execution):** constructor-style APIs (envelope/content creation) signal failures through NULL returns with no error channel, and this design mandates that decapsulation failure is indistinguishable from a tag failure. Therefore `CRABS_ERR_PQ_KEM_SETUP` and `CRABS_ERR_RECIPIENT_UNREGISTERED` collapse onto the existing `CRABS_ERR_INVALID_PARAM`/`CRABS_ERR_CRYPTOGRAPHIC_ERROR` (malformed keys) and `CRABS_ERR_UNAUTHORIZED` (missing PQ secret / decapsulate / tag) families, and the only new code is `CRABS_ERR_ALG_DISABLED` (0x5005) for config accept-mask and write refusals. OpenSSL 3.5's `EVP_PKEY_decapsulate` additionally never returns an error for a wrong key (FIPS 203 implicit rejection — it returns success with a pseudorandom secret); every failure signal is therefore the AEAD tag check.
+
 ## Testing
 
 - **Unit (C):** round trips per seam (P-384 ECIES envelope, hybrid v4, dual-split, P-384 op signing, ML-DSA), accept-mask rejection in every direction (legacy secp256k1 accepted, narrower pins refuse newer modes), fail-closed corpus (truncated KEM blobs, wrong-length sigs, wrong-length keys, v2 cleartext still rejected), zeroization checks under ASan/valgrind.

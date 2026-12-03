@@ -94,6 +94,7 @@ typedef enum {
   CRABS_ERR_OOM                    = 0x5002,
   CRABS_ERR_INVALID_PARAM           = 0x5003,
   CRABS_ERR_SCHEME_ALREADY_REGISTERED = 0x5004,
+  CRABS_ERR_ALG_DISABLED            = 0x5005,
 
   // 0x6xxx: Key lifecycle errors (v1.3 §9)
   CRABS_ERR_KEY_SUSPENDED          = 0x6001,
