@@ -2922,6 +2922,12 @@ key_envelope_t* crypto_key_envelope_deserialize_v4(const uint8_t* buf, size_t le
   }
   env->kem_ct_len = kem_ct_len;
   pos += kem_ct_len;
+  // Truncation guard: crafted kem_ct_len can land pos exactly on len (or
+  // within the 4-byte sk_abe_len field). Refuse before the field read.
+  if (len - pos < 4) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
   for (int shift_index = 0; shift_index < 4; shift_index++) {
     sk_len |= ((uint32_t)buf[pos + shift_index]) << (shift_index * 8);
   }
@@ -2940,15 +2946,18 @@ key_envelope_t* crypto_key_envelope_deserialize_v4(const uint8_t* buf, size_t le
   }
   env->sk_abe_len = sk_len;
   pos += sk_len;
-  env->signature_scheme = buf[pos++];
-  // sig_len must consume EXACTLY the remaining bytes: trailing slack would be
-  // unauthenticated and unexamined (same canonical-fit refusal as the v3
-  // deserializer).
-  size_t remaining = len - pos;
-  if (remaining < 4) {
+  // Truncation guard: crafted sk_abe_len can land pos exactly on len (buffer
+  // ends right after sk_abe) or inside the 5-byte tail header —
+  // sig_scheme(1) + sig_len(4). Refuse unless the whole header is present.
+  if (len - pos < 1 + 4) {
     crypto_key_envelope_destroy(env);
     return NULL;
   }
+  env->signature_scheme = buf[pos++];
+  // sig_len must consume EXACTLY the remaining bytes: trailing slack would be
+  // unauthenticated and unexamined (same canonical-fit refusal as the v3
+  // deserializer), and sig_len == 0 is refused so at least one signed byte
+  // remains after the sig_len field.
   uint32_t sig_len = 0;
   for (int shift_index = 0; shift_index < 4; shift_index++) {
     sig_len |= ((uint32_t)buf[pos + shift_index]) << (shift_index * 8);

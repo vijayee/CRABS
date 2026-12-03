@@ -177,6 +177,95 @@ TEST(EnvelopeV4, DeserializeRefusesTruncated) {
   crypto_abe_master_key_destroy(mk);
 }
 
+// Regression (ASan-confirmed heap OOB read): the variable-length fields let a
+// crafted wire land pos exactly ON len — the sig_scheme byte read then ran one
+// byte past the region end and the underflowed remaining drove a further
+// 4-byte sig_len read before NULL returned. Every proper prefix of a valid
+// envelope (hybrid, so the kem_ct boundary is swept too) must be refused.
+TEST(EnvelopeV4, DeserializeV4RejectsEveryTruncationByte) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_sk[CRABS_MLKEM768_SK_SIZE], kem_pk[CRABS_MLKEM768_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {4, 5, 6};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &recipient, recipient_id,
+      "alice", "role:admin", 8, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t wire_len =
+      crypto_key_envelope_serialize_v4(env, wire.data(), wire.size());
+  ASSERT_GT(wire_len, 0U);
+  crypto_key_envelope_destroy(env);
+
+  // Positive control at the exact canonical length.
+  key_envelope_t* loaded =
+      crypto_key_envelope_deserialize_v4(wire.data(), wire_len);
+  ASSERT_NE(nullptr, loaded);
+  crypto_key_envelope_destroy(loaded);
+
+  // Hybrids carry a kem_ct capsule, so this sweep also covers lengths that
+  // end inside or immediately after it — the sk_abe_len field read.
+  for (size_t short_len = 0; short_len < wire_len; short_len++) {
+    ASSERT_EQ(nullptr,
+              crypto_key_envelope_deserialize_v4(wire.data(), short_len))
+        << "accepted hybrid v4 wire truncated to length " << short_len;
+  }
+  crypto_abe_master_key_destroy(mk);
+}
+
+// The reviewer's reproduction, hand-built: enc_alg 0x01 forces kem_ct_len 0,
+// then sk_abe_len 5 with the buffer ending EXACTLY after sk_abe (167 bytes =
+// the fixed header + sk_abe, no sig tail). pos == len at the sig_scheme read.
+TEST(EnvelopeV4, DeserializeV4RefusesCraftedWireEndingAfterSkAbe) {
+  // version(1) enc_alg(1) user_id(64) state_version(8) attributes_hash(32)
+  // issued_at(8) expires_at(8) recipient_key_id(32) kem_ct_len(4)=0
+  // sk_abe_len(4)=5 sk_abe(5) — nothing after.
+  const size_t crafted_len = 1 + 1 + 64 + 8 + 32 + 8 + 8 + 32 + 4 + 4 + 5;
+  std::vector<uint8_t> crafted(crafted_len, 0);
+  size_t pos = 0;
+  crafted[pos++] = KEY_ENVELOPE_FORMAT_V4;
+  crafted[pos++] = CRABS_ENVELOPE_ENC_P384_ECIES;  // 0x01
+  pos += 64;                                       // user_id: zeros
+  pos += 8;                                        // state_version: zero
+  pos += 32;                                       // attributes_hash: zeros
+  pos += 8;                                        // issued_at: zero
+  pos += 8;                                        // expires_at: zero
+  pos += 32;                                       // recipient_key_id: zeros
+  // kem_ct_len stays 0 (4 zero bytes) — required for enc_alg 0x01.
+  pos += 4;
+  crafted[pos++] = 5;  // sk_abe_len = 5, little-endian
+  pos += 3;
+  memset(crafted.data() + pos, 0xAA, 5);  // sk_abe: 5 filler bytes
+  pos += 5;
+  ASSERT_EQ(crafted_len, pos);
+
+  // The wire ends exactly after sk_abe — the tail (scheme + sig_len) is
+  // missing, so the pre-computed bounds guard must refuse before reading.
+  EXPECT_EQ(nullptr,
+            crypto_key_envelope_deserialize_v4(crafted.data(), crafted_len));
+
+  // And every truncation of the crafted wire is refused too — same sweep
+  // discipline as the valid-envelope test.
+  for (size_t short_len = 0; short_len < crafted_len; short_len++) {
+    ASSERT_EQ(nullptr,
+              crypto_key_envelope_deserialize_v4(crafted.data(), short_len))
+        << "accepted crafted wire truncated to length " << short_len;
+  }
+}
+
 TEST(EnvelopeV4, HybridMlKemEnvelopeRoundTrip) {
   abe_master_key_t* mk = make_authority();
   ASSERT_NE(nullptr, mk);
