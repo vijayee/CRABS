@@ -18,6 +18,7 @@ if (BUILD_TESTING)
         test_co_sign.cpp
         test_crdt.cpp
         test_crypto.cpp
+        test_crypto_pq.cpp
         test_serialization.cpp
         test_attribute_machine.cpp
         test_condition.cpp
