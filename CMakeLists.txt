@@ -58,13 +58,24 @@ if(NOT WIN32)
   target_compile_definitions(crabs PRIVATE _POSIX_C_SOURCE=200809L)
 endif()
 
-find_package(OpenSSL REQUIRED)
-if(OPENSSL_FOUND)
-    target_include_directories(crabs PRIVATE ${OPENSSL_INCLUDE_DIR})
-    target_link_libraries(crabs PRIVATE ${OPENSSL_LIBRARIES})
-else()
-    message(FATAL_ERROR "OpenSSL not found.")
+# PQ era: system libcrypto (typically 3.0.x) has no ML-KEM/ML-DSA. Link the
+# vendored OpenSSL 3.5 static build built by deps/openssl/build.sh.
+set(CRABS_OPENSSL_ROOT "${CMAKE_SOURCE_DIR}/deps/openssl/build" CACHE PATH
+    "Static OpenSSL 3.5 build produced by deps/openssl/build.sh")
+if(NOT EXISTS "${CRABS_OPENSSL_ROOT}/libcrypto.a"
+   OR NOT EXISTS "${CRABS_OPENSSL_ROOT}/libssl.a")
+  message(FATAL_ERROR
+    "Missing ${CRABS_OPENSSL_ROOT}/libcrypto.a or libssl.a — run "
+    "deps/openssl/build.sh first (CRABS requires OpenSSL >= 3.5 for "
+    "ML-KEM/ML-DSA).")
 endif()
+set(OPENSSL_INCLUDE_DIR "${CRABS_OPENSSL_ROOT}/include")
+# Order matters: static libssl references symbols in libcrypto.
+set(OPENSSL_LIBRARIES
+    "${CRABS_OPENSSL_ROOT}/libssl.a"
+    "${CRABS_OPENSSL_ROOT}/libcrypto.a")
+
+target_include_directories(crabs PRIVATE ${OPENSSL_INCLUDE_DIR})
 
 # Audit X-9: portable library linking. Use find_library for GMP and
 # CMake's static library path variables for OpenABE/RELIC instead of
@@ -89,7 +100,8 @@ target_link_libraries(crabs PRIVATE
     ${RELIC_LIB_FILE}
     ${GMP_LIBRARY}
     Threads::Threads
-    ${OPENSSL_LIBRARIES})
+    ${OPENSSL_LIBRARIES}
+    ${CMAKE_DL_LIBS})
 
 # CLI executable
 add_executable(crabs_node src/CLI/main.c src/CLI/cli.c)

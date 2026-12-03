@@ -3,6 +3,7 @@
 .idea/
 build*
 !cookbook/site/build.mjs
+!deps/openssl/build.sh
 cmake-build-debug
 
 # LaTeX build artifacts
