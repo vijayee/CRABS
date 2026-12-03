@@ -1812,18 +1812,52 @@ crabs_error_e crypto_verify_co_signature(
 // Canonical envelope data for signing (variable-length sk_abe):
 // format_version(1) + user_id(64) + state_version(8) + attributes_hash(32)
 // + issued_at(8) + expires_at(8) + sk_abe_len(4) + sk_abe(sk_abe_len).
-static void _pack_u64_le(uint8_t* buf, uint64_t val) {
-  for (int i = 0; i < 8; i++) {
-    buf[i] = (uint8_t)(val & 0xFF);
+// Fixed-width little-endian wire helpers (declared in crypto_internal.h so
+// every framing layer shares one implementation). The former _pack_* statics
+// are promoted unchanged apart from dropping static.
+void pack_u64_le(uint8_t* buf, uint64_t val) {
+  for (int byte_index = 0; byte_index < 8; byte_index++) {
+    buf[byte_index] = (uint8_t)(val & 0xFF);
     val >>= 8;
   }
 }
 
-static void _pack_u32_le(uint8_t* buf, uint32_t val) {
-  for (int i = 0; i < 4; i++) {
-    buf[i] = (uint8_t)(val & 0xFF);
+void pack_u32_le(uint8_t* buf, uint32_t val) {
+  for (int byte_index = 0; byte_index < 4; byte_index++) {
+    buf[byte_index] = (uint8_t)(val & 0xFF);
     val >>= 8;
   }
+}
+
+void pack_u16_le(uint8_t* buf, uint16_t val) {
+  for (int byte_index = 0; byte_index < 2; byte_index++) {
+    buf[byte_index] = (uint8_t)(val & 0xFF);
+    val >>= 8;
+  }
+}
+
+uint16_t unpack_u16_le(const uint8_t* buf) {
+  uint16_t val = 0;
+  for (int byte_index = 0; byte_index < 2; byte_index++) {
+    val |= (uint16_t)buf[byte_index] << (8 * byte_index);
+  }
+  return val;
+}
+
+uint32_t unpack_u32_le(const uint8_t* buf) {
+  uint32_t val = 0;
+  for (int byte_index = 0; byte_index < 4; byte_index++) {
+    val |= (uint32_t)buf[byte_index] << (8 * byte_index);
+  }
+  return val;
+}
+
+uint64_t unpack_u64_le(const uint8_t* buf) {
+  uint64_t val = 0;
+  for (int byte_index = 0; byte_index < 8; byte_index++) {
+    val |= (uint64_t)buf[byte_index] << (8 * byte_index);
+  }
+  return val;
 }
 
 // Build the canonical signed form into a freshly allocated buffer.
@@ -1852,15 +1886,15 @@ static uint8_t* _envelope_sign_data_alloc(const key_envelope_t* env, size_t* out
     buf[pos++] = env->format_version;
     memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
     pos += CRABS_MAX_USER_ID;
-    _pack_u64_le(buf + pos, env->state_version);
+    pack_u64_le(buf + pos, env->state_version);
     pos += 8;
     memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
     pos += CRABS_HASH_SIZE;
-    _pack_u64_le(buf + pos, env->issued_at);
+    pack_u64_le(buf + pos, env->issued_at);
     pos += 8;
-    _pack_u64_le(buf + pos, env->expires_at);
+    pack_u64_le(buf + pos, env->expires_at);
     pos += 8;
-    _pack_u32_le(buf + pos, env->sk_abe_len);
+    pack_u32_le(buf + pos, env->sk_abe_len);
     pos += 4;
     if (env->sk_abe_len > 0 && env->sk_abe) {
       memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
@@ -1880,24 +1914,24 @@ static uint8_t* _envelope_sign_data_alloc(const key_envelope_t* env, size_t* out
     size_t pos = 0;
     memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
     pos += CRABS_MAX_USER_ID;
-    _pack_u64_le(buf + pos, env->state_version);
+    pack_u64_le(buf + pos, env->state_version);
     pos += 8;
     memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
     pos += CRABS_HASH_SIZE;
-    _pack_u64_le(buf + pos, env->issued_at);
+    pack_u64_le(buf + pos, env->issued_at);
     pos += 8;
-    _pack_u64_le(buf + pos, env->expires_at);
+    pack_u64_le(buf + pos, env->expires_at);
     pos += 8;
     buf[pos++] = env->enc_alg;
     memcpy(buf + pos, env->recipient_key_id, CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
     pos += CRABS_ENVELOPE_RECIPIENT_ID_SIZE;
-    _pack_u32_le(buf + pos, env->kem_ct_len);
+    pack_u32_le(buf + pos, env->kem_ct_len);
     pos += 4;
     if (env->kem_ct_len > 0) {
       memcpy(buf + pos, env->kem_ct, env->kem_ct_len);
     }
     pos += env->kem_ct_len;
-    _pack_u32_le(buf + pos, env->sk_abe_len);
+    pack_u32_le(buf + pos, env->sk_abe_len);
     pos += 4;
     if (env->sk_abe_len > 0) {
       memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
@@ -2702,15 +2736,15 @@ size_t crypto_key_envelope_serialize(const key_envelope_t* env,
   buf[pos++] = env->format_version;
   memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
   pos += CRABS_MAX_USER_ID;
-  _pack_u64_le(buf + pos, env->state_version);
+  pack_u64_le(buf + pos, env->state_version);
   pos += 8;
   memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
   pos += CRABS_HASH_SIZE;
-  _pack_u64_le(buf + pos, env->issued_at);
+  pack_u64_le(buf + pos, env->issued_at);
   pos += 8;
-  _pack_u64_le(buf + pos, env->expires_at);
+  pack_u64_le(buf + pos, env->expires_at);
   pos += 8;
-  _pack_u32_le(buf + pos, env->sk_abe_len);
+  pack_u32_le(buf + pos, env->sk_abe_len);
   pos += 4;
   if (env->sk_abe_len > 0 && env->sk_abe) {
     memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
@@ -2823,30 +2857,30 @@ size_t crypto_key_envelope_serialize_v4(const key_envelope_t* env,
   buf[pos++] = env->enc_alg;
   memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
   pos += CRABS_MAX_USER_ID;
-  _pack_u64_le(buf + pos, env->state_version);
+  pack_u64_le(buf + pos, env->state_version);
   pos += 8;
   memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
   pos += CRABS_HASH_SIZE;
-  _pack_u64_le(buf + pos, env->issued_at);
+  pack_u64_le(buf + pos, env->issued_at);
   pos += 8;
-  _pack_u64_le(buf + pos, env->expires_at);
+  pack_u64_le(buf + pos, env->expires_at);
   pos += 8;
   memcpy(buf + pos, env->recipient_key_id, CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
   pos += CRABS_ENVELOPE_RECIPIENT_ID_SIZE;
-  _pack_u32_le(buf + pos, env->kem_ct_len);
+  pack_u32_le(buf + pos, env->kem_ct_len);
   pos += 4;
   if (env->kem_ct_len > 0) {
     memcpy(buf + pos, env->kem_ct, env->kem_ct_len);
   }
   pos += env->kem_ct_len;
-  _pack_u32_le(buf + pos, env->sk_abe_len);
+  pack_u32_le(buf + pos, env->sk_abe_len);
   pos += 4;
   if (env->sk_abe_len > 0) {
     memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
   }
   pos += env->sk_abe_len;
   buf[pos++] = env->signature_scheme;
-  _pack_u32_le(buf + pos, env->signature_len);
+  pack_u32_le(buf + pos, env->signature_len);
   pos += 4;
   memcpy(buf + pos, env->signature, env->signature_len);
   pos += env->signature_len;
