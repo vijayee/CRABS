@@ -104,8 +104,9 @@ crabs_error_e crypto_content_seal(const crypto_config_t* config,
   // (crypto_abe_ciphertext_load refuses anything >= the cap at open).
   size_t caller_policy_len = strlen(policy);
   if (caller_policy_len == 0 || caller_policy_len >= CRABS_MAX_POLICY_EXPR) {
-    // Fail closed on the length too: a caller reading out_len after any
-    // seal failure sees 0, never a stale capacity.
+    // Fail closed on the length: a caller reading out_len after this or any
+    // later seal failure sees 0, never a stale capacity. (The earliest
+    // param/config refusals above return with *out_len untouched.)
     *out_len = 0;
     return CRABS_ERR_INVALID_PARAM;
   }

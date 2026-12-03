@@ -52,9 +52,11 @@
 // Seal `plaintext` into a dual-split container under the ABE `policy`
 // and the recipient's ML-KEM-768 `seal_pub`. CEK is fresh random bytes;
 // the payload is AES-256-GCM(CEK). out_len is in/out: buffer capacity on
-// entry, container length on success. On ANY failure after bytes reached
-// `out`, the touched region is cleansed and *out_len reset to 0 — no
-// partial blob escapes. plaintext_len is refused above INT_MAX.
+// entry, container length on success. On ANY failure after the param/config
+// gate and bytes reached `out`, the touched region is cleansed and *out_len
+// reset to 0 — no partial blob escapes — except the earliest param/config
+// refusals (NULL args, disabled config, plaintext_len above INT_MAX), which
+// return with *out_len untouched. plaintext_len is refused above INT_MAX.
 //
 // Config gate (write mode): `config->content_write` must be
 // CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED — anything else
