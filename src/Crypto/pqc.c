@@ -482,3 +482,111 @@ bool crypto_p384_verify(const uint8_t pk[CRABS_P384_PK_SIZE],
   OPENSSL_cleanse(digest, sizeof(digest));
   return verified;
 }
+
+// ============================================================
+// ECIES-P-384 (envelope transport, enc_alg 0x01 plumbing layer).
+// Sealed layout: eph_pub(49) + iv(12) + ciphertext + tag(16).
+// AES key = HKDF-SHA-256(ecdh_ss(48) || eph_pub(49) || label).
+// Binding the ephemeral public key into the KDF input pins the
+// ciphertext to its own header (contributed-attribute discipline:
+// unknown-key-share resistance).
+// ============================================================
+
+#include "crypto_internal.h"
+
+// crypto_random_bytes lives in crypto.c and is public API via crypto.h.
+// pqc.c does NOT include crypto.h (crypto.h already includes pqc.h, and it
+// drags in the Attribute module headers) — forward-declare instead.
+crabs_error_e crypto_random_bytes(uint8_t* buf, size_t len);
+
+static const char _P384_ECIES_LABEL[] = "CRABS-ENVELOPE-ECIES-P384-V1";
+
+static crabs_error_e _ecies_p384_derive_key(const uint8_t shared[CRABS_P384_ECDH_SIZE],
+                                            const uint8_t eph_pub[CRABS_P384_PK_SIZE],
+                                            uint8_t aes_key[32]) {
+  uint8_t kdf_input[CRABS_P384_ECDH_SIZE + CRABS_P384_PK_SIZE];
+  memcpy(kdf_input, shared, CRABS_P384_ECDH_SIZE);
+  memcpy(kdf_input + CRABS_P384_ECDH_SIZE, eph_pub, CRABS_P384_PK_SIZE);
+  crabs_error_e rc = crypto_hkdf_sha256(kdf_input, sizeof(kdf_input), NULL, 0,
+                                        (const uint8_t*)_P384_ECIES_LABEL,
+                                        sizeof(_P384_ECIES_LABEL) - 1,
+                                        aes_key, 32);
+  OPENSSL_cleanse(kdf_input, sizeof(kdf_input));
+  return rc;
+}
+
+crabs_error_e crypto_ecies_p384_encrypt(const uint8_t recipient_pk[CRABS_P384_PK_SIZE],
+                                        const uint8_t* plain, size_t plain_len,
+                                        uint8_t* out, size_t* out_len) {
+  if (!recipient_pk || (!plain && plain_len != 0) || !out || !out_len)
+    return CRABS_ERR_INVALID_PARAM;
+  if (plain_len == 0 || plain_len > (size_t)INT_MAX ||
+      plain_len > SIZE_MAX - CRABS_ECIES_P384_OVERHEAD)
+    return CRABS_ERR_INVALID_PARAM;
+  size_t need = CRABS_ECIES_P384_OVERHEAD + plain_len;
+  if (*out_len < need) return CRABS_ERR_INVALID_PARAM;
+  uint8_t ephemeral_pk[CRABS_P384_PK_SIZE];
+  uint8_t ephemeral_sk[CRABS_P384_SK_SIZE];
+  crabs_error_e rc = crypto_p384_keypair(ephemeral_pk, ephemeral_sk);
+  if (rc != CRABS_SUCCESS) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  uint8_t shared[CRABS_P384_ECDH_SIZE];
+  rc = crypto_p384_ecdh(ephemeral_sk, recipient_pk, shared);
+  OPENSSL_cleanse(ephemeral_sk, CRABS_P384_SK_SIZE);
+  if (rc != CRABS_SUCCESS) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  memcpy(out, ephemeral_pk, CRABS_P384_PK_SIZE);
+  uint8_t* iv = out + CRABS_P384_PK_SIZE;
+  if (crypto_random_bytes(iv, 12) != CRABS_SUCCESS) {
+    OPENSSL_cleanse(shared, CRABS_P384_ECDH_SIZE);
+    OPENSSL_cleanse(out, need);          // eph_pub + partial iv must not escape
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  uint8_t aes_key[32];
+  if (_ecies_p384_derive_key(shared, ephemeral_pk, aes_key) != CRABS_SUCCESS) {
+    OPENSSL_cleanse(shared, CRABS_P384_ECDH_SIZE);
+    OPENSSL_cleanse(aes_key, 32);   // defensive: HKDF writes only on success
+    OPENSSL_cleanse(out, need);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  uint8_t* ciphertext = out + CRABS_P384_PK_SIZE + 12;
+  uint8_t* tag = ciphertext + plain_len;
+  int enc_rc = aes256_gcm_encrypt(aes_key, iv, plain, plain_len, ciphertext, tag);
+  OPENSSL_cleanse(shared, CRABS_P384_ECDH_SIZE);
+  OPENSSL_cleanse(aes_key, 32);
+  if (enc_rc != 0) {
+    OPENSSL_cleanse(out, need);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  *out_len = need;
+  return CRABS_SUCCESS;
+}
+
+crabs_error_e crypto_ecies_p384_decrypt(const uint8_t sk[CRABS_P384_SK_SIZE],
+                                        const uint8_t* sealed, size_t sealed_len,
+                                        uint8_t* out, size_t out_cap, size_t* out_len) {
+  if (!sk || !sealed || !out || !out_len) return CRABS_ERR_INVALID_PARAM;
+  if (sealed_len < CRABS_ECIES_P384_OVERHEAD) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  const uint8_t* eph_pub = sealed;
+  const uint8_t* iv = sealed + CRABS_P384_PK_SIZE;
+  size_t cipher_len = sealed_len - CRABS_ECIES_P384_OVERHEAD;
+  if (cipher_len > out_cap) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  const uint8_t* ciphertext = sealed + CRABS_P384_PK_SIZE + 12;
+  const uint8_t* tag = ciphertext + cipher_len;
+  uint8_t shared[CRABS_P384_ECDH_SIZE];
+  if (crypto_p384_ecdh(sk, eph_pub, shared) != CRABS_SUCCESS) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  uint8_t aes_key[32];
+  crabs_error_e rc = _ecies_p384_derive_key(shared, eph_pub, aes_key);
+  OPENSSL_cleanse(shared, CRABS_P384_ECDH_SIZE);
+  if (rc != CRABS_SUCCESS) {
+    OPENSSL_cleanse(aes_key, 32);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  // aes256_gcm_decrypt only releases plaintext into `out` after the tag
+  // verifies; on failure `out` is untouched (scratch-buffer discipline).
+  int dec_rc = aes256_gcm_decrypt(aes_key, iv, ciphertext, cipher_len, tag, out);
+  OPENSSL_cleanse(aes_key, 32);
+  if (dec_rc != 0) return CRABS_ERR_UNAUTHORIZED;
+  *out_len = cipher_len;
+  return CRABS_SUCCESS;
+}

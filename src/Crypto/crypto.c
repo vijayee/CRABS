@@ -3,6 +3,7 @@
 //
 
 #include "crypto.h"
+#include "crypto_internal.h"
 #include "sig_scheme.h"
 #include "../Util/allocator.h"
 #include <openssl/ec.h>
@@ -1908,7 +1909,7 @@ static int _ecies_derive_key(const uint8_t shared[32], const uint8_t eph_pub[33]
   return ok;
 }
 
-static int _aes256_gcm_encrypt(const uint8_t key[32], const uint8_t iv[12],
+int aes256_gcm_encrypt(const uint8_t key[32], const uint8_t iv[12],
                                  const uint8_t* pt, size_t pt_len,
                                  uint8_t* ct, uint8_t tag[16]) {
   EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
@@ -1932,7 +1933,7 @@ done:
 // mismatch (audit MEDIUM): EVP_DecryptUpdate emits plaintext before
 // EVP_DecryptFinal_ex checks the tag. Returns 0 on success; on any failure
 // the scratch is cleansed and `pt` is left untouched.
-static int _aes256_gcm_decrypt(const uint8_t key[32], const uint8_t iv[12],
+int aes256_gcm_decrypt(const uint8_t key[32], const uint8_t iv[12],
                                  const uint8_t* ct, size_t ct_len,
                                  const uint8_t tag[16], uint8_t* pt) {
   // AES-GCM never expands: plaintext length == ciphertext length.
@@ -1985,7 +1986,7 @@ crabs_error_e crypto_seal(const uint8_t key[32],
   memcpy(sealed, initialization_vector, 12);
   uint8_t* ciphertext = sealed + 12;
   uint8_t* tag = sealed + 12 + plain_len;
-  if (_aes256_gcm_encrypt(key, initialization_vector, plain, plain_len,
+  if (aes256_gcm_encrypt(key, initialization_vector, plain, plain_len,
                           ciphertext, tag) != 0) {
     // Fail closed with no partial blob: the IV was already written to `sealed`
     // and the encrypt may have streamed partial ciphertext. Zero the entire
@@ -2019,7 +2020,7 @@ crabs_error_e crypto_unseal(const uint8_t key[32],
   const uint8_t* tag = sealed + 12 + cipher_len;
   // DecryptFinal_ex fails on tag mismatch, so a wrong key or tampered blob
   // never yields usable plaintext.
-  if (_aes256_gcm_decrypt(key, initialization_vector, ciphertext, cipher_len,
+  if (aes256_gcm_decrypt(key, initialization_vector, ciphertext, cipher_len,
                           tag, plain) != 0)
     return CRABS_ERR_UNAUTHORIZED;
   *plain_len = cipher_len;
@@ -2064,7 +2065,7 @@ static size_t _ecies_encrypt_to_pub(const uint8_t recipient_pub[33],
   }
   uint8_t* ct = out + 45;
   uint8_t* tag = out + 45 + pt_len;
-  int enc_rc = _aes256_gcm_encrypt(aes_key, iv, pt, pt_len, ct, tag);
+  int enc_rc = aes256_gcm_encrypt(aes_key, iv, pt, pt_len, ct, tag);
   OPENSSL_cleanse(shared, 32);
   OPENSSL_cleanse(aes_key, 32);
   return (enc_rc == 0) ? need : 0;
@@ -2383,7 +2384,7 @@ crabs_error_e crypto_key_envelope_decrypt_sk(const key_envelope_t* env,
   if (_ecies_derive_key(shared, eph_pub, aes_key) != 0) {
     OPENSSL_cleanse(shared, 32); return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  int dec_rc = _aes256_gcm_decrypt(aes_key, iv, ct, ct_len, tag, out);
+  int dec_rc = aes256_gcm_decrypt(aes_key, iv, ct, ct_len, tag, out);
   OPENSSL_cleanse(shared, 32);
   OPENSSL_cleanse(aes_key, 32);
   if (dec_rc != 0) {

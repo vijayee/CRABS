@@ -84,4 +84,20 @@ crabs_error_e crypto_mldsa65_verify(const uint8_t pk[CRABS_MLDSA65_PK_SIZE],
                                     const uint8_t* message, size_t message_len,
                                     const uint8_t sig[CRABS_MLDSA65_SIG_SIZE]);
 
+// ECIES-P-384 (envelope transport). Layout: eph_pub(49) + iv(12) + ct + tag(16);
+// key = HKDF-SHA-256(ecdh_ss(48) || eph_pub(49) || label
+//                    "CRABS-ENVELOPE-ECIES-P384-V1").
+#define CRABS_ECIES_P384_OVERHEAD (CRABS_P384_PK_SIZE + 12 + 16)
+
+crabs_error_e crypto_ecies_p384_encrypt(const uint8_t recipient_pk[CRABS_P384_PK_SIZE],
+                                        const uint8_t* plain, size_t plain_len,
+                                        uint8_t* out, size_t* out_len);
+// out_len is in/out: capacity on entry, sealed length on success.
+// Wrong key / tamper -> CRABS_ERR_UNAUTHORIZED (tag failure); malformed
+// lengths -> CRABS_ERR_CRYPTOGRAPHIC_ERROR; out untouched on failure.
+crabs_error_e crypto_ecies_p384_decrypt(const uint8_t sk[CRABS_P384_SK_SIZE],
+                                        const uint8_t* sealed, size_t sealed_len,
+                                        uint8_t* out, size_t out_cap,
+                                        size_t* out_len);
+
 #endif // CRABS_PQC_H

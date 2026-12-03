@@ -19,6 +19,7 @@ if (BUILD_TESTING)
         test_crdt.cpp
         test_crypto.cpp
         test_crypto_pq.cpp
+        test_ecies_p384.cpp
         test_serialization.cpp
         test_attribute_machine.cpp
         test_condition.cpp
