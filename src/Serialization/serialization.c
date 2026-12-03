@@ -3501,9 +3501,10 @@ serialized_buffer_t* crabs_serialize_operation(const operation_t* op) {
   // write 64 zero bytes, matching the pre-v7 writer exactly).
   if (wire_version >= 7) {
     _write_uint8(buf, (uint8_t)op->sig_scheme);
-    if (op->signature == NULL && op->signature_len > 0) {
-      // Incoherent op state — refuse rather than emit wire that describes
-      // bytes that do not exist.
+    if ((op->signature == NULL) != (op->signature_len == 0)) {
+      // Incoherent op state in either direction — NULL sig with a declared
+      // length, or bytes with a zero length (which would reparse as an
+      // unsigned op) — refuse rather than emit a lying section.
       free(buf->data);
       free(buf);
       return NULL;

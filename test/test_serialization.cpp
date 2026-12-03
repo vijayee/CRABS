@@ -4875,3 +4875,90 @@ TEST(TestSerialization, OperationWireV7SignatureTruncationSweep) {
   operation_destroy(original);
   crabs_test_env_destroy(&env);
 }
+
+// Scheme-tag mismatch guard: the v7 signature section carries the scheme tag
+// a SECOND time as its first byte, and the reader (serialization.c forgery
+// guard ~line 3819) refuses any wire where that leading byte disagrees with
+// the trailing v1.3 scheme byte after the tail sections. Pins that a forged
+// or hand-built op cannot sign under one scheme while claiming another by
+// editing only one of the two copies.
+TEST(TestSerialization, OperationWireV7SchemeTagMismatchRefused) {
+  crabs_test_env_t env;
+  crabs_test_env_init(&env);
+
+  operation_t* original = operation_create(CRABS_OP_LOCK);
+  memset(original->uuid, 0x4D, CRABS_UUID_SIZE);
+  original->resources =
+      (char(*)[CRABS_MAX_USER_ID])malloc(sizeof(char[CRABS_MAX_USER_ID]));
+  strncpy(original->resources[0], "res_scheme", CRABS_MAX_USER_ID - 1);
+  original->resource_count = 1;
+  original->required_state =
+      (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->required_state[0] = PROTOCOL_IDLE;
+  original->next_state = (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->next_state[0] = PROTOCOL_LOCKED;
+  strncpy(original->signer_id, "admin", CRABS_MAX_USER_ID - 1);
+  original->lamport_time = 47;
+
+  // A plain ECDSA-sized signature: the scheme identity is what matters here,
+  // not the key length.
+  uint8_t signature[64];
+  memset(signature, 0x6F, sizeof(signature));
+  ASSERT_EQ(operation_signature_set(original, signature, sizeof(signature)),
+            CRABS_SUCCESS);
+
+  serialized_buffer_t* wire = crabs_serialize_operation(original);
+  ASSERT_NE(wire, nullptr);
+
+  // Locate the signature section's leading scheme byte: it sits directly
+  // before sig_len(4le) + sig bytes, which are the 64x0x6F run.
+  size_t sig_bytes_offset = 0;
+  bool signature_run_found = false;
+  for (size_t scan = 0; scan + sizeof(signature) <= wire->len; scan++) {
+    bool run_matches = true;
+    for (size_t run_index = 0; run_index < sizeof(signature); run_index++) {
+      if (wire->data[scan + run_index] != 0x6F) {
+        run_matches = false;
+        break;
+      }
+    }
+    if (run_matches) {
+      sig_bytes_offset = scan;
+      signature_run_found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(signature_run_found);
+  ASSERT_GE(sig_bytes_offset, 5u);
+  std::vector<uint8_t> tampered(wire->data, wire->data + wire->len);
+  uint8_t* leading_scheme_byte = tampered.data() + sig_bytes_offset - 5;
+
+  // An intact writer emits the same scheme in both places — here the unset
+  // default.
+  EXPECT_EQ(*leading_scheme_byte, (uint8_t)SCHEME_UNSPECIFIED);
+  operation_t* intact = crabs_deserialize_operation(tampered.data(),
+                                                    tampered.size());
+  ASSERT_NE(intact, nullptr);
+  EXPECT_EQ(intact->sig_scheme, SCHEME_UNSPECIFIED);
+  operation_destroy(intact);
+
+  // Forge: flip ONLY the leading tag to a different scheme while the trailing
+  // v1.3 byte still says SCHEME_UNSPECIFIED — the reader must refuse.
+  *leading_scheme_byte = (uint8_t)DILITHIUM_3;
+  EXPECT_EQ(crabs_deserialize_operation(tampered.data(), tampered.size()),
+            nullptr)
+      << "leading scheme tag disagreeing with the trailing v1.3 scheme byte "
+      << "must fail closed";
+
+  // Restore coherence and the same wire parses again.
+  *leading_scheme_byte = (uint8_t)SCHEME_UNSPECIFIED;
+  operation_t* restored = crabs_deserialize_operation(tampered.data(),
+                                                      tampered.size());
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(restored->sig_scheme, SCHEME_UNSPECIFIED);
+  operation_destroy(restored);
+
+  serialized_buffer_destroy(wire);
+  operation_destroy(original);
+  crabs_test_env_destroy(&env);
+}
