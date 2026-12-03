@@ -77,7 +77,7 @@ protected:
     op->signer_key_version = attribute_machine_find_user(am, "alice")->key_version;
     serialized_buffer_t* ser = crabs_serialize_for_signing(op);
     if (ser) {
-      crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+      crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
       serialized_buffer_destroy(ser);
     }
   }
@@ -234,7 +234,7 @@ TEST_F(TestProtocolOps, LockOwnerMismatch) {
   // Sign with bob's key
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser) {
-    crypto_sign_operation(bob_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(bob_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
   }
 
@@ -267,7 +267,7 @@ TEST_F(TestProtocolOps, ExtendRejectsNonOwnerWithoutClaim) {
   op->lamport_time = ++lamport_counter;
   op->signer_key_version = attribute_machine_find_user(am, "bob")->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-  crypto_sign_operation(bob_key->private_key, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(bob_key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 
   EXPECT_EQ(state_machine_execute(state, op), CRABS_ERR_LOCK_OWNER_MISMATCH);

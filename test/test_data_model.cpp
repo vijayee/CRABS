@@ -547,7 +547,7 @@ TEST(TestDataModel, LogEntryAfterLock) {
   if (signer != NULL) op->signer_key_version = signer->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser) {
-    crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
   }
 
@@ -615,7 +615,7 @@ TEST(TestDataModel, ProcessedOpsAfterExecution) {
   if (signer != NULL) op->signer_key_version = signer->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser) {
-    crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
   }
 

@@ -224,7 +224,7 @@ protected:
     user_t* signer = attribute_machine_find_user(am, "alice");
     if (signer != NULL) op->signer_key_version = signer->key_version;
     serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
     return op;
   }
@@ -319,7 +319,7 @@ TEST_F(TxManagerIntegration, LamportMonotonicityRejectsReplayWithoutTxManager) {
   op = make_op(uuid);
   op->lamport_time = original_lamport;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-  crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
   EXPECT_EQ(state_machine_execute(state, op), CRABS_ERR_ALREADY_EXECUTED);
   operation_destroy(op);

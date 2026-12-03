@@ -629,9 +629,8 @@ static operation_t* make_signed_dedup_check_op(endorsement_harness_t* harness) {
     operation_destroy(op);
     return NULL;
   }
-  EXPECT_EQ(crypto_sign_operation(harness->alice_key->private_key,
-                                  ser->data, ser->len, op->signature),
-            CRABS_SUCCESS);
+  crabs_test_op_sign_bytes(harness->alice_key->private_key,
+                           ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
   return op;
 }

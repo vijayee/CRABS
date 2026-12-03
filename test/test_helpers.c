@@ -81,8 +81,20 @@ void crabs_test_sign_op_with(attribute_machine_t* am, ecdsa_keypair_t* key, oper
   }
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser == NULL) return;
-  crypto_sign_operation(key->private_key, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
+}
+
+void crabs_test_op_sign_bytes(const uint8_t private_key[32],
+                              const uint8_t* message, size_t message_len,
+                              operation_t* op) {
+  if (op == NULL) return;
+  uint8_t signature[CRABS_SIG_SIZE];
+  if (crypto_sign_operation(private_key, message, message_len, signature) !=
+      CRABS_SUCCESS) {
+    return;
+  }
+  operation_signature_set(op, signature, CRABS_SIG_SIZE);
 }
 
 void crabs_test_sign_op(crabs_test_env_t* env, operation_t* op) {

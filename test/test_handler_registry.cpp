@@ -200,7 +200,7 @@ protected:
     user_t* signer = attribute_machine_find_user(am, "alice");
     if (signer != NULL) op->signer_key_version = signer->key_version;
     serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
     return op;
   }

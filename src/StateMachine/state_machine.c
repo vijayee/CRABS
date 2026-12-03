@@ -7,6 +7,7 @@
 #include "../Util/platform.h"
 #include "../Trigger/trigger.h"
 #include "../Crypto/crypto.h"
+#include "../Crypto/crypto_dispatch.h"
 #include "../Crypto/sig_scheme.h"
 #include "../Attribute/attribute_machine.h"
 #include "../Condition/condition.h"
@@ -272,6 +273,26 @@ operation_t* operation_create(const char* type) {
   return op;
 }
 
+crabs_error_e operation_signature_set(operation_t* op,
+                                      const uint8_t* signature,
+                                      uint32_t signature_len) {
+  if (op == NULL || signature == NULL || signature_len == 0 ||
+      signature_len > CRABS_MAX_SIG_SIZE) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  uint8_t* copy = get_clear_memory(signature_len);
+  if (copy == NULL) {
+    return CRABS_ERR_OOM;
+  }
+  memcpy(copy, signature, signature_len);
+  if (op->signature != NULL) {
+    free(op->signature);
+  }
+  op->signature = copy;
+  op->signature_len = signature_len;
+  return CRABS_SUCCESS;
+}
+
 void operation_destroy(operation_t* op) {
   if (op == NULL) return;
   if (op->payload != NULL) free(op->payload);
@@ -286,7 +307,30 @@ void operation_destroy(operation_t* op) {
     }
     free(op->lock_claims);
   }
-  if (op->co_signers != NULL) free(op->co_signers);
+  // Heap-owned signature blocks (op-wire v7): cleanse each before free —
+  // signatures are public material, but the blocks live in the same
+  // freed-memory hygiene class as every other heap allocation here.
+  if (op->signature != NULL) {
+    OPENSSL_cleanse(op->signature, op->signature_len);
+    free(op->signature);
+    op->signature = NULL;
+    op->signature_len = 0;
+  }
+  if (op->co_signers != NULL) {
+    for (uint32_t co_signer_idx = 0; co_signer_idx < op->co_signer_count;
+         co_signer_idx++) {
+      if (op->co_signers[co_signer_idx].signature != NULL) {
+        OPENSSL_cleanse(op->co_signers[co_signer_idx].signature,
+                        op->co_signers[co_signer_idx].signature_len);
+        free(op->co_signers[co_signer_idx].signature);
+        op->co_signers[co_signer_idx].signature = NULL;
+        op->co_signers[co_signer_idx].signature_len = 0;
+      }
+    }
+    free(op->co_signers);
+    op->co_signers = NULL;
+    op->co_signer_count = 0;
+  }
   if (op->attestations != NULL) free(op->attestations);
   free(op);
 }
@@ -873,12 +917,24 @@ static crabs_error_e _verify_operation_authorization(state_t* state, const opera
   }
 
   verify_result_t vr;
-  if (op->sig_scheme != SCHEME_UNSPECIFIED || op->key_id[0] != '\0') {
-    // v1.3: Scheme-aware verification
+  if (op->signature == NULL || op->signature_len == 0) {
+    // Unsigned op (op-wire v7 heap form: signature == NULL / len 0). The
+    // pre-v7 form carried 64 zero bytes which failed the ECDSA trial into
+    // the same UNAUTHORIZED — fail closed here without verifier work.
+    vr.authorized = false;
+    vr.error = CRABS_ERR_UNAUTHORIZED;
+    vr.signer_id[0] = '\0';
+  } else if (op->sig_scheme != SCHEME_UNSPECIFIED || op->key_id[0] != '\0' ||
+             op->signature_len != CRABS_SIG_SIZE) {
+    // v1.3: Scheme-aware verification. Also routed here when the signature
+    // length is not the legacy fixed 64 bytes (op-wire v7 heap form): the v1
+    // verifier reads exactly CRABS_SIG_SIZE raw bytes with no length
+    // parameter, so a short/long buffer must take the length-checked v2
+    // path — which fails closed on the legacy scheme/length combination.
     vr = crypto_verify_operation_auth_v2(
         state->abe_mk, pp.abe_policy, state->attr_machine,
         ser->data, ser->len,
-        op->signature, CRABS_SIG_SIZE,
+        op->signature, op->signature_len,
         op->signer_id, op->key_id, op->sig_scheme, mode);
   } else {
     // Legacy ECDSA verification
@@ -3632,12 +3688,17 @@ static crabs_error_e _evidence_prefix_for_item(state_t* state,
 static crabs_error_e _verify_evidence_signature(state_t* state,
                                                 const operation_t* evidence_op,
                                                 const char* writer_id) {
+  // Unsigned evidence op (op-wire v7 heap form) — the pre-v7 form carried 64
+  // zero bytes which failed the ECDSA trial into UNAUTHORIZED; keep that code.
+  if (evidence_op->signature == NULL || evidence_op->signature_len == 0) {
+    return CRABS_ERR_UNAUTHORIZED;
+  }
   serialized_buffer_t* canonical = crabs_serialize_for_signing(evidence_op);
   if (canonical == NULL) return CRABS_ERR_SERIALIZATION_ERROR;
   verify_result_t verify_result = crypto_verify_operation_auth_v2(
       state->abe_mk, "", state->attr_machine,
       canonical->data, canonical->len,
-      evidence_op->signature, CRABS_SIG_SIZE,
+      evidence_op->signature, evidence_op->signature_len,
       writer_id, evidence_op->key_id, evidence_op->sig_scheme,
       VERIFY_MODE_A);
   serialized_buffer_destroy(canonical);

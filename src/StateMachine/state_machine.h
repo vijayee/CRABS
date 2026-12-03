@@ -38,7 +38,11 @@ typedef struct {
   char               signer_id[CRABS_MAX_USER_ID];
   char               key_id[CRABS_MAX_KEY_ID];
   signature_scheme_e  sig_scheme;
-  uint8_t            signature[CRABS_SIG_SIZE];
+  // Scheme-raw signature bytes, heap-owned by the owning operation (freed by
+  // operation_destroy). Variable length co-signatures carry PQ schemes
+  // (op-wire v7); an empty entry keeps signature == NULL / signature_len == 0
+  // — the verify step fails closed on it.
+  uint8_t*           signature;
   uint32_t           signature_len;
 } co_signature_t;
 
@@ -60,8 +64,12 @@ typedef struct {
 // ============================================================
 // Current operation wire format version (the u32le heading every serialized
 // op). v3: dedup_spec; v4: ordering_system + HLC; v5: parent attestations;
-// v6: per-resource sovereign op prefixes (write domains).
-#define CRABS_OP_FORMAT_VERSION  6
+// v6: per-resource sovereign op prefixes (write domains);
+// v7: len-prefixed, scheme-tagged signature (sig_scheme(1) + sig_len(4le) +
+// sig bytes) replacing the fixed 64-byte slot — PQ signatures (ML-DSA-65)
+// no longer truncate. Readers accept every version 1..7; v6-and-earlier ops
+// parse to a 64-byte ECDSA signature unchanged.
+#define CRABS_OP_FORMAT_VERSION  7
 
 // Tagged so lineage.h can forward-declare the name for its op handlers
 // (those declarations land before this header's own definition of the type).
@@ -78,7 +86,14 @@ typedef struct crabs_operation {
   lock_claim_t* lock_claims;
   uint32_t      lock_claim_count;
   char     policy[CRABS_MAX_POLICY_EXPR];
-  uint8_t  signature[CRABS_SIG_SIZE];
+  // Scheme-raw signature bytes, heap-owned (freed by operation_destroy; use
+  // operation_signature_set to store). Variable length because the signature
+  // scheme is no longer fixed at ECDSA secp256k1: ML-DSA-65 signatures are
+  // 3309 bytes (op-wire v7 carries sig_scheme + sig_len + bytes; versions
+  // <= 6 keep the fixed 64-byte slot). sig_scheme (below) names the scheme;
+  // an unsigned op keeps signature == NULL / signature_len == 0.
+  uint8_t* signature;
+  uint32_t signature_len;
   char     signer_id[CRABS_MAX_USER_ID];
   uint64_t signer_key_version;
   uint64_t lamport_time;
@@ -382,6 +397,13 @@ void           state_machine_seed_admin_builtin_policies(state_t* state);
 
 // Operation lifecycle
 operation_t*   operation_create(const char* type);
+// Store a scheme-raw signature on the op (op-wire v7 heap form): deep-copies
+// signature_len bytes into op->signature, replacing any previous signature.
+// Fails CRABS_ERR_INVALID_PARAM for NULL op/signature, an empty length, or a
+// length above CRABS_MAX_SIG_SIZE; CRABS_ERR_OOM on allocation failure.
+crabs_error_e  operation_signature_set(operation_t* op,
+                                       const uint8_t* signature,
+                                       uint32_t signature_len);
 void           operation_destroy(operation_t* op);
 bool           operation_is_builtin(const char* type);
 // Superset of operation_is_builtin that also covers the lineage op types

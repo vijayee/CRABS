@@ -560,7 +560,7 @@ static void sign_lifecycle_op_with_key(operation_t* op, const char* key_id, ecds
   op->sig_scheme = ECDSA_SECP256K1;
   op->signer_key_version = attribute_machine_find_user(g_env.am, "admin")->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-  crypto_sign_operation(key->private_key, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 }
 

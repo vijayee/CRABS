@@ -540,7 +540,7 @@ TEST_F(TestIntegration, KeyVersionVerification) {
     op->lamport_time = ++lamport_counter;
     serialized_buffer_t* ser = crabs_serialize_for_signing(op);
     if (ser) {
-      crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+      crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
       serialized_buffer_destroy(ser);
     }
   };

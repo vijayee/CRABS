@@ -1538,7 +1538,7 @@ static void sign_hlc_op(crabs_test_env_t* env, operation_t* op) {
   user_t* signer = attribute_machine_find_user(state->attr_machine, op->signer_id);
   op->signer_key_version = signer->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-  crypto_ecdsa_sign(env->admin_key->private_key, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(env->admin_key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 }
 

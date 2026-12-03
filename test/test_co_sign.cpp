@@ -43,8 +43,14 @@ static co_signature_t* make_co_sig(ecdsa_keypair_t* key, const char* signer_id,
   co_signature_t* cs = (co_signature_t*)get_clear_memory(sizeof(co_signature_t));
   strncpy(cs->signer_id, signer_id, CRABS_MAX_USER_ID - 1);
   // Legacy ECDSA: no key_id, scheme UNSPECIFIED → uses user->public_key.
+  // Sign into a stack buffer, then store on the entry's own heap block —
+  // copying the struct moves ownership of the block to the op, and
+  // operation_destroy frees each entry's block individually.
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-  crypto_ecdsa_sign(key->private_key, ser->data, ser->len, cs->signature);
+  uint8_t signature[CRABS_SIG_SIZE];
+  crypto_ecdsa_sign(key->private_key, ser->data, ser->len, signature);
+  cs->signature = (uint8_t*)get_clear_memory(CRABS_SIG_SIZE);
+  memcpy(cs->signature, signature, CRABS_SIG_SIZE);
   cs->signature_len = CRABS_SIG_SIZE;
   serialized_buffer_destroy(ser);
   return cs;
@@ -110,7 +116,8 @@ TEST(TestCoSign, InvalidCoSignatureRejected) {
 
   op->co_signers = (co_signature_t*)get_clear_memory(sizeof(co_signature_t));
   strncpy(op->co_signers[0].signer_id, "bob", CRABS_MAX_USER_ID - 1);
-  // Garbage signature.
+  // Garbage signature on the entry's own heap block (op-wire v7 form).
+  op->co_signers[0].signature = (uint8_t*)get_clear_memory(CRABS_SIG_SIZE);
   memset(op->co_signers[0].signature, 0x11, CRABS_SIG_SIZE);
   op->co_signers[0].signature_len = CRABS_SIG_SIZE;
   op->co_signer_count = 1;
@@ -168,8 +175,12 @@ TEST(TestCoSign, DuplicateCoSignerRejected) {
   op->co_signers = (co_signature_t*)get_clear_memory(sizeof(co_signature_t) * 2);
   co_signature_t* cs = make_co_sig(bob_key, "bob", op);
   op->co_signers[0] = *cs;
-  op->co_signers[1] = *cs;  // duplicate
+  // Duplicate signer in slot 1, but with its OWN heap signature block — two
+  // entries sharing one allocation would double-free at operation_destroy.
+  co_signature_t* cs_duplicate = make_co_sig(bob_key, "bob", op);
+  op->co_signers[1] = *cs_duplicate;  // duplicate signer
   op->co_signer_count = 2;
+  free(cs_duplicate);
 
   EXPECT_EQ(state_machine_execute(state, op), CRABS_ERR_DUPLICATE_OPERATION);
   free(cs);

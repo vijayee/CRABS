@@ -6,6 +6,7 @@
 #include "../Util/platform.h"
 #include "../Util/allocator.h"
 #include "../Crypto/crypto.h"
+#include "../Crypto/crypto_dispatch.h"
 #include "../OT/ot_ordered_set.h"
 #include "../OT/ot_document.h"
 #include "../OT/ot_tree.h"
@@ -3493,8 +3494,42 @@ serialized_buffer_t* crabs_serialize_operation(const operation_t* op) {
   // policy (length-prefixed string)
   _write_string16(buf, op->policy);
 
-  // signature (64 bytes raw)
-  _write_bytes(buf, op->signature, CRABS_SIG_SIZE);
+  // signature. v7 replaced the fixed 64-byte slot with a scheme-tagged,
+  // length-prefixed form so PQ signatures (ML-DSA-65 is 3309 bytes) round
+  // trip without truncation:  sig_scheme(1) + sig_len(4le) + sig bytes.
+  // Versions <= 6 keep the fixed 64-byte raw ECDSA slot (unsigned ops there
+  // write 64 zero bytes, matching the pre-v7 writer exactly).
+  if (wire_version >= 7) {
+    _write_uint8(buf, (uint8_t)op->sig_scheme);
+    if (op->signature == NULL && op->signature_len > 0) {
+      // Incoherent op state — refuse rather than emit wire that describes
+      // bytes that do not exist.
+      free(buf->data);
+      free(buf);
+      return NULL;
+    }
+    if (op->signature_len > CRABS_MAX_SIG_SIZE) {
+      free(buf->data);
+      free(buf);
+      return NULL;
+    }
+    _write_uint32_le(buf, op->signature_len);
+    if (op->signature != NULL) {
+      _write_bytes(buf, op->signature, op->signature_len);
+    }
+  } else if (op->signature == NULL || op->signature_len == 0) {
+    // Unsigned op under the legacy layout: 64 zero bytes.
+    uint8_t zero_signature[CRABS_SIG_SIZE] = {0};
+    _write_bytes(buf, zero_signature, CRABS_SIG_SIZE);
+  } else if (op->signature_len != CRABS_SIG_SIZE) {
+    // A v<=6 op must carry the legacy 64-byte signature form; anything else
+    // cannot be represented without changing that layout — refuse.
+    free(buf->data);
+    free(buf);
+    return NULL;
+  } else {
+    _write_bytes(buf, op->signature, CRABS_SIG_SIZE);
+  }
 
   // signer_id (length-prefixed string)
   _write_string16(buf, op->signer_id);
@@ -3728,8 +3763,37 @@ operation_t* crabs_deserialize_operation(const uint8_t* data, size_t len) {
   // policy
   if (!_read_string16(&buf, op->policy, CRABS_MAX_POLICY_EXPR)) goto fail;
 
-  // signature
-  if (!_read_bytes(&buf, op->signature, CRABS_SIG_SIZE)) goto fail;
+  // signature. v7 form: sig_scheme(1) + sig_len(4le) + sig bytes — with
+  // bounds validated BEFORE any allocation. Version <= 6 form: the fixed
+  // 64-byte raw ECDSA slot, parsed into the same heap representation with
+  // signature_len = CRABS_SIG_SIZE. sig_len == 0 is the wire form of an
+  // unsigned op (the pre-v7 64-zero-bytes slot) and parses to
+  // signature == NULL — the verify step fails closed on it.
+  uint8_t signature_scheme_leading = 0;
+  if (op_version >= 7) {
+    if (!_read_uint8(&buf, &signature_scheme_leading)) goto fail;
+    uint32_t sig_len;
+    if (!_read_uint32_le(&buf, &sig_len)) goto fail;
+    if (sig_len > CRABS_MAX_SIG_SIZE) goto fail;
+    if (sig_len > buf.len - buf.offset) goto fail;
+    if (sig_len > 0) {
+      uint8_t* sig_bytes = get_memory(sig_len);
+      if (sig_bytes == NULL) goto fail;
+      if (!_read_bytes(&buf, sig_bytes, sig_len)) {
+        free(sig_bytes);
+        goto fail;
+      }
+      op->signature = sig_bytes;
+      op->signature_len = sig_len;
+    }
+  } else {
+    uint8_t legacy_signature[CRABS_SIG_SIZE];
+    if (!_read_bytes(&buf, legacy_signature, CRABS_SIG_SIZE)) goto fail;
+    if (operation_signature_set(op, legacy_signature, CRABS_SIG_SIZE) !=
+        CRABS_SUCCESS) {
+      goto fail;
+    }
+  }
 
   // signer_id
   if (!_read_string16(&buf, op->signer_id, CRABS_MAX_USER_ID)) goto fail;
@@ -3752,6 +3816,10 @@ operation_t* crabs_deserialize_operation(const uint8_t* data, size_t len) {
   uint8_t scheme;
   if (!_read_uint8(&buf, &scheme)) goto fail;
   op->sig_scheme = (signature_scheme_e)scheme;
+  // v7 carries the scheme tag beside the signature too (writer emits the
+  // same op->sig_scheme in both places) — a mismatching wire is a forged or
+  // hand-built op; fail closed rather than trust the trailing byte alone.
+  if (op_version >= 7 && signature_scheme_leading != scheme) goto fail;
 
   // v1.3: key_id (length-prefixed string)
   if (!_read_string16(&buf, op->key_id, CRABS_MAX_KEY_ID)) goto fail;
@@ -3763,23 +3831,26 @@ operation_t* crabs_deserialize_operation(const uint8_t* data, size_t len) {
   if (cs_count > 0) {
     if (cs_count > CRABS_MAX_CO_SIGNERS) goto fail;
     op->co_signers = get_clear_memory(cs_count * sizeof(co_signature_t));
-    for (uint32_t i = 0; i < cs_count; i++) {
-      if (!_read_string16(&buf, op->co_signers[i].signer_id, CRABS_MAX_USER_ID)) goto fail;
-      if (!_read_string16(&buf, op->co_signers[i].key_id, CRABS_MAX_KEY_ID)) goto fail;
+    for (uint32_t co_signer_index = 0; co_signer_index < cs_count;
+         co_signer_index++) {
+      co_signature_t* co_signer = &op->co_signers[co_signer_index];
+      if (!_read_string16(&buf, co_signer->signer_id, CRABS_MAX_USER_ID)) goto fail;
+      if (!_read_string16(&buf, co_signer->key_id, CRABS_MAX_KEY_ID)) goto fail;
       uint8_t cs_scheme;
       if (!_read_uint8(&buf, &cs_scheme)) goto fail;
-      op->co_signers[i].sig_scheme = (signature_scheme_e)cs_scheme;
+      co_signer->sig_scheme = (signature_scheme_e)cs_scheme;
       uint8_t* cs_sig = NULL;
       uint32_t cs_sig_len = 0;
       if (!_read_bytes32(&buf, &cs_sig, &cs_sig_len)) goto fail;
-      if (cs_sig != NULL && cs_sig_len <= CRABS_SIG_SIZE) {
-        memcpy(op->co_signers[i].signature, cs_sig, cs_sig_len);
-        op->co_signers[i].signature_len = cs_sig_len;
-        free(cs_sig);
-      } else if (cs_sig != NULL) {
+      // Co-signatures are variable length (op-wire v7 heap form; PQ schemes
+      // fit). Bound before keeping the allocation; an empty entry stays
+      // NULL/0 (fails closed at verify, same as the pre-v7 64-zero-pad).
+      if (cs_sig != NULL && cs_sig_len > CRABS_MAX_SIG_SIZE) {
         free(cs_sig);
         goto fail;
       }
+      co_signer->signature = cs_sig;      // ownership moves into op
+      co_signer->signature_len = cs_sig_len;
     }
   }
 

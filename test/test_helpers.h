@@ -39,6 +39,14 @@ void crabs_test_sign_op(crabs_test_env_t* env, operation_t* op);
 // key_version so the state machine's staleness check can pass (R7-04).
 void crabs_test_sign_op_with(attribute_machine_t* am, ecdsa_keypair_t* key, operation_t* op);
 
+// Sign the canonical bytes `message`/`message_len` with an ECDSA key and
+// store the 64-byte signature on the op's heap signature block (op-wire v7).
+// The canonical bytes and signature are identical to signing with
+// crypto_sign_operation directly; only the storage moved to the heap form.
+void crabs_test_op_sign_bytes(const uint8_t private_key[32],
+                              const uint8_t* message, size_t message_len,
+                              operation_t* op);
+
 // R7-08: register_user no longer accepts privileged attribute names (role,
 // admin, owner, ...). Tests that need a role attribute must register the
 // user with no attributes and grant the role via the admin grant_role path.

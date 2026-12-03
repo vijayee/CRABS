@@ -87,7 +87,7 @@ static void sign_as_admin_with_key(operation_t* op, const char* key_id, ecdsa_ke
   op->sig_scheme = ECDSA_SECP256K1;
   op->signer_key_version = attribute_machine_find_user(g_env.am, "admin")->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-  crypto_sign_operation(key->private_key, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 }
 
@@ -798,9 +798,7 @@ TEST(TestKeyOps, VerifyKeyringOpWithoutExplicitRegistryInit) {
 
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   ASSERT_NE(ser, nullptr);
-  ASSERT_EQ(crypto_sign_operation(keyring_kp->private_key, ser->data, ser->len,
-                                  op->signature),
-            CRABS_SUCCESS);
+  crabs_test_op_sign_bytes(keyring_kp->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 
   // Verify through the crypto layer — this lookup must lazy-init the registry.
@@ -811,7 +809,7 @@ TEST(TestKeyOps, VerifyKeyringOpWithoutExplicitRegistryInit) {
   verify_result_t result = crypto_verify_operation_auth_v2(
       master_key, "", g_env.am,
       ser_for_verify->data, ser_for_verify->len,
-      op->signature, CRABS_SIG_SIZE,
+      op->signature, op->signature_len,
       "admin", "lazy-key", ECDSA_SECP256K1, VERIFY_MODE_A);
   EXPECT_TRUE(result.authorized);
   EXPECT_EQ(result.error, CRABS_SUCCESS);

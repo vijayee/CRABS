@@ -12,6 +12,7 @@ extern "C" {
 #include "../src/CRABS/data_model.h"
 #include "../src/Serialization/serialization.h"
 #include "../src/Util/allocator.h"
+#include "test_helpers.h"
 }
 
 // ============================================================
@@ -476,7 +477,7 @@ TEST(TestSchemeVerify, StateMachineDispatchesV2ForSchemeOps) {
   // Sign with the sm-key secret key so v2 verification (key_id=sm-key) passes.
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   ASSERT_NE(ser, nullptr);
-  crypto_ecdsa_sign(sk, ser->data, ser->len, op->signature);
+  crabs_test_op_sign_bytes(sk, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 
   crabs_error_e rc = state_machine_execute(state, op);

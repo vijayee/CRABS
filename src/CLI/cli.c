@@ -1566,8 +1566,16 @@ static crabs_error_e _op_sign_and_execute(cli_node_t* node, operation_t* op) {
         op->signer_key_version = user->key_version;
         serialized_buffer_t* sig_data = crabs_serialize_for_signing(op);
         if (sig_data != NULL) {
-          crypto_ecdsa_sign(signer_key->private_key,
-                            sig_data->data, sig_data->len, op->signature);
+          // Sign into a stack buffer, then store on the op's heap signature
+          // block (op-wire v7). The signing bytes and resulting 64-byte
+          // ECDSA signature are unchanged from the pre-v7 behavior.
+          uint8_t signature[CRABS_SIG_SIZE];
+          if (crypto_ecdsa_sign(signer_key->private_key,
+                                sig_data->data, sig_data->len,
+                                signature) == CRABS_SUCCESS) {
+            operation_signature_set(op, signature, CRABS_SIG_SIZE);
+          }
+          OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
           serialized_buffer_destroy(sig_data);
         }
       }

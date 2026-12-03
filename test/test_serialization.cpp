@@ -11,13 +11,17 @@ extern "C" {
 #include "../src/Scheduler/scheduler.h"
 #include "../src/Crypto/sig_scheme.h"
 #include "../src/Crypto/crypto.h"
+#include "../src/Crypto/pqc.h"
+#include "../src/Crypto/crypto_dispatch.h"
 #include "../src/Attribute/attribute_machine.h"
 #include "../src/CRDT/crdt_merge.h"
 #include "../src/Trigger/trigger.h"
 #include "../src/OT/ot_ordered_set.h"
 #include "../src/Util/allocator.h"
 #include <openssl/sha.h>
+#include <openssl/crypto.h>
 }
+#include "test_helpers.h"
 
 // ============================================================
 // State serialization tests
@@ -281,7 +285,11 @@ TEST(TestSerialization, TestSerializeOperationRoundTrip) {
   original->lock_claim_count = 2;
 
   strncpy(original->policy, "role:admin", CRABS_MAX_POLICY_EXPR - 1);
-  memset(original->signature, 0xCC, CRABS_SIG_SIZE);
+  // Op-wire v7 heap signature form: store 64 opaque bytes on the op.
+  uint8_t opaque_signature_bytes[CRABS_SIG_SIZE];
+  memset(opaque_signature_bytes, 0xCC, CRABS_SIG_SIZE);
+  ASSERT_EQ(operation_signature_set(original, opaque_signature_bytes,
+                                    CRABS_SIG_SIZE), CRABS_SUCCESS);
   strncpy(original->signer_id, "alice", CRABS_MAX_USER_ID - 1);
   original->signer_key_version = 3;
   original->lamport_time = 12345678;
@@ -319,6 +327,8 @@ TEST(TestSerialization, TestSerializeOperationRoundTrip) {
   EXPECT_STREQ(restored->lock_claims[1].resource, "resource_b");
   EXPECT_EQ(memcmp(restored->lock_claims[1].lock_token, original->lock_claims[1].lock_token, CRABS_LOCK_TOKEN_SIZE), 0);
   EXPECT_STREQ(restored->policy, "role:admin");
+  EXPECT_EQ(restored->signature_len, (uint32_t)CRABS_SIG_SIZE);
+  ASSERT_NE(restored->signature, nullptr);
   EXPECT_EQ(memcmp(restored->signature, original->signature, CRABS_SIG_SIZE), 0);
   EXPECT_STREQ(restored->signer_id, "alice");
   EXPECT_EQ(restored->signer_key_version, (uint64_t)3);
@@ -381,7 +391,12 @@ TEST(TestSerialization, TestOperationCarriesAttestationsOnWire) {
   operation_t* original = operation_create(CRABS_OP_CHECK_DEDUP);
   memset(original->uuid, 0x55, CRABS_UUID_SIZE);
   strncpy(original->policy, "@parent/role:writer", CRABS_MAX_POLICY_EXPR - 1);
-  memset(original->signature, 0xDD, CRABS_SIG_SIZE);
+  {
+    uint8_t attestation_op_signature_bytes[CRABS_SIG_SIZE];
+    memset(attestation_op_signature_bytes, 0xDD, CRABS_SIG_SIZE);
+    ASSERT_EQ(operation_signature_set(original, attestation_op_signature_bytes,
+                                      CRABS_SIG_SIZE), CRABS_SUCCESS);
+  }
   strncpy(original->signer_id, "alice", CRABS_MAX_USER_ID - 1);
   original->lamport_time = 42;
   strncpy(original->node_id, "node1", CRABS_MAX_USER_ID - 1);
@@ -1401,12 +1416,16 @@ TEST(TestSerializationV2, TestOperationRoundTripWithCoSigners) {
   strncpy(op->co_signers[0].signer_id, "bob", CRABS_MAX_USER_ID - 1);
   strncpy(op->co_signers[0].key_id, "bob-key-1", CRABS_MAX_KEY_ID - 1);
   op->co_signers[0].sig_scheme = ECDSA_SECP256K1;
+  // Each entry owns its heap signature block (op-wire v7); operation_destroy
+  // frees them individually.
+  op->co_signers[0].signature = (uint8_t*)get_clear_memory(CRABS_SIG_SIZE);
   memset(op->co_signers[0].signature, 0xAA, CRABS_SIG_SIZE);
   op->co_signers[0].signature_len = CRABS_SIG_SIZE;
 
   strncpy(op->co_signers[1].signer_id, "carol", CRABS_MAX_USER_ID - 1);
   strncpy(op->co_signers[1].key_id, "carol-key-1", CRABS_MAX_KEY_ID - 1);
   op->co_signers[1].sig_scheme = ED25519;
+  op->co_signers[1].signature = (uint8_t*)get_clear_memory(CRABS_SIG_SIZE);
   memset(op->co_signers[1].signature, 0xBB, CRABS_SIG_SIZE);
   op->co_signers[1].signature_len = CRABS_SIG_SIZE;
 
@@ -4565,4 +4584,294 @@ TEST(Serialization, StateLoadRejectsNonCanonicalTypeCrdtPair) {
          "refused at load";
 
   serialized_buffer_destroy(buf);
+}
+
+// ============================================================
+// op-wire v7: len-prefixed, scheme-tagged op signatures
+// (PQ identity migration, phase 2 task 2)
+// ============================================================
+
+// A v6 op keeps the FIXED 64-byte signature slot on the wire. Serialized at
+// the pinned version 6 (op_version is part of the signed canonical form, so
+// it is declared before signing), it must parse into the same heap
+// signature representation with signature_len = CRABS_SIG_SIZE and the
+// scheme recorded on the v1.3 scheme byte, and the parsed op's signature
+// must still verify against the ORIGINAL signer's key.
+TEST(TestSerialization, OperationWireV6StillParses) {
+  crabs_test_env_t env;
+  crabs_test_env_init(&env);
+
+  operation_t* original = operation_create(CRABS_OP_LOCK);
+  memset(original->uuid, 0x7E, CRABS_UUID_SIZE);
+  original->resources =
+      (char(*)[CRABS_MAX_USER_ID])malloc(sizeof(char[CRABS_MAX_USER_ID]));
+  strncpy(original->resources[0], "res_v6", CRABS_MAX_USER_ID - 1);
+  original->resource_count = 1;
+  original->required_state =
+      (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->required_state[0] = PROTOCOL_IDLE;
+  original->next_state = (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->next_state[0] = PROTOCOL_LOCKED;
+  strncpy(original->signer_id, "admin", CRABS_MAX_USER_ID - 1);
+  user_t* admin = attribute_machine_find_user(env.am, "admin");
+  ASSERT_NE(admin, nullptr);
+  original->signer_key_version = admin->key_version;
+  original->lamport_time = 42;
+  // Declare v6 BEFORE signing: the canonical form binds the declared wire
+  // version, so the signature covers the v6 claim itself.
+  original->op_version = 6;
+  original->sig_scheme = ECDSA_SECP256K1;
+
+  serialized_buffer_t* canonical = crabs_serialize_for_signing(original);
+  ASSERT_NE(canonical, nullptr);
+  uint8_t signature[CRABS_SIG_SIZE];
+  ASSERT_EQ(crypto_sign_operation(env.admin_key->private_key,
+                                  canonical->data, canonical->len, signature),
+            CRABS_SUCCESS);
+  ASSERT_EQ(operation_signature_set(original, signature, CRABS_SIG_SIZE),
+            CRABS_SUCCESS);
+  serialized_buffer_destroy(canonical);
+
+  serialized_buffer_t* wire = crabs_serialize_operation(original);
+  ASSERT_NE(wire, nullptr);
+
+  operation_t* restored = crabs_deserialize_operation(wire->data, wire->len);
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(restored->op_version, (uint32_t)6);
+  EXPECT_EQ(restored->sig_scheme, ECDSA_SECP256K1);
+  EXPECT_EQ(restored->signature_len, (uint32_t)CRABS_SIG_SIZE);
+  ASSERT_NE(restored->signature, nullptr);
+  EXPECT_EQ(memcmp(restored->signature, original->signature, CRABS_SIG_SIZE), 0);
+
+  // Round-trip verify: the parsed op re-serializes to the SAME signed
+  // canonical form, and its signature verifies against the original key.
+  serialized_buffer_t* restored_canonical = crabs_serialize_for_signing(restored);
+  ASSERT_NE(restored_canonical, nullptr);
+  serialized_buffer_t* original_canonical = crabs_serialize_for_signing(original);
+  ASSERT_NE(original_canonical, nullptr);
+  EXPECT_EQ(restored_canonical->len, original_canonical->len);
+  EXPECT_EQ(memcmp(restored_canonical->data, original_canonical->data,
+                   original_canonical->len), 0);
+  EXPECT_TRUE(crypto_ecdsa_verify(env.admin_key->public_key,
+                                  restored_canonical->data,
+                                  restored_canonical->len,
+                                  restored->signature));
+
+  serialized_buffer_destroy(restored_canonical);
+  serialized_buffer_destroy(original_canonical);
+  serialized_buffer_destroy(wire);
+  operation_destroy(original);
+  operation_destroy(restored);
+  crabs_test_env_destroy(&env);
+}
+
+// A v7 op signed with ML-DSA-65 (3309-byte signature — impossible under the
+// fixed 64-byte slot) must survive the wire round trip intact and verify
+// through the scheme-aware authorization path, with the signer's key
+// resolved from the keyring by scheme.
+TEST(TestSerialization, OperationWireV7RoundTripMlDsa) {
+  crypto_sig_scheme_init();
+  crabs_test_env_t env;
+  crabs_test_env_init(&env);
+
+  // ML-DSA-65 keypair. The keyring still caps public keys at
+  // CRABS_MAX_PUBLIC_KEY (512 bytes — too small for a 1952-byte ML-DSA key),
+  // so the signer identity wiring for PQ schemes (phase 2 task 4) is out of
+  // scope here; the scheme-aware DISPATCH verifies the signature directly.
+  uint8_t mldsa_public_key[CRABS_MLDSA65_PK_SIZE];
+  uint8_t mldsa_secret_key[CRABS_MLDSA65_SK_SIZE];
+  ASSERT_EQ(crypto_mldsa65_keypair(mldsa_public_key, mldsa_secret_key),
+            CRABS_SUCCESS);
+  user_t* admin = attribute_machine_find_user(env.am, "admin");
+  ASSERT_NE(admin, nullptr);
+
+  operation_t* original = operation_create(CRABS_OP_LOCK);
+  memset(original->uuid, 0x6D, CRABS_UUID_SIZE);
+  original->resources =
+      (char(*)[CRABS_MAX_USER_ID])malloc(sizeof(char[CRABS_MAX_USER_ID]));
+  strncpy(original->resources[0], "res_mldsa", CRABS_MAX_USER_ID - 1);
+  original->resource_count = 1;
+  original->required_state =
+      (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->required_state[0] = PROTOCOL_IDLE;
+  original->next_state = (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->next_state[0] = PROTOCOL_LOCKED;
+  strncpy(original->signer_id, "admin", CRABS_MAX_USER_ID - 1);
+  original->signer_key_version = admin->key_version;
+  original->lamport_time = 43;
+  original->sig_scheme = DILITHIUM_3;
+  // The key_id still names the intended keyring slot: the scheme tag on the
+  // wire is what any PQ-capable verifier resolves by.
+  strncpy(original->key_id, "mldsa-key", CRABS_MAX_KEY_ID - 1);
+
+  serialized_buffer_t* canonical = crabs_serialize_for_signing(original);
+  ASSERT_NE(canonical, nullptr);
+  uint8_t mldsa_signature[CRABS_MLDSA65_SIG_SIZE];
+  uint32_t mldsa_signature_len = sizeof(mldsa_signature);
+  ASSERT_EQ(crypto_dispatch_sign(DILITHIUM_3, mldsa_secret_key,
+                                 CRABS_MLDSA65_SK_SIZE,
+                                 canonical->data, canonical->len,
+                                 mldsa_signature, sizeof(mldsa_signature),
+                                 &mldsa_signature_len),
+            CRABS_SUCCESS);
+  ASSERT_EQ(mldsa_signature_len, (uint32_t)CRABS_MLDSA65_SIG_SIZE);
+  ASSERT_EQ(operation_signature_set(original, mldsa_signature,
+                                    mldsa_signature_len),
+            CRABS_SUCCESS);
+  serialized_buffer_destroy(canonical);
+
+  serialized_buffer_t* wire = crabs_serialize_operation(original);
+  ASSERT_NE(wire, nullptr);
+
+  operation_t* restored = crabs_deserialize_operation(wire->data, wire->len);
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(restored->op_version, (uint32_t)CRABS_OP_FORMAT_VERSION);
+  EXPECT_EQ(restored->sig_scheme, DILITHIUM_3);
+  EXPECT_EQ(restored->signature_len, (uint32_t)CRABS_MLDSA65_SIG_SIZE);
+  ASSERT_NE(restored->signature, nullptr);
+  EXPECT_EQ(memcmp(restored->signature, mldsa_signature,
+                   CRABS_MLDSA65_SIG_SIZE), 0);
+
+  // Verify through the scheme-aware dispatch: the parsed op re-serializes to
+  // the SAME signed canonical form, and the signature verifies under the
+  // ORIGINAL ML-DSA public key.
+  // NOTE: the v2 authorization path resolves signer keys through the
+  // keyring, whose CRABS_MAX_PUBLIC_KEY buffer (512) is still too small for
+  // a 1952-byte ML-DSA key — scheme-aware user identity (phase 2 task 4)
+  // widens it. Until then the raw dispatch verifies the bytes directly.
+  serialized_buffer_t* restored_canonical = crabs_serialize_for_signing(restored);
+  ASSERT_NE(restored_canonical, nullptr);
+  serialized_buffer_t* original_canonical = crabs_serialize_for_signing(original);
+  ASSERT_NE(original_canonical, nullptr);
+  EXPECT_EQ(restored_canonical->len, original_canonical->len);
+  EXPECT_EQ(memcmp(restored_canonical->data, original_canonical->data,
+                   original_canonical->len), 0);
+  EXPECT_EQ(crypto_dispatch_verify(DILITHIUM_3, mldsa_public_key,
+                                   CRABS_MLDSA65_PK_SIZE,
+                                   restored_canonical->data,
+                                   restored_canonical->len,
+                                   restored->signature,
+                                   restored->signature_len),
+            CRABS_SUCCESS);
+
+  serialized_buffer_destroy(restored_canonical);
+  serialized_buffer_destroy(original_canonical);
+  serialized_buffer_destroy(wire);
+  operation_destroy(original);
+  operation_destroy(restored);
+  OPENSSL_cleanse(mldsa_secret_key, sizeof(mldsa_secret_key));
+  crabs_test_env_destroy(&env);
+}
+
+// Truncation sweep over the v7 signature region (reader bounds): a heap-exact
+// serialized op carrying a long (ML-DSA-sized) signature must fail closed for
+// every truncation short of the full blob — the signature section is
+// sig_scheme(1) + sig_len(4le) + sig(sig_len), so a truncated sig reads past
+// the declared buffer or misses the tail sections entirely.
+TEST(TestSerialization, OperationWireV7SignatureTruncationSweep) {
+  crabs_test_env_t env;
+  crabs_test_env_init(&env);
+
+  operation_t* original = operation_create(CRABS_OP_LOCK);
+  memset(original->uuid, 0x4B, CRABS_UUID_SIZE);
+  original->resources =
+      (char(*)[CRABS_MAX_USER_ID])malloc(sizeof(char[CRABS_MAX_USER_ID]));
+  strncpy(original->resources[0], "res_trunc", CRABS_MAX_USER_ID - 1);
+  original->resource_count = 1;
+  original->required_state =
+      (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->required_state[0] = PROTOCOL_IDLE;
+  original->next_state = (protocol_state_e*)malloc(sizeof(protocol_state_e));
+  original->next_state[0] = PROTOCOL_LOCKED;
+  strncpy(original->signer_id, "admin", CRABS_MAX_USER_ID - 1);
+  original->lamport_time = 44;
+
+  // Heap-exact signature bytes: 300 (a plausible PQ-signature length the
+  // reader must bound without trusting).
+  uint8_t long_signature[300];
+  memset(long_signature, 0x5C, sizeof(long_signature));
+  ASSERT_EQ(operation_signature_set(original, long_signature,
+                                    sizeof(long_signature)),
+            CRABS_SUCCESS);
+
+  serialized_buffer_t* wire = crabs_serialize_operation(original);
+  ASSERT_NE(wire, nullptr);
+  // Control: the intact wire parses.
+  operation_t* intact = crabs_deserialize_operation(wire->data, wire->len);
+  ASSERT_NE(intact, nullptr);
+  EXPECT_EQ(intact->signature_len, (uint32_t)sizeof(long_signature));
+  operation_destroy(intact);
+
+  // Locate the signature region: the bytes are heap-exact 300×0x5C, so find
+  // that run; the 1-byte scheme tag + 4-byte sig_len LE sit right before it.
+  size_t sig_bytes_offset = 0;
+  bool signature_run_found = false;
+  for (size_t scan = 0; scan + sizeof(long_signature) <= wire->len; scan++) {
+    bool run_matches = true;
+    for (size_t run_index = 0; run_index < sizeof(long_signature);
+         run_index++) {
+      if (wire->data[scan + run_index] != 0x5C) {
+        run_matches = false;
+        break;
+      }
+    }
+    if (run_matches) {
+      sig_bytes_offset = scan;
+      signature_run_found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(signature_run_found);
+  ASSERT_GE(sig_bytes_offset, 5u);
+  const size_t sig_len_field_offset = sig_bytes_offset - 4;
+  uint32_t sig_len_le = 0;
+  memcpy(&sig_len_le, wire->data + sig_len_field_offset, 4);
+  EXPECT_EQ(sig_len_le, (uint32_t)sizeof(long_signature));
+  EXPECT_EQ(wire->data[sig_bytes_offset - 5],
+            (uint8_t)SCHEME_UNSPECIFIED);
+
+  std::vector<uint8_t> truncated(wire->data, wire->data + wire->len);
+  // Byte-exhaustive truncation: cut EVERY prefix-length shorter than the
+  // full blob at the signature's own tail — each must refuse (a truncated
+  // declared sig read stops before the sig completes, or the tail sections
+  // and the full-consumption check fail).
+  for (size_t cut = 1; cut < sizeof(long_signature); cut++) {
+    EXPECT_EQ(crabs_deserialize_operation(truncated.data(),
+                                          truncated.size() - cut),
+              nullptr)
+        << "truncating " << cut << " byte(s) from the signature tail must "
+        << "fail closed";
+  }
+
+  // Over-long declared sig_len (past both the buffer AND the scheme-wide
+  // ceiling) must be refused without any allocation-driven crash: rewrite the
+  // sig_len field in place to 0xFFFFFFFF.
+  uint8_t* sig_len_field = truncated.data() + sig_len_field_offset;
+  sig_len_field[0] = 0xFF;
+  sig_len_field[1] = 0xFF;
+  sig_len_field[2] = 0xFF;
+  sig_len_field[3] = 0xFF;  // 0xFFFFFFFF > CRABS_MAX_SIG_SIZE
+  EXPECT_EQ(crabs_deserialize_operation(truncated.data(), truncated.size()),
+            nullptr);
+
+  // An op with NO signature at all serializes to a declared-length-0
+  // signature section and parses back UNSIGNED (signature == NULL, len 0),
+  // matching the pre-v7 unsigned-op round-trip behavior (the old 64 zero
+  // bytes parsed into a fixed buffer).
+  operation_t* unsigned_op = operation_create(CRABS_OP_LOCK);
+  memset(unsigned_op->uuid, 0x4C, CRABS_UUID_SIZE);
+  serialized_buffer_t* unsigned_wire = crabs_serialize_operation(unsigned_op);
+  ASSERT_NE(unsigned_wire, nullptr);
+  operation_t* unsigned_restored =
+      crabs_deserialize_operation(unsigned_wire->data, unsigned_wire->len);
+  ASSERT_NE(unsigned_restored, nullptr);
+  EXPECT_EQ(unsigned_restored->signature, nullptr);
+  EXPECT_EQ(unsigned_restored->signature_len, 0u);
+  serialized_buffer_destroy(unsigned_wire);
+  operation_destroy(unsigned_op);
+  operation_destroy(unsigned_restored);
+
+  serialized_buffer_destroy(wire);
+  operation_destroy(original);
+  crabs_test_env_destroy(&env);
 }

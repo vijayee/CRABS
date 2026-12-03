@@ -9,6 +9,7 @@ extern "C" {
 #include "../src/Serialization/serialization.h"
 #include "../src/TxManager/tx_manager_memory.h"
 #include "../src/CRDT/crdt_merge.h"
+#include "../src/Util/allocator.h"
 }
 #include "test_helpers.h"
 
@@ -155,7 +156,7 @@ protected:
     op->lamport_time = ++lamport_counter;
     serialized_buffer_t* ser = crabs_serialize_for_signing(op);
     if (ser != NULL) {
-      crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+      crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
       serialized_buffer_destroy(ser);
     }
   }
@@ -856,7 +857,8 @@ TEST_F(TestStateMachine, ModeBKeyringSignedOperationEnforcesMinKeyVersionFloor) 
   ASSERT_EQ(scheme_vtable->sign(private_key, private_key_len,
                                 ser->data, ser->len, signature, &signature_len),
             CRABS_SUCCESS);
-  memcpy(op->signature, signature, CRABS_SIG_SIZE);
+  ASSERT_EQ(operation_signature_set(op, signature, signature_len),
+            CRABS_SUCCESS);
   serialized_buffer_destroy(ser);
 
   EXPECT_EQ(state_machine_execute(state, op), CRABS_ERR_KEY_STALE);
@@ -902,15 +904,24 @@ TEST_F(TestStateMachine, ModeBPrimarySignerCannotDoubleAsCoSigner) {
   ASSERT_NE(op->co_signers, nullptr);
   serialized_buffer_t* co_ser = crabs_serialize_for_signing(op);
   ASSERT_NE(co_ser, nullptr);
+  uint8_t co_signature_bytes[CRABS_SIG_SIZE];
   strncpy(op->co_signers[0].signer_id, "alice", CRABS_MAX_USER_ID - 1);
   ASSERT_EQ(crypto_ecdsa_sign(alice_key->private_key, co_ser->data, co_ser->len,
-                              op->co_signers[0].signature),
+                              co_signature_bytes),
             CRABS_SUCCESS);
+  // Per-slot heap signature block (op-wire v7): two entries must never share
+  // one allocation — operation_destroy frees each entry's block.
+  op->co_signers[0].signature =
+      (uint8_t*)get_clear_memory(CRABS_SIG_SIZE);
+  memcpy(op->co_signers[0].signature, co_signature_bytes, CRABS_SIG_SIZE);
   op->co_signers[0].signature_len = CRABS_SIG_SIZE;
   strncpy(op->co_signers[1].signer_id, "bob", CRABS_MAX_USER_ID - 1);
   ASSERT_EQ(crypto_ecdsa_sign(bob_key->private_key, co_ser->data, co_ser->len,
-                              op->co_signers[1].signature),
+                              co_signature_bytes),
             CRABS_SUCCESS);
+  op->co_signers[1].signature =
+      (uint8_t*)get_clear_memory(CRABS_SIG_SIZE);
+  memcpy(op->co_signers[1].signature, co_signature_bytes, CRABS_SIG_SIZE);
   op->co_signers[1].signature_len = CRABS_SIG_SIZE;
   serialized_buffer_destroy(co_ser);
   op->co_signer_count = 2;
@@ -1449,7 +1460,7 @@ static void sign_as(operation_t* op, attribute_machine_t* signing_am,
   op->lamport_time = ++(*signer_lamport);
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser != NULL) {
-    crypto_sign_operation(key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
   }
 }
@@ -1732,8 +1743,7 @@ TEST_F(TestStateMachine, DomainCheckModeBSovereignRejected) {
   op->lamport_time = ++lamport_counter;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   ASSERT_NE(ser, nullptr);
-  crypto_sign_operation(alice_key->private_key, ser->data, ser->len,
-                        op->signature);
+  crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
   serialized_buffer_destroy(ser);
 
   EXPECT_EQ(state_machine_execute(state, op), CRABS_ERR_NOT_ITEM_WRITER);
@@ -2559,8 +2569,7 @@ TEST_F(TestStateMachine, LocalMaterializedEntryIsReplayBarrier) {
   // monotonicity (R7-11) is checked before the crypto result matters here.
   serialized_buffer_t* ser = crabs_serialize_for_signing(replay);
   ASSERT_NE(ser, nullptr);
-  crypto_sign_operation(alice_key->private_key, ser->data, ser->len,
-                        replay->signature);
+  crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, replay);
   serialized_buffer_destroy(ser);
 
   EXPECT_EQ(state_machine_execute(state, replay), CRABS_ERR_ALREADY_EXECUTED);

@@ -221,7 +221,7 @@ TEST_F(TestAttrMachine, KeyRefreshViaStateMachine) {
   op->signer_key_version = old_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser) {
-    crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
   }
 
@@ -324,7 +324,7 @@ TEST_F(TestAttrMachine, PolicyEnforcementNoRole) {
   op->signer_key_version = alice->key_version;
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser) {
-    crypto_sign_operation(alice_key->private_key, ser->data, ser->len, op->signature);
+    crabs_test_op_sign_bytes(alice_key->private_key, ser->data, ser->len, op);
     serialized_buffer_destroy(ser);
   }
 

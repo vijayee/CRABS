@@ -792,7 +792,13 @@ TEST(DedupIntegration, StateMachineRejectsPerUserDuplicate) {
   strncpy(op1->lock_claims[0].resource, "res1", CRABS_MAX_USER_ID - 1);
   memset(op1->lock_claims[0].lock_token, 0x01, CRABS_LOCK_TOKEN_SIZE);
   strncpy(op1->policy, "role:admin", CRABS_MAX_POLICY_EXPR - 1);
-  memset(op1->signature, 0, CRABS_SIG_SIZE);
+  // Op-wire v7 heap signature form: the dedup guard never verifies, so a
+  // zero-filled signature block stands in for the executed op's signature.
+  {
+    uint8_t zero_signature_bytes[CRABS_SIG_SIZE] = {0};
+    ASSERT_EQ(operation_signature_set(op1, zero_signature_bytes,
+                                      CRABS_SIG_SIZE), CRABS_SUCCESS);
+  }
 
   // The dedup guard should pass (alice hasn't voted yet)
   crabs_error_e guard_result = dedup_check_guard(state, op1);
