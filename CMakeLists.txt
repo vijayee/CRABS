@@ -25,8 +25,10 @@ set(CRABS_HARDENING_FLAGS
 option(CRABS_SANITIZE "Build CRABS targets with AddressSanitizer + UBSan" OFF)
 set(CRABS_SANITIZE_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
 
-file(GLOB_RECURSE C_SRC "src/*/*.c")
-file(GLOB_RECURSE C_INC "src/*/*.h")
+# CONFIGURE_DEPENDS re-runs the globs on rebuild so newly added files are
+# picked up without a manual reconfigure.
+file(GLOB_RECURSE C_SRC CONFIGURE_DEPENDS "src/*/*.c")
+file(GLOB_RECURSE C_INC CONFIGURE_DEPENDS "src/*/*.h")
 
 include(CTest)
 

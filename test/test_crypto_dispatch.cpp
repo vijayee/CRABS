@@ -64,6 +64,9 @@ TEST(CryptoDispatch, UnknownSchemeAndShortCapsRefused) {
   ASSERT_EQ(CRABS_ERR_INVALID_PARAM,
             crypto_dispatch_keygen(ECDSA_P384, pk, 4 /*too small*/, &pk_len,
                                    sk, sizeof(sk), &sk_len));
+  ASSERT_EQ(CRABS_ERR_INVALID_PARAM,
+            crypto_dispatch_keygen(ECDSA_P384, pk, sizeof(pk), &pk_len,
+                                   sk, 4 /*too small*/, &sk_len));
   // exact-size sign buffers accepted; short sig_cap refused
   ASSERT_EQ(CRABS_SUCCESS,
             crypto_dispatch_keygen(ECDSA_P384, pk, sizeof(pk), &pk_len,
@@ -77,4 +80,28 @@ TEST(CryptoDispatch, UnknownSchemeAndShortCapsRefused) {
   ASSERT_EQ(CRABS_ERR_INVALID_PARAM,
             crypto_dispatch_sign(ECDSA_P384, sk, 3 /*wrong sk_len*/, message,
                                  sizeof(message) - 1, sig, sizeof(sig), &sig_len));
+}
+
+TEST(CryptoDispatch, LengthsZeroedOnFailure) {
+  uint8_t pk[CRABS_MAX_PUBLIC_KEY], sk[CRABS_MAX_SECRET_KEY];
+  // Seed stale sizes so the assertions below prove the refusal itself
+  // zeroes the output lengths, not leftover zeros from initialization.
+  uint32_t pk_len = 0xABCD, sk_len = 0xABCD;
+  ASSERT_EQ(CRABS_ERR_INVALID_PARAM,
+            crypto_dispatch_keygen(ECDSA_P384, pk, sizeof(pk), &pk_len,
+                                   sk, 4 /*sk_cap too small*/, &sk_len));
+  ASSERT_EQ(0U, pk_len);
+  ASSERT_EQ(0U, sk_len);
+
+  // Refused sign (short sig_cap) zeroes the signature length too.
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_dispatch_keygen(ECDSA_P384, pk, sizeof(pk), &pk_len,
+                                   sk, sizeof(sk), &sk_len));
+  const uint8_t message[] = "zeroing check";
+  uint8_t sig[CRABS_MAX_SIG_SIZE];
+  uint32_t sig_len = 0xABCD;
+  ASSERT_EQ(CRABS_ERR_INVALID_PARAM,
+            crypto_dispatch_sign(ECDSA_P384, sk, sk_len, message,
+                                 sizeof(message) - 1, sig, 4, &sig_len));
+  ASSERT_EQ(0U, sig_len);
 }

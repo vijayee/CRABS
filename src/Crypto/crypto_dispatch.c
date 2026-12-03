@@ -43,10 +43,18 @@ crabs_error_e crypto_dispatch_keygen(signature_scheme_e scheme,
                                      uint8_t* pk, uint32_t pk_cap, uint32_t* pk_len,
                                      uint8_t* sk, uint32_t sk_cap, uint32_t* sk_len) {
   const signature_vtable_t* vtable = crypto_sig_scheme_get(scheme);
-  if (vtable == NULL) return CRABS_ERR_INVALID_PARAM;
+  if (vtable == NULL) {
+    if (pk_len != NULL) *pk_len = 0;
+    if (sk_len != NULL) *sk_len = 0;
+    return CRABS_ERR_INVALID_PARAM;
+  }
   if (pk == NULL || pk_len == NULL || sk == NULL || sk_len == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
+  // Failure contract: the output lengths are zeroed on every refusal, so
+  // callers never see stale sizes carried over from a previous call.
+  *pk_len = 0;
+  *sk_len = 0;
   const uint32_t public_key_size = (uint32_t)vtable->properties.public_key_size;
   const uint32_t secret_key_size = (uint32_t)vtable->properties.secret_key_size;
   if (pk_cap < public_key_size || sk_cap < secret_key_size) {
@@ -76,14 +84,22 @@ crabs_error_e crypto_dispatch_sign(signature_scheme_e scheme,
                                    const uint8_t* message, size_t message_len,
                                    uint8_t* sig, uint32_t sig_cap, uint32_t* sig_len) {
   const signature_vtable_t* vtable = crypto_sig_scheme_get(scheme);
-  if (vtable == NULL) return CRABS_ERR_INVALID_PARAM;
+  if (vtable == NULL) {
+    if (sig_len != NULL) *sig_len = 0;
+    return CRABS_ERR_INVALID_PARAM;
+  }
   if (sk == NULL || message == NULL || sig == NULL || sig_len == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
+  // Failure contract: the output length is zeroed on every refusal, so
+  // callers never see a stale size carried over from a previous call.
+  *sig_len = 0;
   const uint32_t secret_key_size = (uint32_t)vtable->properties.secret_key_size;
   const uint32_t signature_size = (uint32_t)vtable->properties.signature_size;
   // The vtable sign functions take a 32-bit message length; reject anything
-  // that cannot be represented rather than truncating.
+  // that cannot be represented rather than truncating. Empty messages are
+  // also refused here deliberately: the dispatch layer refuses empty
+  // messages uniformly, while direct vtable use is looser.
   if (message_len == 0 || message_len > (size_t)UINT32_MAX) {
     return CRABS_ERR_INVALID_PARAM;
   }
@@ -117,6 +133,9 @@ crabs_error_e crypto_dispatch_verify(signature_scheme_e scheme,
   if (pk == NULL || message == NULL || sig == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
+  // Empty messages are refused here deliberately, for symmetry with
+  // crypto_dispatch_sign: the dispatch layer refuses empty messages
+  // uniformly, while direct vtable use is looser.
   if (message_len == 0 || message_len > (size_t)UINT32_MAX) {
     return CRABS_ERR_INVALID_PARAM;
   }
