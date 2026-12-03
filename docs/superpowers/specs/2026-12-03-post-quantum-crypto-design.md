@@ -1,0 +1,120 @@
+# Post-Quantum Cryptography Integration — Design
+
+- **Date:** 2026-12-03
+- **Status:** Approved (brainstorming phase 1 scope)
+- **Motivation:** Government (CISA/NSA) and major-vendor PQ-transition guidance: "harvest now, decrypt later" worsens as AI-assisted cryptanalysis matures. CRABS's cryptographic core (pairing-based CP-ABE on BLS12-381, ECDSA secp256k1, ECIES envelopes) is entirely Shor-vulnerable. `docs/CRABS.md` already documents this gap ("no post-quantum security").
+- **Goal:** opt-in, end-to-end post-quantum confidentiality and machine identity as *configurable options* in CRABS, with full backwards compatibility and zero behavior change until a protocol flips a config knob.
+
+## Decisions made during brainstorming
+
+1. **Phased path.** Phase 1 (this design): standard PQ primitives via OpenSSL 3.5 — hybrid key envelopes, dual-split content sealing, ML-DSA signatures. Phase 2 (follow-on): lattice CP-ABE implemented in the openabe-c fork (`/home/victor/Workspace/src/github.com/vijayee/openabe-to-c/openabe-c`, canonical fork; CRABS pulls it as the `deps/openabe-c` submodule pin), landing behind a scheme-level seam. Phase 3 (optional, later): per-machine lineage-derived PQ keys (machine-minting precedent) to tighten the seal blast radius.
+2. **PQ-ABE is not a phase-1 option.** No PQ attribute-based encryption is standardized, implemented by any maintained library, or on a NIST/ETSI track. PQ confidentiality of content is therefore achieved compositionally (dual-split), not by replacing the ABE core. The ABE policy layer stays exactly as-is; a future vetted PQ-ABE slots into the same seam.
+3. **Backend: OpenSSL 3.5.x LTS**, vendored, static, on both targets. Native CMake links the vendored `libcrypto.a` (system libcrypto is 3.0.x, no PQ, and distro timelines for 3.5 are unreliable). Wasm staging bumps `/tmp/openssl-3.4.0` → `/tmp/openssl-3.5.0` (same no-asm emcc workflow). ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204) — both natively enabled in 3.5; no new third-party PQ dependency.
+4. **Trust model: unchanged in shape.** The protocol creator already holds the ABE master key. The protocol-seal ML-KEM secret key is held in the same creator trust domain and distributed to machines through the same envelope channel. Post-Shor blast radius: one leaked seal secret retroactively opens that protocol's dual-split artifacts — the *same* exposure the ABE master secret already carries. No new trusted role is introduced.
+5. **Per-protocol seal, not per-recipient:** content PQ halves wrap to the protocol's seal pubkey (one wrap per ciphertext, no recipient enumeration in the encrypt API). Machines decapsulate directly (end-to-end preserved, no re-encryption intermediary). Per-machine lineage keys remain a later tightening option.
+
+## Configuration model
+
+All cryptography is selection-driven; nothing is hardcoded at call sites.
+
+```c
+typedef enum { CRABS_ENVELOPE_ECIES_V3 = 0, CRABS_ENVELOPE_HYBRID_MLKEM_V4 = 1 } envelope_alg_t;
+typedef enum { CRABS_CONTENT_ABE_ONLY = 0, CRABS_CONTENT_DUAL_SPLIT_SEALED = 1 } content_alg_t;
+typedef enum { CRABS_SIG_ECDSA_SECP256K1 = 0, CRABS_SIG_MLDSA65 = 1 } sig_alg_t;
+
+typedef struct {
+    envelope_alg_t envelope_write;       /* algorithm for NEW envelopes */
+    uint32_t       envelope_accept_mask; /* bitmask of versions/algos accepted on read */
+    content_alg_t  content_write;
+    uint32_t       content_accept_mask;
+    sig_alg_t      sig_write;
+    uint32_t       sig_accept_mask;
+} crypto_config_t;
+```
+
+- **Write/accept split is the backwards-compatibility mechanism.** New artifacts use `*_write`; reads accept anything in `*_accept_mask`. Defaults: write = classic, accept = everything implemented. Upgrading the library changes no behavior; flipping to PQ is a per-protocol opt-in; a protocol may pin accept to classic-only to refuse PQ artifacts (or PQ-only when its fleet is converted).
+- Same shape as the existing `hlc.replay_policy` ordering config: **config is never serialized in-band**. Ciphertext/envelope headers carry algorithm/version tags; parses route on the tag, config only governs what is *permitted*.
+- Sig config maps onto the existing `sig_scheme.h` registry (scheme ID 0x09 = ML-DSA-65, the standardized Dilithium3 slot). Registry gains per-scheme `signature_size`; all call sites assuming `CRABS_SIG_SIZE` (64 B) become len-prefixed variable-length.
+- KDF and AEAD are configurable seams with one implemented value each for now: HKDF-SHA-256 and AES-256-GCM.
+- Bindings reach C capability parity (JS↔C parity goal): N-API options gain the crypto-config fields (`Node.create(id, { crypto: ... })`); wasm gains config setters. Config is caller-owned, never serialized.
+
+## Seam 1 — Hybrid key envelope (v3 → v4)
+
+Classic v3 (ECIES: secp256k1 ECDH + AES-256-GCM wrapping the serialized ABE user key) is unchanged and remains default. v4:
+
+```
+format_version 0x04
+| header identical to v3 (user_id, state_version, attributes_hash, issued_at, expires_at)
+| enc_alg byte            (0x00 ECIES, 0x01 hybrid)
+| pk_kem_recipient id     (32 B, assigned at registration; binds the wrap to that PQ key)
+| encap: ML-KEM-768 ciphertext blob (1,088 B fixed)
+| sk_abe: AES-256-GCM sealed under ks = HKDF(ECDH_ss ‖ kem_ss)   (len + bytes)
+| envelope signature (now len-prefixed, scheme-specific)
+```
+
+- `CRABS_KEY_ENVELOPE_MAX_SIZE` 8192 → 16384. The fixed ceiling must absorb the +1,122 B hybrid wrap **and** a PQ-signed envelope (an ML-DSA-65 envelope signature adds ~3,245 B over the 64 B ECDSA field), so the ceiling is raised generously rather than tuned to one scheme.
+- Recipient registration gains an optional ML-KEM-768 pubkey (1,184 B). Envelope creation with v4 config and a recipient lacking a registered PQ key fails with `CRABS_ERR_RECIPIENT_UNREGISTERED` — never a silent v3 fallback.
+- v2 (cleartext sk_abe) stays hard-rejected; v3 stays in the default accept mask.
+- Decryption: recipient's ECDSA/ECDH private key + ML-KEM secret both required. ECDH and ML-KEM decapsulation both feed HKDF; either layer alone yields no secret material.
+
+## Seam 2 — Dual-split content sealing (`crypto_content_seal` / `crypto_content_open`)
+
+A new opt-in container format (v1); the classic path (`crypto_abe_encrypt` + caller-side AEAD) is untouched and retains its meaning.
+
+**Seal:**
+
+1. `CEK` = 32 random bytes.
+2. `K_abe = HKDF(CEK, "abe-half")` — wrapped by CP-ABE under the policy (the *who* layer, unchanged mechanics).
+3. `K_pq = HKDF(CEK, "pq-half")` — sealed under the protocol seal: `ct, ss = ML-KEM-768.encapsulate(seal_pk)`; part = `ct ∔ AES-GCM(ss, K_pq)`.
+4. `K = HKDF(K_abe ‖ K_pq)` — the *actual* AEAD key is a joint function of both halves.
+5. `payload = AES-256-GCM(K, plaintext)`.
+
+Container layout:
+
+```
+magic(4) | ver(1) | policy (var, len-prefixed)
+| abe_part  = crypto_abe_encrypt(policy, K_abe)
+| seal_part = ML-KEM-768 ct (1,088 B) + AES-GCM(ss, K_pq) masked half
+| payload   = AES-256-GCM(HKDF(K_abe‖K_pq), plaintext)
+```
+
+**Open** (machine): its ABE user key satisfying the policy recovers `K_abe`; its protocol seal secret decapsulates `ss` and unmasks `K_pq`; `K = HKDF(K_abe‖K_pq)` unseals the payload. Missing either half fails closed.
+
+**Security story (era by era):**
+- Today: both halves independent and unbroken.
+- Shor era: pairing math falls → ABE half readable to anyone → payload *still* requires the ML-KEM half (no known quantum weakness; best attacks are classical lattice sieves at ~2^140+ for ML-KEM-768).
+- Residual risk: theft of a live seal secret — the same exposure class as the ABE master secret today.
+
+## Seam 3 — ML-DSA-65 signatures (registry slot 0x09)
+
+- New `sig_scheme` vtable implementation backed by OpenSSL 3.5 EVP; `is_post_quantum = true`.
+- Sizes: sig 3,309 B, pk 1,952 B, sk 4,032 B. Every call site that assumes 64-byte signatures (envelope signature field, op signing, wasm exports) becomes len-prefixed.
+- Opt-in via `sig_write`; acceptance via `sig_accept_mask`. Default remains ECDSA secp256k1.
+
+## Build integration
+
+- **Native:** vendored OpenSSL 3.5.x built as `no-shared no-docs` `libcrypto.a`; CMake links it in the slot system OpenSSL occupies today (after OpenABE/RELIC). Version pinned and documented in the vendored tree.
+- **Wasm:** staging workflow bumps to `/tmp/openssl-3.5.0` (no-asm, emcc), headers re-staged at `/tmp/wasm-openssl-headers`; documented in `bindings/wasm/README.md` §"Rebuilding from source".
+- **Artifact pipeline (per CLAUDE.md freshness rule):** fork `build_wasm.sh` (RELIC + OpenABE archives from the pinned submodule) → CRABS `build_wasm.sh` → recopy `bindings/wasm/`, `examples/video_platform_p2p/public/`, `cookbook/site/dist/assets/wasm/` → rerun both binding test suites.
+- **openabe-c fork: no changes in phase 1** (no gitlink bump). Phase 2 develops in the canonical fork and arrives as a submodule bump.
+- **Size estimate:** +~60–90 KB compiled on the ~1.9 MB wasm artifact.
+
+## Error handling
+
+- New typed errors: `CRABS_ERR_PQ_KEM_SETUP` (malformed seal/recipient pubkey), `CRABS_ERR_ALG_DISABLED` (accept-mask refuses the tagged algorithm), `CRABS_ERR_RECIPIENT_UNREGISTERED` (v4 config, no PQ key registered). Decapsulation failure ≡ AEAD tag failure → `CRABS_ERR_UNAUTHORIZED` family; callers can never distinguish which half failed.
+- Fail closed on ambiguity: a v4-tagged envelope with a wrong-length KEM blob rejects at parse; no fallback to weaker formats.
+- Zeroization: all secret intermediates (`ss`, `K_abe`, `K_pq`, `K`, ML-DSA secret keys) are `OPENSSL_cleanse`d; destroy functions NULL-tolerant per key patterns.
+
+## Testing
+
+- **Unit (C):** round trips per seam (envelope v4, dual-split, ML-DSA), accept-mask rejection both directions, fail-closed corpus (truncated KEM blobs, wrong-length sigs, v2 cleartext still rejected), zeroization checks under ASan/valgrind.
+- **Interop KATs:** known-answer vectors for ML-KEM/ML-DSA generated once against OpenSSL's CLI to prove API usage matches the reference implementation.
+- **Bindings:** wasm + node suites cover every new export (parity goal); run after artifact recopy.
+- **Property:** extend the stress+property harness with dual-split round trips over random policies/seal lineages (encrypt→decrypt identity).
+
+## Explicitly out of scope (phase 1)
+
+- Lattice CP-ABE (phase 2, in the openabe-c fork).
+- Per-machine lineage PQ keys (phase 3, optional).
+- SLH-DSA wiring (ML-DSA suffices; SLH-DSA available from the same backend later).
+- PQ for Raft transport (stays delegated to the host transport per the documented trust model; hybrid envelopes cover protocol-layer key delivery).
