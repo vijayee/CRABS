@@ -11,6 +11,7 @@
 #include "../CRABS/data_model.h"
 #include "../Trigger/trigger.h"
 #include "../Crypto/sig_scheme.h"
+#include "../Crypto/crypto.h"
 #include "../HLC/hlc.h"
 #include "../Lineage/lineage.h"
 
@@ -352,8 +353,9 @@ typedef struct {
   // (up to ~4096 bytes) plus the envelope header and signature. The prior
   // 1024-byte buffer overflowed in crypto_key_envelope_serialize, which
   // returned 0 and left the op reporting SUCCESS with an unusable empty
-  // envelope. Must stay >= CRABS_KEY_ENVELOPE_MAX_SIZE (crypto.h).
-  uint8_t         envelope_data[8192];
+  // envelope. Must stay >= CRABS_KEY_ENVELOPE_MAX_SIZE (crypto.h); bound
+  // directly to the constant so the two cannot drift apart.
+  uint8_t         envelope_data[CRABS_KEY_ENVELOPE_MAX_SIZE];
   uint32_t        envelope_data_len;
 } refresh_key_response_t;
 

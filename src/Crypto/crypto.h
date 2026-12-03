@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include "../CRABS/crabs.h"
 #include "../Attribute/attribute_machine.h"
+#include "pqc.h"   // CRABS_MLKEM768_CT_SIZE for the v4 hybrid kem_ct field
 
 // ============================================================
 // ECDSA Key Pair (§10.2)
@@ -267,35 +268,70 @@ crabs_error_e crypto_verify_co_signature(
 // Audit H-A: v3 wraps the ABE user key in ECIES (ECDH + AES-256-GCM) to the
 // recipient's registered public key, so the envelope is no longer shipped in
 // cleartext. v2 (cleartext sk_abe) is rejected by crypto_key_envelope_verify.
-#define KEY_ENVELOPE_FORMAT_V1  0x03
+//
+// Envelope format versions: v3 is the legacy ECIES(secp256k1) envelope whose
+// wire bytes are FROZEN (byte-identity covered by the
+// LegacyV3WireLayoutIsFrozen test); v4 is the self-describing unified
+// envelope whose enc_alg byte picks the mode.
+#define KEY_ENVELOPE_FORMAT_V3      0x03
+#define KEY_ENVELOPE_FORMAT_V4      0x04
+#define KEY_ENVELOPE_FORMAT_V1      KEY_ENVELOPE_FORMAT_V3   // legacy alias
 
-// Envelope enc_alg byte values (format_version 0x04; parsed by
-// crypto_config_envelope_accepts from this task).
+// Envelope enc_alg byte values (format_version 0x04; accepted by
+// crypto_config_envelope_accepts).
 #define CRABS_ENVELOPE_ENC_SECP256K1_ECIES 0x00
 #define CRABS_ENVELOPE_ENC_P384_ECIES      0x01
 #define CRABS_ENVELOPE_ENC_HYBRID_MLKEM    0x02
 
+// v4 carries the recipient's registered key id (assigned at registration);
+// v3 envelopes carry no recipient id, so the field stays all-zero there.
+#define CRABS_ENVELOPE_RECIPIENT_ID_SIZE 32
+
 // Maximum serialized size of a key envelope (used for transport buffers).
-// format_version(1) + user_id(64) + state_version(8) + attributes_hash(32)
-// + issued_at(8) + expires_at(8) + sk_abe_len(4) + sk_abe(<=1024) + signature(64)
+// v3 wire: format_version(1) + user_id(64) + state_version(8) +
+// attributes_hash(32) + issued_at(8) + expires_at(8) + sk_abe_len(4) +
+// sk_abe(<=1024) + signature(64).
 // Audit M-I: real Waters'09 CP-ABE user keys with several attributes
 // exceed the prior 1200-byte ceiling, so crypto_key_envelope_serialize
 // returned 0 and the refresh op reported SUCCESS with envelope_data_len=0
 // (an unusable, empty envelope). 8 KiB comfortably fits a key at the 4096-byte
 // keygen cap plus the envelope header and signature.
-#define CRABS_KEY_ENVELOPE_MAX_SIZE 8192
+// v4 raises the ceiling: hybrid (ML-KEM-768) wraps add a 1088-byte kem_ct
+// and PQ-signed (ML-DSA-65) envelopes carry ~3.3 KiB signatures
+// (design §seam-1).
+#define CRABS_KEY_ENVELOPE_MAX_SIZE 16384
 
+// ---------------------------------------------------------------
+// v4 wire format (FROZEN; parse/emit arrives in the v4 tasks):
+//   format_version(1)=0x04 | enc_alg(1) | user_id(64) |
+//   state_version(8le) | attributes_hash(32) | issued_at(8le) |
+//   expires_at(8le) | recipient_key_id(32) | kem_ct_len(4le) |
+//   kem_ct(0 or CRABS_MLKEM768_CT_SIZE) | sk_abe_len(4le) |
+//   sk_abe(sk_abe_len) | sig_scheme(1) | sig_len(4le) | sig(sig_len)
+// ---------------------------------------------------------------
 typedef struct key_envelope_t {
-  uint8_t  format_version;                       // 0x02
-  char     user_id[CRABS_MAX_USER_ID];           // User identifier
-  uint64_t state_version;                        // State version when issued
-  uint8_t  attributes_hash[CRABS_HASH_SIZE];     // SHA-256 of attribute string
-  uint64_t issued_at;                            // Unix timestamp ms
-  uint64_t expires_at;                           // Expiry (0 = no expiry)
-  // Variable-length serialized ABE user key (crypto_abe_user_key_serialize).
+  uint8_t  format_version;                     // 0x03 (legacy) or 0x04
+  uint8_t  enc_alg;                            // v4: CRABS_ENVELOPE_ENC_*; v3: 0x00 implicit
+  char     user_id[CRABS_MAX_USER_ID];         // User identifier
+  uint64_t state_version;                      // State version when issued
+  uint8_t  attributes_hash[CRABS_HASH_SIZE];   // SHA-256 of attribute string
+  uint64_t issued_at;                          // Unix timestamp ms
+  uint64_t expires_at;                         // Expiry (0 = no expiry)
+  // v4: 32-byte recipient key id (assigned at registration). v3: all zero.
+  uint8_t  recipient_key_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE];
+  // Variable-length serialized ABE user key, sealed per enc_alg:
+  //  v3 / v4-secp256k1 ECIES: eph_pub(33) + iv(12) + ct + tag(16)
+  //  (v4-P-384 / v4-hybrid layouts land in later tasks)
   uint8_t* sk_abe;
   uint32_t sk_abe_len;
-  uint8_t  signature[CRABS_SIG_SIZE];            // Node ECDSA signature over the canonical form
+  // v4-hybrid only: ML-KEM-768 encapsulation blob (CRABS_MLKEM768_CT_SIZE).
+  uint8_t* kem_ct;
+  uint32_t kem_ct_len;
+  // Signature over the canonical form (v3: secp256k1 raw 64 B); variable
+  // length so v4 PQ schemes fit.
+  uint8_t* signature;
+  uint32_t signature_len;
+  uint8_t  signature_scheme;                   // signature_scheme_e id (ECDSA_SECP256K1 for v3)
 } key_envelope_t;
 
 // Create a key envelope: generates a real CP-ABE user key for the user's

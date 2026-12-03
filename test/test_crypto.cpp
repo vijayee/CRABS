@@ -1315,6 +1315,73 @@ TEST_F(KeyEnvelopeTest, DeserializeRejectsTrailingBytes) {
             nullptr);
 }
 
+// The v3 (legacy ECIES secp256k1) envelope wire bytes are FROZEN: every
+// existing consumer — nodes, wasm bindings, CLI — must keep producing and
+// accepting byte-identical v3 envelopes across the v4 refactor. Assert the
+// exact legacy layout offsets rather than merely a serialize/deserialize
+// round trip, so an accidental reshuffle of the v4 struct cannot silently
+// re-encode v3.
+TEST_F(KeyEnvelopeTest, LegacyV3WireLayoutIsFrozen) {
+  user_t* alice = attribute_machine_find_user(am, "alice");
+  ASSERT_NE(alice, nullptr);
+
+  key_envelope_t* env = crypto_key_envelope_create(
+      mk, node_key->private_key, alice, 42, 1000, 0);
+  ASSERT_NE(env, nullptr);
+  ASSERT_NE(env->sk_abe, nullptr);
+  ASSERT_GT(env->sk_abe_len, 33u + 12u + 16u)
+      << "sanity: the ECIES blob carries eph_pub(33)+iv(12)+ct+tag(16)";
+
+  // v3 struct-shape expectations (invisible to the wire form): implicit
+  // secp256k1 ECIES mode, raw 64-byte signature, no recipient id, no kem blob.
+  EXPECT_EQ(env->format_version, KEY_ENVELOPE_FORMAT_V3);
+  EXPECT_EQ(env->enc_alg, CRABS_ENVELOPE_ENC_SECP256K1_ECIES);
+  EXPECT_EQ(env->signature_scheme, (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(env->signature_len, CRABS_SIG_SIZE);
+  EXPECT_NE(env->signature, nullptr);
+  EXPECT_EQ(env->kem_ct, nullptr);
+  EXPECT_EQ(env->kem_ct_len, 0u);
+  for (int zero_index = 0; zero_index < CRABS_ENVELOPE_RECIPIENT_ID_SIZE; zero_index++) {
+    EXPECT_EQ(env->recipient_key_id[zero_index], 0u);
+  }
+
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t total = crypto_key_envelope_serialize(env, wire.data(), wire.size());
+  ASSERT_GT(total, 0u);
+
+  const size_t legacy_total = 1 + 64 + 8 + 32 + 8 + 8 + 4 + env->sk_abe_len + 64;
+  EXPECT_EQ(total, legacy_total)
+      << "v3 wire length must be exactly header(121) + sk_abe_len + sig(64)";
+
+  // Offsets: format_version(1)@0, user_id(64)@[1,65), state_version(8 le)@[65,73),
+  // attributes_hash(32)@[73,105), issued_at(8 le)@[105,113), expires_at(8 le)@[113,121),
+  // sk_abe_len(4 le)@[121,125), sk_abe@[125,125+sk_abe_len), signature = LAST 64 bytes.
+  EXPECT_EQ(wire[0], KEY_ENVELOPE_FORMAT_V3);
+  EXPECT_EQ(memcmp(wire.data() + 1, env->user_id, 64), 0);
+  EXPECT_EQ(memcmp(wire.data() + 65, &env->state_version, 8), 0)
+      << "little-endian u64 in place";
+  EXPECT_EQ(memcmp(wire.data() + 73, env->attributes_hash, 32), 0);
+  EXPECT_EQ(memcmp(wire.data() + 105, &env->issued_at, 8), 0)
+      << "little-endian u64 in place";
+  EXPECT_EQ(memcmp(wire.data() + 113, &env->expires_at, 8), 0)
+      << "little-endian u64 in place";
+  uint32_t wire_sk_len = (uint32_t)wire[121] | ((uint32_t)wire[122] << 8) |
+                         ((uint32_t)wire[123] << 16) | ((uint32_t)wire[124] << 24);
+  EXPECT_EQ(wire_sk_len, env->sk_abe_len);
+  EXPECT_EQ(memcmp(wire.data() + 125, env->sk_abe, env->sk_abe_len), 0);
+  EXPECT_EQ(memcmp(wire.data() + total - CRABS_SIG_SIZE, env->signature, CRABS_SIG_SIZE), 0)
+      << "raw signature must be the exact trailing 64 bytes";
+
+  // The serialized form must feed back through deserialize into a struct the
+  // legacy verify path accepts (round trip on frozen bytes).
+  key_envelope_t* round_trip = crypto_key_envelope_deserialize(mk, wire.data(), total);
+  ASSERT_NE(round_trip, nullptr);
+  EXPECT_TRUE(crypto_key_envelope_verify(node_key->public_key, round_trip, 0));
+  crypto_key_envelope_destroy(round_trip);
+
+  crypto_key_envelope_destroy(env);
+}
+
 TEST_F(KeyEnvelopeTest, VerifyWrongFormatVersion) {
   user_t* alice = attribute_machine_find_user(am, "alice");
   ASSERT_NE(alice, nullptr);

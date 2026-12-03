@@ -1827,32 +1827,43 @@ static void _pack_u32_le(uint8_t* buf, uint32_t val) {
 
 // Build the canonical signed form into a freshly allocated buffer.
 // Returns the buffer and its length via out_len, or NULL on failure.
+//
+// v3 canonical form (FROZEN — byte-identity covered by the
+// LegacyV3WireLayoutIsFrozen test): user_id + state_version +
+// attributes_hash + issued_at + expires_at + sk_abe_len + sk_abe, NO
+// signature. The v4 canonical form (adds enc_alg/recipient_key_id/kem_ct/
+// sig_scheme; design §seam-1) lands with the v4 tasks as a new branch below —
+// v3 bytes must stay identical either way.
 static uint8_t* _envelope_sign_data_alloc(const key_envelope_t* env, size_t* out_len) {
   if (!env || !out_len) return NULL;
-  size_t header = 1 + CRABS_MAX_USER_ID + 8 + CRABS_HASH_SIZE + 8 + 8 + 4;
-  size_t total = header + env->sk_abe_len;
-  uint8_t* buf = get_clear_memory(total);
-  if (!buf) return NULL;
-  size_t pos = 0;
-  buf[pos++] = env->format_version;
-  memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
-  pos += CRABS_MAX_USER_ID;
-  _pack_u64_le(buf + pos, env->state_version);
-  pos += 8;
-  memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
-  pos += CRABS_HASH_SIZE;
-  _pack_u64_le(buf + pos, env->issued_at);
-  pos += 8;
-  _pack_u64_le(buf + pos, env->expires_at);
-  pos += 8;
-  _pack_u32_le(buf + pos, env->sk_abe_len);
-  pos += 4;
-  if (env->sk_abe_len > 0 && env->sk_abe) {
-    memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
+  if (env->format_version == KEY_ENVELOPE_FORMAT_V3) {
+    size_t header = 1 + CRABS_MAX_USER_ID + 8 + CRABS_HASH_SIZE + 8 + 8 + 4;
+    size_t total = header + env->sk_abe_len;
+    uint8_t* buf = get_clear_memory(total);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    buf[pos++] = env->format_version;
+    memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
+    pos += CRABS_MAX_USER_ID;
+    _pack_u64_le(buf + pos, env->state_version);
+    pos += 8;
+    memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
+    pos += CRABS_HASH_SIZE;
+    _pack_u64_le(buf + pos, env->issued_at);
+    pos += 8;
+    _pack_u64_le(buf + pos, env->expires_at);
+    pos += 8;
+    _pack_u32_le(buf + pos, env->sk_abe_len);
+    pos += 4;
+    if (env->sk_abe_len > 0 && env->sk_abe) {
+      memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
+    }
+    pos += env->sk_abe_len;
+    *out_len = total;
+    return buf;
   }
-  pos += env->sk_abe_len;
-  *out_len = total;
-  return buf;
+  // v4 canonical form: implemented with the v4 parse/emit tasks.
+  return NULL;
 }
 
 // ============================================================
@@ -2094,6 +2105,12 @@ key_envelope_t* crypto_key_envelope_create(
   if (!env) return NULL;
 
   env->format_version = KEY_ENVELOPE_FORMAT_V1;
+  // The v4 envelope carries mode metadata; the legacy v3 wire form has no
+  // enc_alg byte, so these are the implicit v3 values on the struct only.
+  env->enc_alg = CRABS_ENVELOPE_ENC_SECP256K1_ECIES;
+  env->signature_scheme = (uint8_t)ECDSA_SECP256K1;
+  // v3 carries no recipient id: recipient_key_id stays all-zero (fresh from
+  // get_clear_memory). kem_ct stays NULL/0 — no hybrid wrap on the v3 path.
   strncpy(env->user_id, user->user_id, CRABS_MAX_USER_ID - 1);
   env->state_version = state_version;
   memcpy(env->attributes_hash, attributes_hash, CRABS_HASH_SIZE);
@@ -2153,15 +2170,29 @@ key_envelope_t* crypto_key_envelope_create(
     return NULL;
   }
 
+  // v3 signature is a fixed 64-byte secp256k1 r||s; the struct stores it
+  // dynamically so v4 PQ signatures fit. Allocate then sign into it.
+  env->signature = get_clear_memory(CRABS_SIG_SIZE);
+  if (!env->signature) {
+    OPENSSL_cleanse(sign_data, sign_len);
+    free(sign_data);
+    OPENSSL_cleanse(env->sk_abe, enc_cap);
+    free(env->sk_abe);
+    free(env);
+    return NULL;
+  }
   crabs_error_e rc = crypto_ecdsa_sign(node_private_key, sign_data, sign_len, env->signature);
   OPENSSL_cleanse(sign_data, sign_len);
   free(sign_data);
   if (rc != CRABS_SUCCESS) {
     OPENSSL_cleanse(env->sk_abe, env->sk_abe_len);
     free(env->sk_abe);
-    free(env);
+    OPENSSL_cleanse(env->signature, CRABS_SIG_SIZE);
+    free(env->signature);
+    env->signature = NULL;
     return NULL;
   }
+  env->signature_len = CRABS_SIG_SIZE;
   return env;
 }
 
@@ -2175,6 +2206,10 @@ bool crypto_key_envelope_verify(
   // site supplies the clock; without one in crypto.c this check silently
   // never fired and "revocation by expiry" did nothing.
   if (envelope->expires_at != 0 && now_ms > envelope->expires_at) return false;
+
+  if (envelope->signature == NULL || envelope->signature_len != CRABS_SIG_SIZE) {
+    return false;   // v3 signature is a fixed 64-byte raw secp256k1 r||s
+  }
 
   size_t sign_len = 0;
   uint8_t* sign_data = _envelope_sign_data_alloc(envelope, &sign_len);
@@ -2192,6 +2227,18 @@ void crypto_key_envelope_destroy(key_envelope_t* envelope) {
       OPENSSL_cleanse(envelope->sk_abe, envelope->sk_abe_len);
       free(envelope->sk_abe);
     }
+    if (envelope->kem_ct) {
+      // kem_ct is public (ML-KEM encapsulation output), but cleanse for
+      // uniformity with the other heap fields before release.
+      OPENSSL_cleanse(envelope->kem_ct, envelope->kem_ct_len);
+      free(envelope->kem_ct);
+    }
+    if (envelope->signature) {
+      // A signature is not secret, but the buffer was allocated with
+      // get_clear_memory — cleanse before free to match the allocation.
+      OPENSSL_cleanse(envelope->signature, envelope->signature_len);
+      free(envelope->signature);
+    }
     free(envelope);
   }
 }
@@ -2203,6 +2250,12 @@ void crypto_key_envelope_destroy(key_envelope_t* envelope) {
 size_t crypto_key_envelope_serialize(const key_envelope_t* env,
                                        uint8_t* buf, size_t buf_len) {
   if (!env || !buf) return 0;
+  if (env->format_version != KEY_ENVELOPE_FORMAT_V3) return 0;
+  if (env->signature == NULL || env->signature_len != CRABS_SIG_SIZE) {
+    // v3 wire carries exactly 64 signature bytes; refuse rather than emit a
+    // truncated blob.
+    return 0;
+  }
   size_t header = 1 + CRABS_MAX_USER_ID + 8 + CRABS_HASH_SIZE + 8 + 8 + 4;
   size_t total = header + env->sk_abe_len + CRABS_SIG_SIZE;
   if (total > buf_len) return 0;
@@ -2248,6 +2301,12 @@ key_envelope_t* crypto_key_envelope_deserialize(const abe_master_key_t* mk,
     free(env);
     return NULL;
   }
+  // v3 wire carries no enc_alg/recipient id/kem blob/scheme byte. enc_alg is
+  // the implicit secp256k1 ECIES mode on the struct; recipient_key_id (32 B
+  // of padding on the v3 wire) stays all-zero and kem_ct stays NULL (fresh
+  // from get_clear_memory).
+  env->enc_alg = CRABS_ENVELOPE_ENC_SECP256K1_ECIES;
+  env->signature_scheme = (uint8_t)ECDSA_SECP256K1;
   memcpy(env->user_id, buf + pos, CRABS_MAX_USER_ID);
   // R8-C-9: force NUL termination. The wire format carries CRABS_MAX_USER_ID
   // raw bytes; a crafted blob without a NUL would leave env->user_id
@@ -2278,7 +2337,17 @@ key_envelope_t* crypto_key_envelope_deserialize(const abe_master_key_t* mk,
   }
   env->sk_abe_len = sk_len;
   pos += sk_len;
+  // v3 signature: fixed 64 raw secp256k1 bytes on the wire, stored dynamically
+  // so v4 PQ signatures fit the same struct.
+  env->signature = get_clear_memory(CRABS_SIG_SIZE);
+  if (!env->signature) {
+    OPENSSL_cleanse(env->sk_abe, sk_len);
+    free(env->sk_abe);
+    free(env);
+    return NULL;
+  }
   memcpy(env->signature, buf + pos, CRABS_SIG_SIZE);
+  env->signature_len = CRABS_SIG_SIZE;
   (void)mk; // public params attached lazily on decrypt via the master key
   return env;
 }
