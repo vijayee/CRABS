@@ -114,9 +114,13 @@ crabs_error_e crypto_hkdf_sha256(const uint8_t* ikm, size_t ikm_len,
   EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
   if (!ctx) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  // set1_hkdf_salt rejects a NULL pointer even with length 0 — the setter is
+  // skipped for the zero-salt case (RFC 5869: missing salt == zero salt);
+  // it must also run after derive_init like the other HKDF setters.
   if (EVP_PKEY_derive_init(ctx) == 1 &&
       EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) == 1 &&
-      EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, (int)salt_len) == 1 &&
+      (salt_len == 0 ||
+       EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, (int)salt_len) == 1) &&
       EVP_PKEY_CTX_set1_hkdf_key(ctx, ikm, (int)ikm_len) == 1 &&
       EVP_PKEY_CTX_add1_hkdf_info(ctx, info, (int)info_len) == 1 &&
       EVP_PKEY_derive(ctx, out, &out_len) == 1) {
