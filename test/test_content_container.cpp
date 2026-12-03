@@ -12,6 +12,7 @@
 extern "C" {
 #include "../src/Crypto/crypto.h"   // pulls in pqc.h (ML-KEM sizes)
 #include "../src/Crypto/content_container.h"
+#include "../src/Util/allocator.h"
 }
 
 // The ABE fixture pattern from test_key_envelope_v4.cpp / test_crypto.cpp.
@@ -296,4 +297,131 @@ TEST(ContentContainer, CapacityTooSmallRefusedBeforeWrite) {
     EXPECT_TRUE(probe_intact(probe_buf, sizeof(probe_buf)))
         << "cap " << cap << " wrote to out";
   }
+}
+
+// Trailing slack is unauthenticated and unexamined by the parser, so the
+// canonical exact fit is the only accepted shape — one extra byte must
+// refuse.
+TEST(ContentContainer, TrailingSlackContainerRejected) {
+  ContainerFixture fix;
+
+  abe_user_key_t* reader = crypto_abe_keygen(fix.mk, kQualifyingAttrs);
+  ASSERT_NE(nullptr, reader);
+
+  const uint8_t plaintext[] = "slack-refusing payload";
+  const size_t plaintext_len = sizeof(plaintext) - 1;
+
+  uint8_t container[8192];
+  size_t container_len = sizeof(container);
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+                                plaintext, plaintext_len,
+                                container, &container_len));
+  ASSERT_LT(container_len, sizeof(container));
+
+  uint8_t padded[8192];
+  memcpy(padded, container, container_len);
+  padded[container_len] = 0x00;
+  uint8_t opened[8192];
+  fill_probe(opened, sizeof(opened));
+  size_t opened_len = 0;
+  EXPECT_EQ(CRABS_ERR_INVALID_PARAM,
+            crypto_content_open(reader, fix.seal_sk,
+                                padded, container_len + 1,
+                                opened, sizeof(opened), &opened_len));
+  EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
+
+  crypto_abe_user_key_destroy(reader);
+}
+
+// Signature allows plaintext_len == 0 (only `!plaintext && plaintext_len
+// != 0` is refused), and GCM with an empty plaintext produces just
+// iv(12) + tag(16) — still above the 12+16 payload floor. Pin that the
+// empty round trip really works rather than silently relying on it.
+TEST(ContentContainer, EmptyPlaintextRoundTrip) {
+  ContainerFixture fix;
+
+  abe_user_key_t* reader = crypto_abe_keygen(fix.mk, kQualifyingAttrs);
+  ASSERT_NE(nullptr, reader);
+
+  uint8_t container[8192];
+  size_t container_len = sizeof(container);
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+                                NULL, 0,
+                                container, &container_len));
+
+  uint8_t opened[8192];
+  fill_probe(opened, sizeof(opened));
+  size_t opened_len = 0;
+  EXPECT_EQ(CRABS_SUCCESS,
+            crypto_content_open(reader, fix.seal_sk,
+                                container, container_len,
+                                opened, sizeof(opened), &opened_len));
+  EXPECT_EQ(0u, opened_len);
+
+  crypto_abe_user_key_destroy(reader);
+}
+
+// Regression harness for parse over-reads: a stack-buffer sweep leaves
+// live bytes past the declared length, so a parse that runs past the end
+// reads them silently. Every truncation length is re-sealed into its own
+// HEAP allocation of EXACTLY that many bytes — one byte past the region
+// end then trips ASan's allocator redzone (including the boundary where
+// the policy ends exactly at container_len and the abe_part_len field
+// read would run 4 bytes past).
+TEST(ContentContainer, TruncationSweepOnExactHeapBuffer) {
+  ContainerFixture fix;
+
+  abe_user_key_t* reader = crypto_abe_keygen(fix.mk, kQualifyingAttrs);
+  ASSERT_NE(nullptr, reader);
+
+  const uint8_t plaintext[] = "heap-sweep payload";
+  const size_t plaintext_len = sizeof(plaintext) - 1;
+
+  uint8_t container[8192];
+  size_t container_len = sizeof(container);
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+                                plaintext, plaintext_len,
+                                container, &container_len));
+
+  uint8_t* heap_container = (uint8_t*)malloc(container_len);
+  ASSERT_NE(nullptr, heap_container);
+  memcpy(heap_container, container, container_len);
+
+  // Positive control: the exact-length heap copy must open cleanly.
+  uint8_t opened[8192];
+  fill_probe(opened, sizeof(opened));
+  size_t opened_len = 0;
+  EXPECT_EQ(CRABS_SUCCESS,
+            crypto_content_open(reader, fix.seal_sk,
+                                heap_container, container_len,
+                                opened, sizeof(opened), &opened_len));
+  EXPECT_EQ(plaintext_len, opened_len);
+  EXPECT_EQ(0, memcmp(opened, plaintext, plaintext_len));
+
+  // Each truncation gets its OWN allocation of exactly truncated_len bytes:
+  // declaring a short length against a larger live buffer would leave the
+  // "out of bounds" bytes inside the allocation and mask the over-read.
+  uint8_t opened_sweep[8192];
+  for (size_t truncated_len = 0; truncated_len < container_len; truncated_len++) {
+    uint8_t* exact = (uint8_t*)malloc(truncated_len);
+    ASSERT_NE(nullptr, exact);
+    memcpy(exact, container, truncated_len);
+
+    fill_probe(opened_sweep, sizeof(opened_sweep));
+    opened_len = 0;
+    EXPECT_NE(CRABS_SUCCESS,
+              crypto_content_open(reader, fix.seal_sk,
+                                  exact, truncated_len,
+                                  opened_sweep, sizeof(opened_sweep), &opened_len))
+        << "heap truncation length " << truncated_len << " was accepted";
+    EXPECT_TRUE(probe_intact(opened_sweep, sizeof(opened_sweep)))
+        << "heap truncation length " << truncated_len << " wrote to out";
+    free(exact);
+  }
+
+  free(heap_container);
+  crypto_abe_user_key_destroy(reader);
 }

@@ -6,19 +6,23 @@
 // half alone.
 //
 // WHY the dual split: the content-encryption key (CEK) is never stored.
-// It is re-derived at open from two independently sealed 32-byte halves,
-//     CEK = HKDF-SHA-256(H_abe || H_pq, info "CRABS-CONTENT-CEK-V1")
-// where H_abe = HKDF(CEK, info "CRABS-CONTENT-ABE-HALF-V1") is wrapped
-// under the ABE policy (the WHO layer — anyone whose attributes satisfy
-// the policy can recover it) and H_pq = HKDF(CEK, info
-// "CRABS-CONTENT-PQ-HALF-V1") is wrapped under an ML-KEM-768
-// encapsulation of the reader's seal key (the PQ backstop that stays
-// secure when the pairings fall to Shor). A quantum adversary who breaks
-// the ABE layer recovers H_abe alone — useless without H_pq; a future
-// break of ML-KEM recovers H_pq alone — useless without H_abe. Every
-// open path needs BOTH halves: a missing reader key, a missing seal
-// secret key, an ABE decryption failure, or a failed AEAD tag on either
-// half fails closed with CRABS_ERR_UNAUTHORIZED and releases no bytes.
+// Seal draws a fresh random 32-byte seed and HKDF-SHA-256-splits it —
+// distinct info labels, independent outputs — into the two halves:
+//     abe_half = HKDF(seed, info "CRABS-CONTENT-ABE-HALF-V1")
+//     pq_half  = HKDF(seed, info "CRABS-CONTENT-PQ-HALF-V1")
+// The seed is discarded; only the sealed halves persist on the wire. At
+// open the halves rebuild the payload key
+//     CEK = HKDF-SHA-256(abe_half || pq_half, info "CRABS-CONTENT-CEK-V1")
+// The abe_half is wrapped under the ABE policy (the WHO layer — anyone
+// whose attributes satisfy the policy can recover it) and the pq_half is
+// wrapped under an ML-KEM-768 encapsulation of the reader's seal key (the
+// PQ backstop that stays secure when the pairings fall to Shor). A
+// quantum adversary who breaks the ABE layer recovers abe_half alone —
+// useless without pq_half; a future break of ML-KEM recovers pq_half
+// alone — useless without abe_half. Every open path needs BOTH halves: a
+// missing reader key, a missing seal secret key, an ABE decryption
+// failure, or a failed AEAD tag on either half fails closed with
+// CRABS_ERR_UNAUTHORIZED and releases no bytes.
 //
 #ifndef CRABS_CONTENT_CONTAINER_H
 #define CRABS_CONTENT_CONTAINER_H

@@ -163,7 +163,6 @@ crabs_error_e crypto_content_seal(const abe_master_key_t* mk,
     // Capacity check BEFORE any byte reaches `out` — the ABE part length is
     // only known after the policy encryption, so the check happens here.
     if (out_cap < total) {
-      *out_len = 0;
       rc = CRABS_ERR_INVALID_PARAM;
       goto fail;
     }
@@ -295,6 +294,15 @@ crabs_error_e crypto_content_open(const abe_user_key_t* reader_key,
     policy_buf[policy_len] = '\0';
     pos += policy_len;
 
+    // Defense-in-depth: with the fixed-header gate (container_len >= 1167)
+    // and the policy cap (policy_len < 256) above, pos can never exceed 262
+    // here today — but this read is cheap and keeps the module's stated
+    // discipline ("every field read is bounds-guarded BEFORE it happens")
+    // literally true even if those upstream gates ever change.
+    if (container_len - pos < 4) {
+      rc = CRABS_ERR_INVALID_PARAM;
+      goto cleanup;
+    }
     uint32_t abe_part_len = unpack_u32_le(container + pos);
     pos += 4;
     if (abe_part_len == 0 || abe_part_len > container_len - pos) {
