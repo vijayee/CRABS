@@ -2593,8 +2593,16 @@ private:
       throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR,
                         "reportEquivocation");
     }
+    // Sign into a stack buffer, then store on the op's heap signature block
+    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
+    // signature are unchanged from the pre-v7 behavior.
+    uint8_t signature_buffer[CRABS_SIG_SIZE];
     crabs_error_e rc = crypto_ecdsa_sign(node_key_->private_key, ser->data,
-                                         ser->len, op->signature);
+                                         ser->len, signature_buffer);
+    if (rc == CRABS_SUCCESS) {
+      rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
+    }
+    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
     serialized_buffer_destroy(ser);
     if (rc != CRABS_SUCCESS) {
       operation_destroy(op);
@@ -3464,8 +3472,16 @@ private:
       operation_destroy(op);
       throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, ctx);
     }
+    // Sign into a stack buffer, then store on the op's heap signature block
+    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
+    // signature are unchanged from the pre-v7 behavior.
+    uint8_t signature_buffer[CRABS_SIG_SIZE];
     crabs_error_e rc = crypto_ecdsa_sign(node_key_->private_key, ser->data,
-                                         ser->len, op->signature);
+                                         ser->len, signature_buffer);
+    if (rc == CRABS_SUCCESS) {
+      rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
+    }
+    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
     serialized_buffer_destroy(ser);
     if (rc != CRABS_SUCCESS) {
       operation_destroy(op);
@@ -3896,8 +3912,16 @@ private:
       operation_destroy(op);
       throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, ctx);
     }
+    // Sign into a stack buffer, then store on the op's heap signature block
+    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
+    // signature are unchanged from the pre-v7 behavior.
+    uint8_t signature_buffer[CRABS_SIG_SIZE];
     crabs_error_e rc = crypto_ecdsa_sign(node_key_->private_key, ser->data,
-                                         ser->len, op->signature);
+                                         ser->len, signature_buffer);
+    if (rc == CRABS_SUCCESS) {
+      rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
+    }
+    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
     serialized_buffer_destroy(ser);
     if (rc != CRABS_SUCCESS) {
       operation_destroy(op);
@@ -4525,8 +4549,16 @@ private:
                                            "a KeyPair");
       serialized_buffer_t* ser = crabs_serialize_for_signing(op->raw());
       if (!ser) throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "sign");
+      // Sign into a stack buffer, then store on the op's heap signature
+      // block (op-wire v7). The signing bytes and the resulting 64-byte
+      // ECDSA signature are unchanged from the pre-v7 behavior.
+      uint8_t signature_buffer[CRABS_SIG_SIZE];
       crabs_error_e rc = crypto_ecdsa_sign(kp->raw()->private_key,
-                                            ser->data, ser->len, op->raw()->signature);
+                                           ser->data, ser->len, signature_buffer);
+      if (rc == CRABS_SUCCESS) {
+        rc = operation_signature_set(op->raw(), signature_buffer, CRABS_SIG_SIZE);
+      }
+      OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
       serialized_buffer_destroy(ser);
       if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, "sign");
     } else if (info[1].IsString()) {
@@ -4548,7 +4580,15 @@ private:
         OPENSSL_cleanse(&hex[0], hex.size());
         throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "sign");
       }
-      crabs_error_e rc = crypto_ecdsa_sign(priv, ser->data, ser->len, op->raw()->signature);
+      // Sign into a stack buffer, then store on the op's heap signature
+      // block (op-wire v7). The signing bytes and the resulting 64-byte
+      // ECDSA signature are unchanged from the pre-v7 behavior.
+      uint8_t signature_buffer[CRABS_SIG_SIZE];
+      crabs_error_e rc = crypto_ecdsa_sign(priv, ser->data, ser->len, signature_buffer);
+      if (rc == CRABS_SUCCESS) {
+        rc = operation_signature_set(op->raw(), signature_buffer, CRABS_SIG_SIZE);
+      }
+      OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
       serialized_buffer_destroy(ser);
       OPENSSL_cleanse(priv, 32);
       OPENSSL_cleanse(&hex[0], hex.size());
@@ -4880,8 +4920,22 @@ private:
       operation_destroy(op);
       throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "createTrigger");
     }
-    crypto_ecdsa_sign(node_key_->private_key, ser->data, ser->len, op->signature);
+    // Sign into a stack buffer, then store on the op's heap signature block
+    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
+    // signature are unchanged from the pre-v7 behavior.
+    uint8_t signature_buffer[CRABS_SIG_SIZE];
+    crabs_error_e sign_rc = crypto_ecdsa_sign(node_key_->private_key,
+                                              ser->data, ser->len,
+                                              signature_buffer);
+    if (sign_rc == CRABS_SUCCESS) {
+      sign_rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
+    }
+    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
     serialized_buffer_destroy(ser);
+    if (sign_rc != CRABS_SUCCESS) {
+      operation_destroy(op);
+      throw crabs_error(env, sign_rc, "createTrigger");
+    }
 
     crabs_error_e rc = state_machine_execute(&am_->base_state, op);
     operation_destroy(op);
@@ -5034,8 +5088,22 @@ private:
       operation_destroy(op);
       throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "defineOperationType");
     }
-    crypto_ecdsa_sign(node_key_->private_key, ser->data, ser->len, op->signature);
+    // Sign into a stack buffer, then store on the op's heap signature block
+    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
+    // signature are unchanged from the pre-v7 behavior.
+    uint8_t signature_buffer[CRABS_SIG_SIZE];
+    crabs_error_e sign_rc = crypto_ecdsa_sign(node_key_->private_key,
+                                              ser->data, ser->len,
+                                              signature_buffer);
+    if (sign_rc == CRABS_SUCCESS) {
+      sign_rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
+    }
+    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
     serialized_buffer_destroy(ser);
+    if (sign_rc != CRABS_SUCCESS) {
+      operation_destroy(op);
+      throw crabs_error(env, sign_rc, "defineOperationType");
+    }
 
     crabs_error_e rc = state_machine_execute(&am_->base_state, op);
     operation_destroy(op);
