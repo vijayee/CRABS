@@ -1410,7 +1410,7 @@ git commit -m "feat(crypto): ECIES-P-384 envelope transport helpers"
 - Modify: `src/Crypto/crypto.h`, `src/Crypto/crypto.c`
 - Modify: `test/test_key_envelope_v4.cpp`
 
-- [ ] **Step 1: Header API**
+- [x] **Step 1: Header API**
 
 Add to `src/Crypto/crypto.h` (after the envelope section):
 
@@ -1464,7 +1464,7 @@ key_envelope_t* crypto_key_envelope_deserialize_v4(const uint8_t* buf, size_t le
 
 Note `crypto_recipient_pub_t` and `crabs_envelope_alg_e` need `#include "crypto_config.h"` in crypto.h (config defines the alg enum — already available from Task 5).
 
-- [ ] **Step 2: Failing tests** (`test/test_key_envelope_v4.cpp`)
+- [x] **Step 2: Failing tests** (`test/test_key_envelope_v4.cpp`)
 
 ```cpp
 #include <gtest/gtest.h>
@@ -1629,7 +1629,7 @@ static const uint8_t* fixture_node_secp256k1_sk(void) {
 
 The fixture: read `test/crypto.cpp` and copy its master-key creation helper into this test file (tests share no helper library for ABE setup; `test_helpers.c` exists — extend it if a suitable helper belongs there instead).
 
-- [ ] **Step 3: Implement in `src/Crypto/crypto.c`**
+- [x] **Step 3: Implement in `src/Crypto/crypto.c`**
 
 Key implementation rules (full code follows the v3 shapes already in the file):
 1. `_envelope_v4_sign_data_alloc(env, &sign_len)`: canonical bytes = user_id(64) + state_version(8le) + attributes_hash(32) + issued_at(8le) + expires_at(8le) + enc_alg(1) + recipient_key_id(32) + kem_ct_len(4le) + kem_ct + sk_abe_len(4le) + sk_abe. (Signature and scheme byte excluded — scheme id rides the wire, not the canonical form.)
@@ -1642,12 +1642,12 @@ Key implementation rules (full code follows the v3 shapes already in the file):
 5. `crypto_key_envelope_decrypt_sk_ex`: dispatch on `enc_alg` (v3 envs keep flowing through the legacy field layout via `env->enc_alg == 0x00` + sk_abe blob prefix detection identical to the legacy decrypt path); P-384 mode delegates to `crypto_ecies_p384_decrypt`; hybrid mode: parse eph_pub/iv/ct/tag, `crypto_p384_ecdh`, `crypto_mlkem768_decapsulate(sk, env->kem_ct, kem_ss)` (decapsulate failure → `CRABS_ERR_UNAUTHORIZED`, never distinguishable from tag failure), fold with HKDF, AES-GCM decrypt into the caller buffer only after tag check.
 6. `crypto_key_envelope_verify_ex`: expiry check, then dispatch on `signature_scheme` → `crypto_ecdsa_verify` (33 B pk, 64 B sig), `crypto_p384_verify` (49 B pk, 96 B sig), or `crypto_mldsa65_verify` (1952 B pk, 3309 B sig).
 
-- [ ] **Step 4: Build + run the v4 + legacy envelope tests**
+- [x] **Step 4: Build + run the v4 + legacy envelope tests**
 
 Run: `cmake --build build -j"$(nproc)" && ctest --test-dir build --output-on-failure -R Envelope`
 Expected: new v4 tests PASS; every pre-existing envelope test still PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/Crypto/crypto.h src/Crypto/crypto.c test/test_key_envelope_v4.cpp
@@ -1662,7 +1662,7 @@ git commit -m "feat(crypto): unified 0x04 key envelope (P-384 ECIES + hybrid ML-
 - Create: `src/Crypto/content_container.h`, `src/Crypto/content_container.c`
 - Create: `test/test_content_container.cpp`; add to `test/CMakeLists.txt`
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
 
 ```cpp
 #include <gtest/gtest.h>
@@ -1710,7 +1710,7 @@ TEST(ContentContainer, TamperedContainerFails) {
 }
 ```
 
-- [ ] **Step 2: Header** — `src/Crypto/content_container.h`:
+- [x] **Step 2: Header** — `src/Crypto/content_container.h`:
 
 ```c
 //
@@ -1750,7 +1750,7 @@ crabs_error_e crypto_content_open(const abe_user_key_t* reader_key,
 #endif // CRABS_CONTENT_CONTAINER_H
 ```
 
-- [ ] **Step 3: Implement `src/Crypto/content_container.c`**
+- [x] **Step 3: Implement `src/Crypto/content_container.c`**
 
 Little-endian pack/unpack helpers: `crypto.c` has `_pack_u32_le`/`_pack_u64_le` as statics. Promote them into the shared internal header `src/Crypto/aes_gcm_internal.h` (rename it `src/Crypto/crypto_internal.h` in this task and move the two GCM prototypes plus the four LE helpers there; `crypto.c`, `pqc.c`, and `content_container.c` all include it). Do NOT leave static duplicates in two files.
 
@@ -2030,9 +2030,9 @@ crabs_error_e crypto_content_open(const abe_user_key_t* reader_key,
 
 Note: `aes256_gcm_decrypt` takes `(key, iv, ct, ct_len, tag, pt)` — pass `sealed_half` as the iv pointer. `_pack_u16_le`/`_unpack_u16_le` are promoted into `crypto_internal.h` in the same way as the u32/u64 helpers (write them alongside — simple two-byte LE pack and unpack). The ABE plaintext released by `crypto_abe_decrypt` is caller-freed (`free`) per the established contract in crypto.h:148.
 
-- [ ] **Step 4: Build + tests** — `ctest -R ContentContainer` PASS.
+- [x] **Step 4: Build + tests** — `ctest -R ContentContainer` PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/Crypto/content_container.h src/Crypto/content_container.c test/test_content_container.cpp test/CMakeLists.txt src/Crypto/crypto_config.c
@@ -2065,9 +2065,9 @@ TEST(EnvelopeV4, ConfigWriteEnforcement) {
 
 New error code: add `CRABS_ERR_ALG_DISABLED = 0x5005` to `crabs.h` (algorithm disabled by config; grouped with the internal/programming errors).
 
-- [ ] **Step 1: Write the two failing tests above.**
-- [ ] **Step 2: Verify they fail** (currently no config params).
-- [ ] **Step 3: Thread `crypto_config_t` through the write and read paths.** Exact signature changes:
+- [x] **Step 1: Write the two failing tests above.**
+- [x] **Step 2: Verify they fail** (currently no config params).
+- [x] **Step 3: Thread `crypto_config_t` through the write and read paths.** Exact signature changes:
 
 ```c
 /* content_container.h */
@@ -2113,8 +2113,8 @@ Enforcement points (implement exactly):
 3. `crypto_key_envelope_decrypt_sk_ex`: `crypto_config_envelope_accepts(config, env->format_version, env->enc_alg)` false → `CRABS_ERR_ALG_DISABLED`.
 4. `crypto_key_envelope_verify_ex`: `crypto_config_sig_accepts(config, expected_scheme)` false → return false.
 5. `crypto_content_open`: `crypto_config_content_accepts(config, CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED)` false → `CRABS_ERR_ALG_DISABLED` (containers are dual-split; v1 container always maps to bit 1).
-- [ ] **Step 4: Full suite green:** `ctest --test-dir build --output-on-failure` → PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 4: Full suite green:** `ctest --test-dir build --output-on-failure` → PASS.
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A src test
@@ -2179,3 +2179,13 @@ git commit -m "build(wasm): OpenSSL 3.5 staging bump; rebuilt artifacts with PQ-
 - [ ] **Step 2: Binding suites** — both from Task 11 → PASS.
 - [ ] **Step 3: De-wonk** — invoke the de-wonk skill (CLAUDE.md requires it before declaring done): audit the new files for stubs, disabled code, dead helpers (the Task 2 note about `_fill_random` is one), placeholder comments.
 - [ ] **Step 4: Report** — artifacts sizes, new test count, any deviations from the spec.
+
+---
+
+## Execution notes (Tasks 8/9/10 — actual signatures as landed)
+
+- `crypto_key_envelope_create_ex(config, mk, signing_sk, signing_sk_len, recipient, recipient_key_id, user_id, attribute_string, state_version(uint64), issued_at, expires_at)`: alg/scheme read FROM the config; legacy v3 write alg refused → NULL; unregistered sig scheme refused → NULL (plan text had `state_version` as uint32_t; landed as uint64_t).
+- `crypto_key_envelope_decrypt_sk_ex(config, env, classical_sk, classical_sk_len, kem_sk, kem_sk_len, out, out_cap, out_len)`: accept-mask gate is the first substantive check → CRABS_ERR_ALG_DISABLED.
+- `crypto_key_envelope_verify_ex(config, node_public_key, node_public_key_len, expected_scheme, envelope, now_ms)`: sig-accept gate before dispatch, returns false.
+- `crypto_content_seal(config, mk, policy, seal_pub, plaintext, plaintext_len, out, out_len)` / `crypto_content_open(config, reader_key, seal_sk, container, container_len, out, out_cap, out_len)`: seal refuses non-DUAL_SPLIT write configs, open gates on the DUAL_SPLIT accept bit — both return CRABS_ERR_ALG_DISABLED and both gates precede all other checks (the seal gate also precedes the `*out_len = 0` reset, so out_len is untouched on that refusal).
+- Task 10's `ConfigWriteEnforcement` plan sketch (passing a caller-requested alg to create_ex) is not implementable as written since create_ex has no alg parameter; replaced by `EnvelopeV4.CreateExHonorsConfigWrite` + `EnvelopeV4.DecryptConfigDisabledBeforeCryptoWork` and `ContentContainer.ConfigRefusesDualSplitWhenClassicPinned` / `ContentContainer.ConfigRefusedOpenStillValidWithDefault`.

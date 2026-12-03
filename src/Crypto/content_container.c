@@ -75,11 +75,19 @@ static crabs_error_e _content_cek_from_halves(const uint8_t abe_half[32],
   return rc;
 }
 
-crabs_error_e crypto_content_seal(const abe_master_key_t* mk,
+crabs_error_e crypto_content_seal(const crypto_config_t* config,
+                                  const abe_master_key_t* mk,
                                   const char* policy,
                                   const uint8_t seal_pub[CRABS_MLKEM768_PK_SIZE],
                                   const uint8_t* plaintext, size_t plaintext_len,
                                   uint8_t* out, size_t* out_len) {
+  // Write mode is config-pinned: seal is exclusively the dual-split
+  // producer, so a config that wants ABE-only writes (the classic
+  // crypto_abe_encrypt path) — or no config at all — refuses before any
+  // byte of work. A mismatched write config is a caller programming error.
+  if (!config || config->content_write != CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED) {
+    return CRABS_ERR_ALG_DISABLED;
+  }
   if (!mk || !policy || !seal_pub || !out || !out_len) {
     return CRABS_ERR_INVALID_PARAM;
   }
@@ -231,10 +239,20 @@ fail:
   return rc;
 }
 
-crabs_error_e crypto_content_open(const abe_user_key_t* reader_key,
+crabs_error_e crypto_content_open(const crypto_config_t* config,
+                                  const abe_user_key_t* reader_key,
                                   const uint8_t seal_sk[CRABS_MLKEM768_SK_SIZE],
                                   const uint8_t* container, size_t container_len,
                                   uint8_t* out, size_t out_cap, size_t* out_len) {
+  // Accept-mask gate, FIRST substantive check: every v1 container is
+  // dual-split (maps to content accept bit 1), so the config's read side
+  // decides whether this function runs at all — before the container
+  // bytes are examined, parsed, or decrypted. A NULL config refuses the
+  // same way.
+  if (!config ||
+      !crypto_config_content_accepts(config, CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED)) {
+    return CRABS_ERR_ALG_DISABLED;
+  }
   if (!reader_key || !container || !out || !out_len) {
     return CRABS_ERR_INVALID_PARAM;
   }

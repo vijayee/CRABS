@@ -641,3 +641,103 @@ TEST(EnvelopeV4, SigSchemeMismatchRefused) {
   crypto_key_envelope_destroy(env);
   crypto_abe_master_key_destroy(mk);
 }
+
+// ---- Task 10: config write routing on the envelope paths ----
+
+// The write alg and signature scheme come FROM the config (there is no
+// per-call alg argument to contradict it): pq_preferred() must produce a
+// HYBRID_MLKEM + ML-DSA envelope, and classic_only() — whose write alg is
+// the legacy secp256k1 v3 mode — must get NULL from create_ex (the v3
+// constructor is the only producer of 0x03 envelopes; create_ex refuses the
+// downgrade before the scheme/sk-length checks run).
+TEST(EnvelopeV4, CreateExHonorsConfigWrite) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_pk[CRABS_MLKEM768_PK_SIZE], kem_sk[CRABS_MLKEM768_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+
+  crypto_config_t config = crypto_config_pq_preferred();
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {7, 8};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &recipient, recipient_id,
+      "alice", "role:admin", 2, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  EXPECT_EQ(CRABS_ENVELOPE_ENC_HYBRID_MLKEM, env->enc_alg);
+  EXPECT_EQ((uint8_t)DILITHIUM_3, env->signature_scheme);
+  EXPECT_NE(nullptr, env->kem_ct);
+  crypto_key_envelope_destroy(env);
+
+  // classic_only write mode: the legacy v3 alg refused as a v4 write → NULL.
+  // (The alg gate runs before the sig-scheme/sk-length checks, so the NULL
+  // is attributable to the write-alg refusal.)
+  crypto_config_t classic = crypto_config_classic_only();
+  EXPECT_EQ(nullptr, crypto_key_envelope_create_ex(
+      &classic, mk, classical_sk, sizeof(classical_sk), &recipient,
+      recipient_id, "alice", "role:admin", 2, 1000, 0));
+
+  crypto_abe_master_key_destroy(mk);
+}
+
+// classic_only()'s accept mask carries no HYBRID_MLKEM bit, so decrypt_sk_ex
+// must refuse a valid v4 hybrid envelope with CRABS_ERR_ALG_DISABLED before
+// any crypto work — the config gate is the first substantive check in the
+// implementation (only the arg-NULL check precedes it), so garbage key
+// material cannot leak behavior and nothing crashes.
+TEST(EnvelopeV4, DecryptConfigDisabledBeforeCryptoWork) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_pk[CRABS_MLKEM768_PK_SIZE], kem_sk[CRABS_MLKEM768_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+
+  crypto_config_t write_config = crypto_config_pq_preferred();
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {4};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &write_config, mk, mldsa_sk, sizeof(mldsa_sk), &recipient, recipient_id,
+      "alice", "role:admin", 3, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_HYBRID_MLKEM, env->enc_alg);
+
+  // The exact same envelope decrypts fine under the accepting config.
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, env, classical_sk, sizeof(classical_sk), kem_sk,
+      sizeof(kem_sk), plain_sk, sizeof(plain_sk), &plain_sk_len));
+  ASSERT_GT(plain_sk_len, 0u);
+  memset(plain_sk, 0, sizeof(plain_sk));
+
+  // classic_only() refuses the hybrid format outright — before the key
+  // material is touched — with the ALG_DISABLED code (not UNAUTHORIZED).
+  crypto_config_t classic = crypto_config_classic_only();
+  size_t refused_len = 0;
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED, crypto_key_envelope_decrypt_sk_ex(
+      &classic, env, classical_sk, sizeof(classical_sk), kem_sk,
+      sizeof(kem_sk), plain_sk, sizeof(plain_sk), &refused_len));
+  EXPECT_EQ(0u, refused_len);
+  // And the refusal is key-blind: wrong-length classical sk fails the same
+  // way because the config gate runs first.
+  refused_len = 0;
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED, crypto_key_envelope_decrypt_sk_ex(
+      &classic, env, classical_sk, 1, kem_sk, sizeof(kem_sk),
+      plain_sk, sizeof(plain_sk), &refused_len));
+  EXPECT_EQ(0u, refused_len);
+
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}

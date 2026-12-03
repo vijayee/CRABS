@@ -55,7 +55,14 @@
 // entry, container length on success. On ANY failure after bytes reached
 // `out`, the touched region is cleansed and *out_len reset to 0 — no
 // partial blob escapes. plaintext_len is refused above INT_MAX.
-crabs_error_e crypto_content_seal(const abe_master_key_t* mk,
+//
+// Config gate (write mode): `config->content_write` must be
+// CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED — anything else
+// (CRABS_CONTENT_ALG_ABE_ONLY means the caller seals through the classic
+// crypto_abe_encrypt path directly) refuses with CRABS_ERR_ALG_DISABLED
+// before any work. Returns CRABS_ERR_ALG_DISABLED for a NULL config.
+crabs_error_e crypto_content_seal(const crypto_config_t* config,
+                                  const abe_master_key_t* mk,
                                   const char* policy,
                                   const uint8_t seal_pub[CRABS_MLKEM768_PK_SIZE],
                                   const uint8_t* plaintext, size_t plaintext_len,
@@ -70,7 +77,15 @@ crabs_error_e crypto_content_seal(const abe_master_key_t* mk,
 // fit — no trailing slack). Any ABE failure (including a non-qualifying
 // key) is CRABS_ERR_UNAUTHORIZED. The payload is decrypted into `out`
 // only after its GCM tag verifies; on success *out_len = payload length.
-crabs_error_e crypto_content_open(const abe_user_key_t* reader_key,
+//
+// Config gate (accept mask): every v1 container is dual-split, so opens
+// are gated on crypto_config_content_accepts(config,
+// CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED) BEFORE the container is touched —
+// a config that refuses dual-split (classic_only) returns
+// CRABS_ERR_ALG_DISABLED without parsing anything. Returns
+// CRABS_ERR_ALG_DISABLED for a NULL config.
+crabs_error_e crypto_content_open(const crypto_config_t* config,
+                                  const abe_user_key_t* reader_key,
                                   const uint8_t seal_sk[CRABS_MLKEM768_SK_SIZE],
                                   const uint8_t* container, size_t container_len,
                                   uint8_t* out, size_t out_cap, size_t* out_len);

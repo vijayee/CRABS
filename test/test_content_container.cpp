@@ -42,13 +42,18 @@ static bool probe_intact(const uint8_t* buf, size_t len) {
   return true;
 }
 
-// Shared setup: authority + seal keypair + qualifying reader.
+// Shared setup: authority + seal keypair + qualifying reader + a config
+// whose write mode permits dual-split seal and whose accept mask permits
+// dual-split open (pq_preferred: content_write = DUAL_SPLIT_SEALED, both
+// content accept bits set).
 struct ContainerFixture {
   abe_master_key_t* mk;
   uint8_t seal_pk[CRABS_MLKEM768_PK_SIZE];
   uint8_t seal_sk[CRABS_MLKEM768_SK_SIZE];
+  crypto_config_t config;
 
-  ContainerFixture() : mk(make_authority()) {
+  ContainerFixture()
+      : mk(make_authority()), config(crypto_config_pq_preferred()) {
     EXPECT_EQ(CRABS_SUCCESS,
               crypto_mlkem768_keypair(seal_pk, seal_sk));
   }
@@ -69,7 +74,7 @@ TEST(ContentContainer, SealOpenRoundTrip) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
   // The container is at least the fixed header (magic + version +
@@ -89,7 +94,7 @@ TEST(ContentContainer, SealOpenRoundTrip) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_EQ(CRABS_SUCCESS,
-            crypto_content_open(reader, fix.seal_sk,
+            crypto_content_open(&fix.config, reader, fix.seal_sk,
                                 container, container_len,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_EQ(plaintext_len, opened_len);
@@ -110,7 +115,7 @@ TEST(ContentContainer, NonQualifyingKeyFails) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
 
@@ -118,7 +123,7 @@ TEST(ContentContainer, NonQualifyingKeyFails) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_NE(CRABS_SUCCESS,
-            crypto_content_open(outsider, fix.seal_sk,
+            crypto_content_open(&fix.config, outsider, fix.seal_sk,
                                 container, container_len,
                                 opened, sizeof(opened), &opened_len));
   // No partially-produced plaintext may escape the failed open.
@@ -139,7 +144,7 @@ TEST(ContentContainer, MissingKemSecretFails) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
 
@@ -148,7 +153,7 @@ TEST(ContentContainer, MissingKemSecretFails) {
   size_t opened_len = 0;
   // seal_sk NULL => fail closed, before anything touches `out`.
   EXPECT_NE(CRABS_SUCCESS,
-            crypto_content_open(reader, NULL,
+            crypto_content_open(&fix.config, reader, NULL,
                                 container, container_len,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
@@ -168,7 +173,7 @@ TEST(ContentContainer, TamperedContainerFails) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
 
@@ -181,7 +186,7 @@ TEST(ContentContainer, TamperedContainerFails) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_EQ(CRABS_ERR_UNAUTHORIZED,
-            crypto_content_open(reader, fix.seal_sk,
+            crypto_content_open(&fix.config, reader, fix.seal_sk,
                                 container, container_len,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
@@ -201,7 +206,7 @@ TEST(ContentContainer, TruncatedContainerRejected) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
 
@@ -217,7 +222,7 @@ TEST(ContentContainer, TruncatedContainerRejected) {
     fill_probe(opened, sizeof(opened));
     size_t opened_len = 0;
     EXPECT_NE(CRABS_SUCCESS,
-              crypto_content_open(reader, fix.seal_sk,
+              crypto_content_open(&fix.config, reader, fix.seal_sk,
                                   container, truncated_len,
                                   opened, sizeof(opened), &opened_len))
         << "truncation length " << truncated_len << " was accepted";
@@ -243,7 +248,7 @@ TEST(ContentContainer, WrongSealKeyFailsUnauthorized) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
 
@@ -254,7 +259,7 @@ TEST(ContentContainer, WrongSealKeyFailsUnauthorized) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_EQ(CRABS_ERR_UNAUTHORIZED,
-            crypto_content_open(reader, other_sk,
+            crypto_content_open(&fix.config, reader, other_sk,
                                 container, container_len,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
@@ -275,7 +280,7 @@ TEST(ContentContainer, CapacityTooSmallRefusedBeforeWrite) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
   ASSERT_GT(container_len, 0u);
@@ -289,7 +294,7 @@ TEST(ContentContainer, CapacityTooSmallRefusedBeforeWrite) {
     fill_probe(probe_buf, sizeof(probe_buf));
     size_t out_len = cap;
     EXPECT_NE(CRABS_SUCCESS,
-              crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+              crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                   plaintext, plaintext_len,
                                   probe_buf, &out_len))
         << "cap " << cap << " was accepted";
@@ -314,7 +319,7 @@ TEST(ContentContainer, TrailingSlackContainerRejected) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
   ASSERT_LT(container_len, sizeof(container));
@@ -326,7 +331,7 @@ TEST(ContentContainer, TrailingSlackContainerRejected) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_EQ(CRABS_ERR_INVALID_PARAM,
-            crypto_content_open(reader, fix.seal_sk,
+            crypto_content_open(&fix.config, reader, fix.seal_sk,
                                 padded, container_len + 1,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
@@ -347,7 +352,7 @@ TEST(ContentContainer, EmptyPlaintextRoundTrip) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 NULL, 0,
                                 container, &container_len));
 
@@ -355,7 +360,7 @@ TEST(ContentContainer, EmptyPlaintextRoundTrip) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_EQ(CRABS_SUCCESS,
-            crypto_content_open(reader, fix.seal_sk,
+            crypto_content_open(&fix.config, reader, fix.seal_sk,
                                 container, container_len,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_EQ(0u, opened_len);
@@ -382,7 +387,7 @@ TEST(ContentContainer, TruncationSweepOnExactHeapBuffer) {
   uint8_t container[8192];
   size_t container_len = sizeof(container);
   ASSERT_EQ(CRABS_SUCCESS,
-            crypto_content_seal(fix.mk, kContentPolicy, fix.seal_pk,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy, fix.seal_pk,
                                 plaintext, plaintext_len,
                                 container, &container_len));
 
@@ -395,7 +400,7 @@ TEST(ContentContainer, TruncationSweepOnExactHeapBuffer) {
   fill_probe(opened, sizeof(opened));
   size_t opened_len = 0;
   EXPECT_EQ(CRABS_SUCCESS,
-            crypto_content_open(reader, fix.seal_sk,
+            crypto_content_open(&fix.config, reader, fix.seal_sk,
                                 heap_container, container_len,
                                 opened, sizeof(opened), &opened_len));
   EXPECT_EQ(plaintext_len, opened_len);
@@ -413,7 +418,7 @@ TEST(ContentContainer, TruncationSweepOnExactHeapBuffer) {
     fill_probe(opened_sweep, sizeof(opened_sweep));
     opened_len = 0;
     EXPECT_NE(CRABS_SUCCESS,
-              crypto_content_open(reader, fix.seal_sk,
+              crypto_content_open(&fix.config, reader, fix.seal_sk,
                                   exact, truncated_len,
                                   opened_sweep, sizeof(opened_sweep), &opened_len))
         << "heap truncation length " << truncated_len << " was accepted";
@@ -423,5 +428,106 @@ TEST(ContentContainer, TruncationSweepOnExactHeapBuffer) {
   }
 
   free(heap_container);
+  crypto_abe_user_key_destroy(reader);
+}
+
+// ---- Task 10: config routing on the content paths ----
+
+// Config write mode: dual-split seal is only permitted when the config's
+// content_write is DUAL_SPLIT_SEALED. classic_only pins ABE_ONLY writes (the
+// classic crypto_abe_encrypt path is the caller's alternative), so BOTH the
+// seal and the open refuse CRABS_ERR_ALG_DISABLED — the open gate fires
+// before the container bytes are even examined, so garbage bytes still get
+// the ALG_DISABLED refusal, not a parse error.
+TEST(ContentContainer, ConfigRefusesDualSplitWhenClassicPinned) {
+  ContainerFixture fix;
+  abe_user_key_t* reader = crypto_abe_keygen(fix.mk, kQualifyingAttrs);
+  ASSERT_NE(nullptr, reader);
+
+  const uint8_t plaintext[] = "classic-pinned refuse payload";
+  const size_t plaintext_len = sizeof(plaintext) - 1;
+
+  // Write side: seal refuses an ABE_ONLY write config before any work
+  // (the gate is the very first check, so no bytes are written and no
+  // out_len reset has happened yet).
+  crypto_config_t classic_config = crypto_config_classic_only();
+  uint8_t container[8192];
+  fill_probe(container, sizeof(container));
+  size_t container_len = sizeof(container);
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED,
+            crypto_content_seal(&classic_config, fix.mk, kContentPolicy,
+                                fix.seal_pk, plaintext, plaintext_len,
+                                container, &container_len));
+  EXPECT_GT(container_len, 0u);
+  EXPECT_TRUE(probe_intact(container, sizeof(container)));
+
+  // Read side: even a VALID dual-split container is refused before parsing.
+  crypto_config_t write_config = crypto_config_pq_preferred();
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_content_seal(&write_config, fix.mk, kContentPolicy,
+                                fix.seal_pk, plaintext, plaintext_len,
+                                container, &container_len));
+  ASSERT_GT(container_len, 0u);
+
+  uint8_t opened[8192];
+  fill_probe(opened, sizeof(opened));
+  size_t opened_len = 0;
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED,
+            crypto_content_open(&classic_config, reader, fix.seal_sk,
+                                container, container_len,
+                                opened, sizeof(opened), &opened_len));
+  EXPECT_EQ(0u, opened_len);
+  EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
+
+  // Same refusal against unparsed garbage bytes — the accept gate precedes
+  // the parser entirely.
+  uint8_t garbage[256];
+  memset(garbage, 0, sizeof(garbage));
+  fill_probe(opened, sizeof(opened));
+  opened_len = 0;
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED,
+            crypto_content_open(&classic_config, reader, fix.seal_sk,
+                                garbage, sizeof(garbage),
+                                opened, sizeof(opened), &opened_len));
+  EXPECT_EQ(0u, opened_len);
+  EXPECT_TRUE(probe_intact(opened, sizeof(opened)));
+
+  crypto_abe_user_key_destroy(reader);
+}
+
+// Accept-mask-only gating on open: a config that REFUSES dual-split opens
+// fails the same container that an accepting config opens successfully.
+// Note the asymmetry is deliberate — crypto_config_default()'s write side
+// is ABE_ONLY (it would refuse seal), yet its ACCEPT mask carries the
+// dual-split bit, so open succeeds. Only the mask (not content_write)
+// influences open.
+TEST(ContentContainer, ConfigRefusedOpenStillValidWithDefault) {
+  ContainerFixture fix;
+  abe_user_key_t* reader = crypto_abe_keygen(fix.mk, kQualifyingAttrs);
+  ASSERT_NE(nullptr, reader);
+
+  const uint8_t plaintext[] = "accept-mask gating payload";
+  const size_t plaintext_len = sizeof(plaintext) - 1;
+
+  uint8_t container[8192];
+  size_t container_len = sizeof(container);
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_content_seal(&fix.config, fix.mk, kContentPolicy,
+                                fix.seal_pk, plaintext, plaintext_len,
+                                container, &container_len));
+
+  // classic_only already refuses this container (pinned above); here the
+  // SAME container bytes open under the default config's accept mask.
+  crypto_config_t default_config = crypto_config_default();
+  uint8_t opened[8192];
+  fill_probe(opened, sizeof(opened));
+  size_t opened_len = 0;
+  EXPECT_EQ(CRABS_SUCCESS,
+            crypto_content_open(&default_config, reader, fix.seal_sk,
+                                container, container_len,
+                                opened, sizeof(opened), &opened_len));
+  EXPECT_EQ(plaintext_len, opened_len);
+  EXPECT_EQ(0, memcmp(opened, plaintext, plaintext_len));
+
   crypto_abe_user_key_destroy(reader);
 }
