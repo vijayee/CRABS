@@ -2448,6 +2448,9 @@ key_envelope_t* crypto_key_envelope_create_ex(
   // The legacy constructor (crypto_key_envelope_create) owns the v3 wire
   // form; create_ex only produces 0x04 envelopes whose mode byte comes from
   // the config's write alg. A silent downgrade to the legacy alg is refused.
+  // classic_only()'s envelope_write (v3 alg) is therefore inert here — the
+  // frozen legacy constructor is its only producer, so a classic-pinned
+  // deployment writes envelopes via the legacy API path.
   if (config->envelope_write != CRABS_ENVELOPE_ALG_ECIES_P384 &&
       config->envelope_write != CRABS_ENVELOPE_ALG_HYBRID_MLKEM) {
     return NULL;

@@ -131,3 +131,11 @@ magic(4) | ver(1) | policy (var, len-prefixed)
 - Per-machine lineage PQ keys (phase 3, optional).
 - SLH-DSA wiring (ML-DSA suffices; SLH-DSA available from the same backend later).
 - PQ for Raft transport (stays delegated to the host transport per the documented trust model; hybrid envelopes cover protocol-layer key delivery).
+
+## Phase 1 execution — deferrals
+
+Landed in phase 1a: OpenSSL 3.5 backend (native + wasm), PQ primitives (HKDF-SHA-256, ML-KEM-768, ML-DSA-65, P-384 classical), `crypto_config` write/accept plumbing, the unified 0x04 envelope with its three enc_alg modes, the dual-split content container, and fail-closed parse hardening. Actual wasm artifact cost: +~256 KB (1.96 → 2.22 MB), superseding the §Build estimate above.
+
+Deferred to the identity plan: identity-key serialization versioning (P-384 pk 49 B / sk 48 B breaks the fixed-size key images), len-prefixing of the op-signing call sites that still assume `CRABS_SIG_SIZE`, `user_t`/node-key carriers, and the CLI/state-machine wiring that would make `sig_write_scheme = ECDSA_P384` exercisable by the protocol layer.
+
+Deferred to the bindings plan: wasm/node exports + config plumbing, ML-KEM/ML-DSA interop KATs against the OpenSSL CLI, and the dual-split property-harness extension. Phase 1a is exercised by the native C test suite only.
