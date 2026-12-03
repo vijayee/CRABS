@@ -33,6 +33,12 @@ typedef enum {
   CRABS_ACCEPT_BIT_ENVELOPE_HYBRID_MLKEM = 3,   // 0x04 enc_alg 0x02
 } crabs_envelope_accept_bit_e;
 
+// Content accept-mask bits.
+typedef enum {
+  CRABS_CONTENT_ACCEPT_BIT_ABE_ONLY          = 0,
+  CRABS_CONTENT_ACCEPT_BIT_DUAL_SPLIT_SEALED = 1,
+} crabs_content_accept_bit_e;
+
 // Signature accept-mask bits.
 typedef enum {
   CRABS_SIG_ACCEPT_BIT_SECP256K1 = 0,
@@ -44,7 +50,7 @@ typedef struct crypto_config_t {
   crabs_envelope_alg_e envelope_write;
   uint32_t             envelope_accept_mask;   // 1u << accept bit
   crabs_content_alg_e  content_write;
-  uint32_t             content_accept_mask;
+  uint32_t             content_accept_mask;    // 1u << content accept bit
   signature_scheme_e   sig_write_scheme;
   uint32_t             sig_accept_mask;
 } crypto_config_t;

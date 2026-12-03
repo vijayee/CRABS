@@ -7,7 +7,8 @@ static const crypto_config_t _CONFIG_DEFAULT = {
                           (1u << CRABS_ACCEPT_BIT_ENVELOPE_ECIES_P384) |
                           (1u << CRABS_ACCEPT_BIT_ENVELOPE_HYBRID_MLKEM),
   .content_write        = CRABS_CONTENT_ALG_ABE_ONLY,
-  .content_accept_mask  = (1u << 0) | (1u << 1),
+  .content_accept_mask  = (1u << CRABS_CONTENT_ACCEPT_BIT_ABE_ONLY) |
+                          (1u << CRABS_CONTENT_ACCEPT_BIT_DUAL_SPLIT_SEALED),
   .sig_write_scheme     = ECDSA_P384,
   .sig_accept_mask      = (1u << CRABS_SIG_ACCEPT_BIT_SECP256K1) |
                           (1u << CRABS_SIG_ACCEPT_BIT_P384) |
@@ -22,7 +23,7 @@ crypto_config_t crypto_config_classic_only(void) {
   config.envelope_accept_mask = (1u << CRABS_ACCEPT_BIT_ENVELOPE_V3_SECP256K1) |
                                 (1u << CRABS_ACCEPT_BIT_ENVELOPE_V4_SECP256K1);
   config.content_write        = CRABS_CONTENT_ALG_ABE_ONLY;
-  config.content_accept_mask  = 1u << 0;
+  config.content_accept_mask  = 1u << CRABS_CONTENT_ACCEPT_BIT_ABE_ONLY;
   config.sig_write_scheme     = ECDSA_SECP256K1;
   config.sig_accept_mask      = 1u << CRABS_SIG_ACCEPT_BIT_SECP256K1;
   return config;
@@ -68,8 +69,16 @@ bool crypto_config_sig_accepts(const crypto_config_t* config,
   return (_sig_accept_bit(scheme) & config->sig_accept_mask) != 0;
 }
 
+static uint32_t _content_accept_bit(crabs_content_alg_e alg) {
+  switch (alg) {
+    case CRABS_CONTENT_ALG_ABE_ONLY:          return 1u << CRABS_CONTENT_ACCEPT_BIT_ABE_ONLY;
+    case CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED: return 1u << CRABS_CONTENT_ACCEPT_BIT_DUAL_SPLIT_SEALED;
+    default: return 0;
+  }
+}
+
 bool crypto_config_content_accepts(const crypto_config_t* config,
                                    crabs_content_alg_e alg) {
   if (!config) return false;
-  return ((1u << (uint32_t)alg) & config->content_accept_mask) != 0;
+  return (_content_accept_bit(alg) & config->content_accept_mask) != 0;
 }
