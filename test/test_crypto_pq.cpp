@@ -94,6 +94,19 @@ TEST(CryptoPq, HkdfNullSaltZeroInfo) {
 // P-384 classical baseline (keypair / ECDH / raw ECDSA)
 // ============================================================
 
+// The raw signature is r||s, so each component is exactly half of
+// CRABS_P384_SIG_SIZE (= 48 bytes, the P-384 scalar width).
+static_assert(CRABS_P384_SIG_SIZE % 2 == 0, "r||s halves must split evenly");
+constexpr size_t kHalfSigBytes = CRABS_P384_SIG_SIZE / 2;
+
+// P-384 group order, big-endian. Its top byte is 0xff and the whole value is
+// exactly kHalfSigBytes wide, so no leading-zero padding is involved.
+constexpr uint8_t kP384Order[kHalfSigBytes] = {
+  0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+  0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+  0xc7,0x63,0x4d,0x81,0xf4,0x37,0x2d,0xdf,0x58,0x1a,0x0d,0xb2,
+  0x48,0xb0,0xa7,0x7a,0xec,0xec,0x19,0x6a,0xcc,0xc5,0x29,0x73};
+
 TEST(CryptoPq384, KeypairProducesCompressedPublicKey) {
   uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
   ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
@@ -146,36 +159,30 @@ TEST(CryptoPq384, SignEmitsLowS) {
     const uint8_t message[] = "low-s probe";
     uint8_t sig[CRABS_P384_SIG_SIZE];
     ASSERT_EQ(CRABS_SUCCESS, crypto_p384_sign(sk, message, sizeof(message) - 1, sig));
-    ASSERT_TRUE(sig[48] <= 0x7f);
+    ASSERT_TRUE(sig[kHalfSigBytes] <= 0x7f);
   }
 }
 
 // (r, n-s) is mathematically valid ECDSA but must be rejected by the
 // fail-closed low-S precheck on verify.
 TEST(CryptoPq384, VerifyRejectsHighS) {
-  // P-384 group order, big-endian.
-  static const uint8_t order[48] = {
-    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-    0xc7,0x63,0x4d,0x81,0xf4,0x37,0x2d,0xdf,0x58,0x1a,0x0d,0xb2,
-    0x48,0xb0,0xa7,0x7a,0xec,0xec,0x19,0x6a,0xcc,0xc5,0x29,0x73};
   uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
   ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
   const uint8_t message[] = "high-s probe";
   uint8_t sig[CRABS_P384_SIG_SIZE];
   ASSERT_EQ(CRABS_SUCCESS, crypto_p384_sign(sk, message, sizeof(message) - 1, sig));
-  uint8_t s[48];
-  memcpy(s, sig + 48, 48);
-  // s_high = order - s (unsigned big-endian subtract with borrow).
+  uint8_t s_component[kHalfSigBytes];
+  memcpy(s_component, sig + kHalfSigBytes, kHalfSigBytes);
+  // s_high = order - s_component (unsigned big-endian subtract with borrow).
   unsigned borrow_count = 0;
-  for (int byte_index = 47; byte_index >= 0; --byte_index) {
-    unsigned diff = (unsigned)order[byte_index] - (unsigned)s[byte_index] - borrow_count;
-    s[byte_index] = (uint8_t)(diff & 0xff);
+  for (int byte_index = (int)kHalfSigBytes - 1; byte_index >= 0; --byte_index) {
+    unsigned diff = (unsigned)kP384Order[byte_index] - (unsigned)s_component[byte_index] - borrow_count;
+    s_component[byte_index] = (uint8_t)(diff & 0xff);
     borrow_count = (diff >> 8) & 0x01;
   }
   uint8_t high_s_sig[CRABS_P384_SIG_SIZE];
-  memcpy(high_s_sig, sig, 48);
-  memcpy(high_s_sig + 48, s, 48);
+  memcpy(high_s_sig, sig, kHalfSigBytes);
+  memcpy(high_s_sig + kHalfSigBytes, s_component, kHalfSigBytes);
   ASSERT_FALSE(crypto_p384_verify(pk, message, sizeof(message) - 1, high_s_sig));
 }
 
@@ -193,4 +200,25 @@ TEST(CryptoPq384, ZeroSecretKeyRejected) {
   ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(peer_pk, peer_sk));
   uint8_t secret[CRABS_P384_ECDH_SIZE];
   ASSERT_NE(CRABS_SUCCESS, crypto_p384_ecdh(zero_sk, peer_pk, secret));
+}
+
+// Private scalars are only valid in [1, order-1]: sk == order (the smallest
+// out-of-range value above zero) must be rejected by both sign and ECDH.
+// The order is exactly kHalfSigBytes wide and its top byte is 0xff, so its
+// big-endian form fills the sk buffer without leading-zero padding.
+TEST(CryptoPq384, OrderRangeSkRejected) {
+  uint8_t pk[CRABS_P384_PK_SIZE], sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+  uint8_t order_sk[CRABS_P384_SK_SIZE];
+  static_assert(sizeof(kP384Order) == CRABS_P384_SK_SIZE,
+                "P-384 order must be exactly the scalar width");
+  memcpy(order_sk, kP384Order, sizeof(order_sk));
+  uint8_t sig[CRABS_P384_SIG_SIZE];
+  const uint8_t message[] = "order-range sk";
+  ASSERT_NE(CRABS_SUCCESS,
+            crypto_p384_sign(order_sk, message, sizeof(message) - 1, sig));
+  uint8_t peer_pk[CRABS_P384_PK_SIZE], peer_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(peer_pk, peer_sk));
+  uint8_t secret[CRABS_P384_ECDH_SIZE];
+  ASSERT_NE(CRABS_SUCCESS, crypto_p384_ecdh(order_sk, peer_pk, secret));
 }
