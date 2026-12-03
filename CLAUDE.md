@@ -12,7 +12,7 @@ Use the de-wonk skill when completing an implementation
 
 The shipped JS/WASM artifacts (`build-wasm*/crabs*.js`/`*.wasm` and the copies in `bindings/wasm/`) are **not rebuilt automatically**. Whenever `src/` C code changes OR a `deps/` submodule (openabe-c, relic) changes, rebuild and re-copy them before declaring the work done — stale copies make binding tests silently run the old binary (tests load the `bindings/wasm/` copies first):
 
-1. Prerequisites: `source /home/victor/emsdk/emsdk_env.sh`; OpenSSL wasm headers staged at `/tmp/wasm-openssl-headers` and `/tmp/openssl-3.4.0` present (re-stage if missing — full notes in `bindings/wasm/README.md` §"Rebuilding from source")
+1. Prerequisites: `source /home/victor/emsdk/emsdk_env.sh`; OpenSSL wasm headers staged at `/tmp/wasm-openssl-headers` and `/tmp/openssl-3.5.0` present (re-stage if missing — full notes in `bindings/wasm/README.md` §"Rebuilding from source")
 2. Rebuild the dependency wasm archives from the PINNED submodule state: `cd deps/openabe-c && ./build_wasm.sh` (RELIC + OpenABE static libs)
 3. Build CRABS itself from the repo root with the pin: `OPENABE_DIR="$PWD/deps/openabe-c" ./build_wasm.sh`
    (the script's default `OPENABE_DIR` points at a separate workspace copy — override it so artifacts match the tracked submodule)

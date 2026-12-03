@@ -17,7 +17,7 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OPENABE_DIR="${OPENABE_DIR:-$ROOT_DIR/deps/openabe-c}"
 RELIC_WASM="$OPENABE_DIR/deps/relic/build-wasm"
 OPENABE_WASM="$OPENABE_DIR/build-wasm"
-OPENSSL_SRC="${OPENSSL_SRC:-/tmp/openssl-3.4.0}"
+OPENSSL_SRC="${OPENSSL_SRC:-/tmp/openssl-3.5.0}"
 OPENSSL_WASM_LIB="$OPENSSL_SRC"
 BUILD_DIR="$ROOT_DIR/build-wasm"
 

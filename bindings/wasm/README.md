@@ -10,7 +10,7 @@ Runs in **any environment with a WASM runtime**: browsers, Node.js, Deno, Bun, C
 npm install crabs-wasm
 ```
 
-That's it — the pre-built `crabs.wasm` (1.7MB) ships with the package. No compilation needed. The same binary works in every environment.
+That's it — the pre-built `crabs.wasm` (2.2MB) ships with the package. No compilation needed. The same binary works in every environment.
 
 ### Rebuilding from source (optional)
 
@@ -27,11 +27,42 @@ npm run build   # runs ../../build_wasm.sh (OPENABE_DIR defaults to the deps/ope
 ```
 
 `OPENSSL_SRC` must point at a WASM-built OpenSSL 3 tree (`libcrypto.a` +
-`libssl.a` + `include/`): configure with
-`./Configure linux-generic32 no-asm ...` under emsdk and `make` — the
-linux-generic32 requirement is recorded in
+`libssl.a` + `include/`). OpenSSL is NOT built automatically by
+`build_wasm.sh` — stage it under emsdk (`/tmp` gets wiped on reboot, so
+re-run this when staging is missing). The wasm staging source version must
+match the native vendored pin in `deps/openssl/build.sh` (currently
+**3.5.10**):
+
+```bash
+# 1. Download + verify + extract (rename to /tmp/openssl-3.5.0, the
+#    build_wasm.sh default; override with OPENSSL_SRC env when deviating).
+curl -fL -o /tmp/openssl-3.5.10.tar.gz \
+  https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+echo "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  /tmp/openssl-3.5.10.tar.gz" | sha256sum -c -
+tar -xzf /tmp/openssl-3.5.10.tar.gz -C /tmp && mv /tmp/openssl-3.5.10 /tmp/openssl-3.5.0
+
+# 2. Configure + build for wasm (Emscripten env first):
+source /home/victor/emsdk/emsdk_env.sh
+cd /tmp/openssl-3.5.0
+CC=emcc CXX=em++ AR=emar RANLIB=emranlib \
+  ./Configure linux-generic32 no-asm no-shared no-docs no-tests no-afalgeng \
+  --prefix=/tmp/openssl-3.5.0
+make -j"$(nproc)" build_generated
+make -j"$(nproc)" libcrypto.a libssl.a
+
+# 3. Stage headers for the OpenABE wasm build — the dir must carry an
+#    openssl/ subfolder (OpenABE source includes <openssl/*.h> against
+#    -I/tmp/wasm-openssl-headers):
+rm -rf /tmp/wasm-openssl-headers && mkdir -p /tmp/wasm-openssl-headers && \
+  cp -r /tmp/openssl-3.5.0/include/openssl /tmp/wasm-openssl-headers/
+```
+
+The `linux-generic32` requirement is recorded in
 `docs/superpowers/plans/2026-10-09-consumption-fixes.md` (the generic64 BN
-path traps under emscripten). New
+path traps under emscripten); `no-asm` matches the wasm target's
+assembler-less toolchain, `no-shared no-docs no-tests` mirror the
+flag set of `deps/openssl/build.sh`, and `no-afalgeng` drops the Linux
+afalg engine (it needs host `linux/version.h`). New
 wasm artifacts land in `build-wasm*/` and are copied into `bindings/wasm/`
 automatically by `build_wasm.sh` — the copies in `bindings/wasm/` are what
 tests load, and `examples/video_platform_p2p/public/` and
@@ -71,8 +102,8 @@ main();
 This package wraps the CRABS C library compiled to WebAssembly via Emscripten:
 
 ```
-crabs.wasm (1.7MB)  ←  CRABS + OpenABE + RELIC + OpenSSL (all compiled to WASM)
-crabs.js   (77KB)   ←  Emscripten JS glue (loads and interfaces with the .wasm)
+crabs.wasm (2.2MB)  ←  CRABS + OpenABE + RELIC + OpenSSL (all compiled to WASM)
+crabs.js  (113KB)  ←  Emscripten JS glue (loads and interfaces with the .wasm)
 index.js            ←  High-level JavaScript API (this package)
 ```
 

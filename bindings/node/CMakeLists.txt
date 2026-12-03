@@ -40,7 +40,23 @@ endif()
 # ============================================================
 # OpenSSL
 # ============================================================
-find_package(OpenSSL REQUIRED)
+# PQ era: system libcrypto (typically 3.0.x) has no ML-KEM/ML-DSA. Link the
+# vendored OpenSSL 3.5 static build built by deps/openssl/build.sh (same
+# wiring as the root CMakeLists.txt).
+set(CRABS_OPENSSL_ROOT "${CRABS_ROOT}/deps/openssl/build" CACHE PATH
+    "Static OpenSSL 3.5 build produced by deps/openssl/build.sh")
+if(NOT EXISTS "${CRABS_OPENSSL_ROOT}/libcrypto.a"
+   OR NOT EXISTS "${CRABS_OPENSSL_ROOT}/libssl.a")
+  message(FATAL_ERROR
+    "Missing ${CRABS_OPENSSL_ROOT}/libcrypto.a or libssl.a — run "
+    "deps/openssl/build.sh first (CRABS requires OpenSSL >= 3.5 for "
+    "ML-KEM/ML-DSA).")
+endif()
+set(OPENSSL_INCLUDE_DIR "${CRABS_OPENSSL_ROOT}/include")
+# Order matters: static libssl references symbols in libcrypto.
+set(OPENSSL_LIBRARIES
+    "${CRABS_OPENSSL_ROOT}/libssl.a"
+    "${CRABS_OPENSSL_ROOT}/libcrypto.a")
 
 # ============================================================
 # Threading
