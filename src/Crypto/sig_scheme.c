@@ -194,12 +194,19 @@ static crabs_error_e _ecdsa_verify(
 // Fixed-size contract: ML-DSA-65 keys and signatures are always exactly
 // CRABS_MLDSA65_*_SIZE bytes, so — unlike the variable-capacity secp256k1
 // wrappers above — the wrappers write the fixed size unconditionally and
-// do not consult the caller's incoming *pk_len/*sk_len/*sig_len.
+// overwrite the caller's incoming *pk_len/*sk_len/*sig_len. The incoming
+// values are still validated as *capacity* (>= the fixed size) rather than
+// by exact equality: over-sized caller buffers are compatible, while a
+// short buffer is rejected before any write so the fixed-size stores can
+// never overflow it.
 
 static crabs_error_e _mldsa_generate_keypair(
     uint8_t* pk, uint32_t* pk_len,
     uint8_t* sk, uint32_t* sk_len) {
   if (pk == NULL || pk_len == NULL || sk == NULL || sk_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (*pk_len < CRABS_MLDSA65_PK_SIZE || *sk_len < CRABS_MLDSA65_SK_SIZE) {
     return CRABS_ERR_INVALID_PARAM;
   }
   crabs_error_e rc = crypto_mldsa65_keypair(pk, sk);
@@ -216,7 +223,8 @@ static crabs_error_e _mldsa_sign(
   if (sk == NULL || msg == NULL || sig == NULL || sig_len == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  if (sk_len != CRABS_MLDSA65_SK_SIZE || msg_len == 0) {
+  if (sk_len != CRABS_MLDSA65_SK_SIZE || msg_len == 0 ||
+      *sig_len < CRABS_MLDSA65_SIG_SIZE) {
     return CRABS_ERR_INVALID_PARAM;
   }
   crabs_error_e rc = crypto_mldsa65_sign(
@@ -245,12 +253,17 @@ static crabs_error_e _mldsa_verify(
 // ============================================================
 // Same fixed-size contract as the ML-DSA wrappers: raw r||s signatures are
 // always CRABS_P384_SIG_SIZE bytes and keys are always the compressed/
-// scalar widths below, regardless of the caller's incoming lengths.
+// scalar widths below, regardless of the caller's incoming lengths. As with
+// ML-DSA, the incoming lengths are validated as >=-capacity (over-sized
+// buffers are compatible; short buffers are rejected before any write).
 
 static crabs_error_e _p384_generate_keypair(
     uint8_t* pk, uint32_t* pk_len,
     uint8_t* sk, uint32_t* sk_len) {
   if (pk == NULL || pk_len == NULL || sk == NULL || sk_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (*pk_len < CRABS_P384_PK_SIZE || *sk_len < CRABS_P384_SK_SIZE) {
     return CRABS_ERR_INVALID_PARAM;
   }
   crabs_error_e rc = crypto_p384_keypair(pk, sk);
@@ -267,7 +280,8 @@ static crabs_error_e _p384_sign(
   if (sk == NULL || msg == NULL || sig == NULL || sig_len == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  if (sk_len != CRABS_P384_SK_SIZE || msg_len == 0) {
+  if (sk_len != CRABS_P384_SK_SIZE || msg_len == 0 ||
+      *sig_len < CRABS_P384_SIG_SIZE) {
     return CRABS_ERR_INVALID_PARAM;
   }
   crabs_error_e rc = crypto_p384_sign(sk, msg, msg_len, sig);
@@ -403,7 +417,21 @@ void crypto_sig_scheme_init(void) {
        builtin_index++) {
     if (_registry_count >= CRABS_MAX_REGISTERED_SCHEMES) break;
     signature_vtable_t* entry = get_clear_memory(sizeof(signature_vtable_t));
-    if (entry == NULL) break;
+    if (entry == NULL) {
+      // OOM mid-seed: fail safe instead of leaving a half-initialized
+      // registry marked ready. Free whatever was seeded, reset the
+      // registry, and leave _registry_initialized false so a later init()
+      // (lazy init in register/get) retries from a clean slate. The vtable
+      // clones carry no secrets, so plain free mirrors cleanup() below.
+      for (uint32_t seeded_index = 0; seeded_index < _registry_count;
+           seeded_index++) {
+        free(_registry[seeded_index]);
+        _registry[seeded_index] = NULL;
+      }
+      _registry_count = 0;
+      platform_mutex_unlock(&_registry_lock);
+      return;
+    }
     memcpy(entry, _builtin_vtables[builtin_index], sizeof(signature_vtable_t));
     _registry[_registry_count++] = entry;
   }
