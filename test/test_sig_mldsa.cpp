@@ -32,7 +32,6 @@ TEST(SigVtableMlDsa, SignThenVerifyRoundTrip) {
   crypto_sig_scheme_init();
   const signature_vtable_t* vtable = crypto_sig_scheme_get(DILITHIUM_3);
   ASSERT_NE(nullptr, vtable);
-  ASSERT_NE(nullptr, vtable);
   uint8_t pk[CRABS_MLDSA65_PK_SIZE], sk[CRABS_MLDSA65_SK_SIZE];
   // Incoming lengths are caller-declared buffer capacity, matching the
   // secp256k1 wrapper convention; the fixed-size wrapper overwrites both

@@ -193,6 +193,11 @@ crabs_error_e crypto_content_seal(const crypto_config_t* config,
     // same bytes), then ct(32) + tag(16).
     rc = crypto_random_bytes(out + pos, 12);
     if (rc != CRABS_SUCCESS) goto fail_written;
+    // High-water mark, set BEFORE the GCM call to the full sealed extent:
+    // aes256_gcm_encrypt may partially write the ct/tag, so a failure
+    // cleanse must claim that whole region (never past the capacity-checked
+    // buffer) to keep the fail_written comment literally true.
+    written = pos + CRABS_CONTENT_HALF_SEALED_SIZE;
     if (aes256_gcm_encrypt(kem_ss, out + pos, pq_half, 32,
                            out + pos + 12, out + pos + 12 + 32) != 0) {
       rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
@@ -206,6 +211,9 @@ crabs_error_e crypto_content_seal(const crypto_config_t* config,
     written = pos;
     rc = crypto_random_bytes(out + pos, 12);
     if (rc != CRABS_SUCCESS) goto fail_written;
+    // Same GCM high-water mark as the PQ half: pos + 12 + payload_ct_len +
+    // 16 == pos + payload_len, all inside the capacity-checked buffer.
+    written = pos + payload_len;
     size_t payload_ct_len = plaintext_len;
     if (aes256_gcm_encrypt(cek, out + pos, plaintext, plaintext_len,
                            out + pos + 12, out + pos + 12 + payload_ct_len) != 0) {

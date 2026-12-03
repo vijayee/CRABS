@@ -4,6 +4,7 @@
 // EC_KEY plumbing mirrors the secp256k1 discipline in crypto.c.
 //
 #include "pqc.h"
+#include "crypto_internal.h"
 #include "../Util/allocator.h"
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
@@ -491,8 +492,6 @@ bool crypto_p384_verify(const uint8_t pk[CRABS_P384_PK_SIZE],
 // ciphertext to its own header (contributed-attribute discipline:
 // unknown-key-share resistance).
 // ============================================================
-
-#include "crypto_internal.h"
 
 // crypto_random_bytes lives in crypto.c and is public API via crypto.h.
 // pqc.c does NOT include crypto.h (crypto.h already includes pqc.h, and it

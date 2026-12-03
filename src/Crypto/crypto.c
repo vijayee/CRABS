@@ -1906,6 +1906,16 @@ static uint8_t* _envelope_sign_data_alloc(const key_envelope_t* env, size_t* out
   if (env->format_version == KEY_ENVELOPE_FORMAT_V4) {
     if (env->kem_ct_len > 0 && !env->kem_ct) return NULL;
     if (env->sk_abe_len > 0 && !env->sk_abe) return NULL;
+    // Serialize-time twin of the crypto_key_envelope_deserialize_v4
+    // kem_ct_len/enc_alg coherency guard: the hybrid mode MUST carry an
+    // ML-KEM capsule, the ECIES modes MUST NOT. Sign-data and wire forms
+    // must agree with what the parser would ever accept.
+    if (env->enc_alg == CRABS_ENVELOPE_ENC_HYBRID_MLKEM) {
+      if (env->kem_ct_len != CRABS_MLKEM768_CT_SIZE) return NULL;
+    } else if (env->enc_alg == CRABS_ENVELOPE_ENC_SECP256K1_ECIES ||
+               env->enc_alg == CRABS_ENVELOPE_ENC_P384_ECIES) {
+      if (env->kem_ct_len != 0) return NULL;
+    }
     size_t fixed = CRABS_MAX_USER_ID + 8 + CRABS_HASH_SIZE + 8 + 8 + 1 +
                    CRABS_ENVELOPE_RECIPIENT_ID_SIZE + 4 + 4;
     size_t total = fixed + env->kem_ct_len + env->sk_abe_len;
@@ -2847,6 +2857,16 @@ size_t crypto_key_envelope_serialize_v4(const key_envelope_t* env,
   if (env->kem_ct_len > 0 && !env->kem_ct) return 0;
   if (env->sk_abe_len > 0 && !env->sk_abe) return 0;
   if (env->signature == NULL) return 0;
+  // Serialize-time twin of the crypto_key_envelope_deserialize_v4
+  // kem_ct_len/enc_alg coherency guard: the hybrid mode MUST carry an
+  // ML-KEM capsule, the ECIES modes MUST NOT. Nothing serializable may
+  // produce a blob the v4 parser would reject.
+  if (env->enc_alg == CRABS_ENVELOPE_ENC_HYBRID_MLKEM) {
+    if (env->kem_ct_len != CRABS_MLKEM768_CT_SIZE) return 0;
+  } else if (env->enc_alg == CRABS_ENVELOPE_ENC_SECP256K1_ECIES ||
+             env->enc_alg == CRABS_ENVELOPE_ENC_P384_ECIES) {
+    if (env->kem_ct_len != 0) return 0;
+  }
 
   size_t total = _ENV_V4_FIXED_LEN + env->kem_ct_len + env->sk_abe_len +
                  env->signature_len;
