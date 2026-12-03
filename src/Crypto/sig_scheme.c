@@ -4,6 +4,7 @@
 
 #include "sig_scheme.h"
 #include "crypto.h"
+#include "pqc.h"
 #include "../Util/allocator.h"
 #include "../Util/platform.h"
 #include <string.h>
@@ -188,7 +189,110 @@ static crabs_error_e _ecdsa_verify(
 }
 
 // ============================================================
-// Built-in VTable Instance
+// Built-in ML-DSA-65 VTable Wrappers
+// ============================================================
+// Fixed-size contract: ML-DSA-65 keys and signatures are always exactly
+// CRABS_MLDSA65_*_SIZE bytes, so — unlike the variable-capacity secp256k1
+// wrappers above — the wrappers write the fixed size unconditionally and
+// do not consult the caller's incoming *pk_len/*sk_len/*sig_len.
+
+static crabs_error_e _mldsa_generate_keypair(
+    uint8_t* pk, uint32_t* pk_len,
+    uint8_t* sk, uint32_t* sk_len) {
+  if (pk == NULL || pk_len == NULL || sk == NULL || sk_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  crabs_error_e rc = crypto_mldsa65_keypair(pk, sk);
+  if (rc != CRABS_SUCCESS) return rc;
+  *pk_len = CRABS_MLDSA65_PK_SIZE;
+  *sk_len = CRABS_MLDSA65_SK_SIZE;
+  return CRABS_SUCCESS;
+}
+
+static crabs_error_e _mldsa_sign(
+    const uint8_t* sk, uint32_t sk_len,
+    const uint8_t* msg, uint32_t msg_len,
+    uint8_t* sig, uint32_t* sig_len) {
+  if (sk == NULL || msg == NULL || sig == NULL || sig_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (sk_len != CRABS_MLDSA65_SK_SIZE || msg_len == 0) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  crabs_error_e rc = crypto_mldsa65_sign(
+      sk, msg, msg_len, sig);
+  if (rc != CRABS_SUCCESS) return rc;
+  *sig_len = CRABS_MLDSA65_SIG_SIZE;
+  return CRABS_SUCCESS;
+}
+
+static crabs_error_e _mldsa_verify(
+    const uint8_t* pk, uint32_t pk_len,
+    const uint8_t* msg, uint32_t msg_len,
+    const uint8_t* sig, uint32_t sig_len) {
+  if (pk == NULL || msg == NULL || sig == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (pk_len != CRABS_MLDSA65_PK_SIZE || msg_len == 0 ||
+      sig_len != CRABS_MLDSA65_SIG_SIZE) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  return crypto_mldsa65_verify(pk, msg, msg_len, sig);
+}
+
+// ============================================================
+// Built-in ECDSA P-384 VTable Wrappers
+// ============================================================
+// Same fixed-size contract as the ML-DSA wrappers: raw r||s signatures are
+// always CRABS_P384_SIG_SIZE bytes and keys are always the compressed/
+// scalar widths below, regardless of the caller's incoming lengths.
+
+static crabs_error_e _p384_generate_keypair(
+    uint8_t* pk, uint32_t* pk_len,
+    uint8_t* sk, uint32_t* sk_len) {
+  if (pk == NULL || pk_len == NULL || sk == NULL || sk_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  crabs_error_e rc = crypto_p384_keypair(pk, sk);
+  if (rc != CRABS_SUCCESS) return rc;
+  *pk_len = CRABS_P384_PK_SIZE;
+  *sk_len = CRABS_P384_SK_SIZE;
+  return CRABS_SUCCESS;
+}
+
+static crabs_error_e _p384_sign(
+    const uint8_t* sk, uint32_t sk_len,
+    const uint8_t* msg, uint32_t msg_len,
+    uint8_t* sig, uint32_t* sig_len) {
+  if (sk == NULL || msg == NULL || sig == NULL || sig_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (sk_len != CRABS_P384_SK_SIZE || msg_len == 0) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  crabs_error_e rc = crypto_p384_sign(sk, msg, msg_len, sig);
+  if (rc != CRABS_SUCCESS) return rc;
+  *sig_len = CRABS_P384_SIG_SIZE;
+  return CRABS_SUCCESS;
+}
+
+static crabs_error_e _p384_verify(
+    const uint8_t* pk, uint32_t pk_len,
+    const uint8_t* msg, uint32_t msg_len,
+    const uint8_t* sig, uint32_t sig_len) {
+  if (pk == NULL || msg == NULL || sig == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (pk_len != CRABS_P384_PK_SIZE || msg_len == 0 ||
+      sig_len != CRABS_P384_SIG_SIZE) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  bool ok = crypto_p384_verify(pk, msg, msg_len, sig);
+  return ok ? CRABS_SUCCESS : CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+}
+
+// ============================================================
+// Built-in VTable Instances
 // ============================================================
 static signature_vtable_t _ecdsa_secp256k1_vtable = {
   .scheme_id   = ECDSA_SECP256K1,
@@ -219,20 +323,89 @@ static signature_vtable_t _ecdsa_secp256k1_vtable = {
   .import_secret_key    = NULL
 };
 
+static signature_vtable_t _mldsa65_vtable = {
+  .scheme_id   = DILITHIUM_3,
+  .name        = "ML-DSA-65",
+  .properties  = {
+    .scheme_id    = DILITHIUM_3,
+    .name         = "ML-DSA-65",
+    .security_level = 5,
+    .is_post_quantum = true,
+    .public_key_size  = CRABS_MLDSA65_PK_SIZE,
+    .secret_key_size  = CRABS_MLDSA65_SK_SIZE,
+    .signature_size   = CRABS_MLDSA65_SIG_SIZE,
+    .supports_batch_verification = false,
+    .supports_aggregation = false,
+    .supports_threshold = false,
+    .sign_speed   = 3,
+    .verify_speed = 3,
+    .keygen_speed = 3
+  },
+  .generate_keypair     = _mldsa_generate_keypair,
+  .sign                 = _mldsa_sign,
+  .verify               = _mldsa_verify,
+  .verify_batch         = NULL,
+  .aggregate_signatures = NULL,
+  .export_public_key    = NULL,
+  .export_secret_key    = NULL,
+  .import_public_key    = NULL,
+  .import_secret_key    = NULL
+};
+
+static signature_vtable_t _ecdsa_p384_vtable = {
+  .scheme_id   = ECDSA_P384,
+  .name        = "ECDSA-P-384",
+  .properties  = {
+    .scheme_id    = ECDSA_P384,
+    .name         = "ECDSA-P-384",
+    .security_level = 4,
+    .is_post_quantum = false,
+    .public_key_size  = CRABS_P384_PK_SIZE,
+    .secret_key_size  = CRABS_P384_SK_SIZE,
+    .signature_size   = CRABS_P384_SIG_SIZE,
+    .supports_batch_verification = false,
+    .supports_aggregation = false,
+    .supports_threshold = false,
+    .sign_speed   = 3,
+    .verify_speed = 3,
+    .keygen_speed = 3
+  },
+  .generate_keypair     = _p384_generate_keypair,
+  .sign                 = _p384_sign,
+  .verify               = _p384_verify,
+  .verify_batch         = NULL,
+  .aggregate_signatures = NULL,
+  .export_public_key    = NULL,
+  .export_secret_key    = NULL,
+  .import_public_key    = NULL,
+  .import_secret_key    = NULL
+};
+
+// Built-in schemes seeded by init(), in stable registration order. New
+// schemes are appended so existing scheme indices never shift.
+static signature_vtable_t* const _builtin_vtables[] = {
+  &_ecdsa_secp256k1_vtable,
+  &_mldsa65_vtable,
+  &_ecdsa_p384_vtable
+};
+
 // ============================================================
 // Initialization
 // ============================================================
 void crypto_sig_scheme_init(void) {
   _ensure_registry_lock(); platform_mutex_lock(&_registry_lock);
   if (_registry_initialized) { platform_mutex_unlock(&_registry_lock); return; }
-  // Inline the ECDSA vtable registration while we hold the lock, so no other
-  // thread can see _registry_initialized before the built-in scheme is ready.
-  if (_registry_count < CRABS_MAX_REGISTERED_SCHEMES) {
+  // Inline the built-in vtable registrations while we hold the lock, so no
+  // other thread can see _registry_initialized before the built-in schemes
+  // are ready.
+  for (size_t builtin_index = 0;
+       builtin_index < sizeof(_builtin_vtables) / sizeof(_builtin_vtables[0]);
+       builtin_index++) {
+    if (_registry_count >= CRABS_MAX_REGISTERED_SCHEMES) break;
     signature_vtable_t* entry = get_clear_memory(sizeof(signature_vtable_t));
-    if (entry != NULL) {
-      memcpy(entry, &_ecdsa_secp256k1_vtable, sizeof(signature_vtable_t));
-      _registry[_registry_count++] = entry;
-    }
+    if (entry == NULL) break;
+    memcpy(entry, _builtin_vtables[builtin_index], sizeof(signature_vtable_t));
+    _registry[_registry_count++] = entry;
   }
   _registry_initialized = true;
   platform_mutex_unlock(&_registry_lock);

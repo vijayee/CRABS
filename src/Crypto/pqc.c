@@ -19,8 +19,11 @@
 
 // The vendored OpenSSL 3.5.10 declares the ML-KEM NIDs (obj_mac.h) but no
 // public EVP_PKEY_ML_KEM alias in evp.h — the raw-key loaders dispatch on
-// the NID, so that is what we pass.
+// the NID, so that is what we pass. Same situation for ML-DSA:
+// EVP_PKEY_ML_DSA_65 exists as a NID alias, but a generic EVP_PKEY_ML_DSA
+// does not.
 #define CRABS_PKEY_ML_KEM_768 NID_ML_KEM_768
+#define CRABS_PKEY_ML_DSA_65  NID_ML_DSA_65
 
 static crabs_error_e _extract_raw_key(EVP_PKEY* pkey, bool is_public,
                                       uint8_t* out, size_t out_len, size_t* out_written) {
@@ -104,6 +107,79 @@ crabs_error_e crypto_mlkem768_decapsulate(const uint8_t sk[CRABS_MLKEM768_SK_SIZ
     rc = CRABS_ERR_UNAUTHORIZED;
   }
   EVP_PKEY_CTX_free(ctx);
+  EVP_PKEY_free(pkey);
+  return rc;
+}
+
+// ============================================================
+// ML-DSA-65 (FIPS 204)
+// ============================================================
+
+static EVP_PKEY* _mldsa65_pub_from_raw(const uint8_t pk[CRABS_MLDSA65_PK_SIZE]) {
+  return EVP_PKEY_new_raw_public_key(CRABS_PKEY_ML_DSA_65, NULL, pk,
+                                     CRABS_MLDSA65_PK_SIZE);
+}
+static EVP_PKEY* _mldsa65_priv_from_raw(const uint8_t sk[CRABS_MLDSA65_SK_SIZE]) {
+  return EVP_PKEY_new_raw_private_key(CRABS_PKEY_ML_DSA_65, NULL, sk,
+                                      CRABS_MLDSA65_SK_SIZE);
+}
+
+crabs_error_e crypto_mldsa65_keypair(uint8_t pk[CRABS_MLDSA65_PK_SIZE],
+                                     uint8_t sk[CRABS_MLDSA65_SK_SIZE]) {
+  if (!pk || !sk) return CRABS_ERR_INVALID_PARAM;
+  EVP_PKEY* pkey = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+  if (!pkey) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  crabs_error_e rc = _extract_raw_key(pkey, true, pk, CRABS_MLDSA65_PK_SIZE, NULL);
+  if (rc == CRABS_SUCCESS) {
+    rc = _extract_raw_key(pkey, false, sk, CRABS_MLDSA65_SK_SIZE, NULL);
+  }
+  EVP_PKEY_free(pkey);
+  // Partial result with a failed private-key extraction could leak the
+  // public half's relationship to sk — cleanse both on failure (same
+  // discipline as the ML-KEM keypair above).
+  if (rc != CRABS_SUCCESS) {
+    OPENSSL_cleanse(pk, CRABS_MLDSA65_PK_SIZE);
+    OPENSSL_cleanse(sk, CRABS_MLDSA65_SK_SIZE);
+  }
+  return rc;
+}
+
+crabs_error_e crypto_mldsa65_sign(const uint8_t sk[CRABS_MLDSA65_SK_SIZE],
+                                  const uint8_t* message, size_t message_len,
+                                  uint8_t sig[CRABS_MLDSA65_SIG_SIZE]) {
+  if (!sk || !message || message_len == 0 || !sig) return CRABS_ERR_INVALID_PARAM;
+  EVP_PKEY* pkey = _mldsa65_priv_from_raw(sk);
+  if (!pkey) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  EVP_MD_CTX* md = EVP_MD_CTX_new();
+  size_t sig_len = CRABS_MLDSA65_SIG_SIZE;
+  crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  // ML-DSA is a pure signature: no digest, no streaming — init with NULL md
+  // and sign the whole message in one shot.
+  if (md && EVP_DigestSignInit_ex(md, NULL, NULL, NULL, NULL, pkey, NULL) == 1 &&
+      EVP_DigestSign(md, sig, &sig_len, message, message_len) == 1 &&
+      sig_len == CRABS_MLDSA65_SIG_SIZE) {
+    rc = CRABS_SUCCESS;
+  }
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(pkey);
+  if (rc != CRABS_SUCCESS) OPENSSL_cleanse(sig, CRABS_MLDSA65_SIG_SIZE);
+  return rc;
+}
+
+crabs_error_e crypto_mldsa65_verify(const uint8_t pk[CRABS_MLDSA65_PK_SIZE],
+                                    const uint8_t* message, size_t message_len,
+                                    const uint8_t sig[CRABS_MLDSA65_SIG_SIZE]) {
+  if (!pk || !message || message_len == 0 || !sig) return CRABS_ERR_INVALID_PARAM;
+  EVP_PKEY* pkey = _mldsa65_pub_from_raw(pk);
+  if (!pkey) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  EVP_MD_CTX* md = EVP_MD_CTX_new();
+  crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  if (md && EVP_DigestVerifyInit_ex(md, NULL, NULL, NULL, NULL, pkey, NULL) == 1) {
+    rc = (EVP_DigestVerify(md, sig, CRABS_MLDSA65_SIG_SIZE,
+                           message, message_len) == 1)
+         ? CRABS_SUCCESS : CRABS_ERR_UNAUTHORIZED;
+  }
+  EVP_MD_CTX_free(md);
   EVP_PKEY_free(pkey);
   return rc;
 }

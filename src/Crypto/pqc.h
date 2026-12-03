@@ -17,8 +17,7 @@
 #define CRABS_MLKEM768_CT_SIZE  1088
 #define CRABS_MLKEM768_SS_SIZE   32
 
-// ML-DSA-65 (FIPS 204) wire sizes (sized here; implementations arrive with
-// the signature-vtable task).
+// ML-DSA-65 (FIPS 204) wire sizes.
 #define CRABS_MLDSA65_PK_SIZE   1952
 #define CRABS_MLDSA65_SK_SIZE   4032
 #define CRABS_MLDSA65_SIG_SIZE  3309
@@ -70,5 +69,19 @@ crabs_error_e crypto_mlkem768_encapsulate(const uint8_t pk[CRABS_MLKEM768_PK_SIZ
 crabs_error_e crypto_mlkem768_decapsulate(const uint8_t sk[CRABS_MLKEM768_SK_SIZE],
                                           const uint8_t ct[CRABS_MLKEM768_CT_SIZE],
                                           uint8_t ss[CRABS_MLKEM768_SS_SIZE]);
+
+// ML-DSA-65 (FIPS 204) signatures, the post-quantum signer counterpart to
+// the ML-KEM-768 KEM above.
+
+crabs_error_e crypto_mldsa65_keypair(uint8_t pk[CRABS_MLDSA65_PK_SIZE],
+                                     uint8_t sk[CRABS_MLDSA65_SK_SIZE]);
+// Pure one-shot message signing (ML-DSA has no streaming API in OpenSSL).
+crabs_error_e crypto_mldsa65_sign(const uint8_t sk[CRABS_MLDSA65_SK_SIZE],
+                                  const uint8_t* message, size_t message_len,
+                                  uint8_t sig[CRABS_MLDSA65_SIG_SIZE]);
+// Tampered signature -> CRABS_ERR_UNAUTHORIZED (verify failure family).
+crabs_error_e crypto_mldsa65_verify(const uint8_t pk[CRABS_MLDSA65_PK_SIZE],
+                                    const uint8_t* message, size_t message_len,
+                                    const uint8_t sig[CRABS_MLDSA65_SIG_SIZE]);
 
 #endif // CRABS_PQC_H

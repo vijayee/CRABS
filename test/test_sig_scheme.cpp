@@ -87,7 +87,7 @@ TEST(TestSigScheme, DoubleInitIsIdempotent) {
   crypto_sig_scheme_init();
   crypto_sig_scheme_init();
   crypto_sig_scheme_init();
-  EXPECT_EQ(crypto_sig_scheme_count(), 1u);
+  EXPECT_EQ(crypto_sig_scheme_count(), 3u);
   const signature_vtable_t* vt = crypto_sig_scheme_get(ECDSA_SECP256K1);
   ASSERT_NE(vt, nullptr);
 }
@@ -98,15 +98,17 @@ TEST(TestSigScheme, DoubleInitIsIdempotent) {
 
 TEST(TestSigScheme, CountAfterInit) {
   crypto_sig_scheme_init();
-  EXPECT_EQ(crypto_sig_scheme_count(), 1u);
+  EXPECT_EQ(crypto_sig_scheme_count(), 3u);
 }
 
 TEST(TestSigScheme, ListSchemes) {
   crypto_sig_scheme_init();
   signature_scheme_e schemes[32];
   uint32_t count = crypto_sig_scheme_list(schemes, 32);
-  EXPECT_EQ(count, 1u);
+  EXPECT_EQ(count, 3u);
   EXPECT_EQ(schemes[0], ECDSA_SECP256K1);
+  EXPECT_EQ(schemes[1], DILITHIUM_3);
+  EXPECT_EQ(schemes[2], ECDSA_P384);
 }
 
 TEST(TestSigScheme, ListWithSmallBuffer) {
@@ -325,16 +327,18 @@ TEST(TestSigScheme, ECDSAOptionalFunctionsNull) {
 
 TEST(TestSigScheme, CleanupResetsRegistry) {
   crypto_sig_scheme_init();
-  EXPECT_EQ(crypto_sig_scheme_count(), 1u);
+  EXPECT_EQ(crypto_sig_scheme_count(), 3u);
 
   crypto_sig_scheme_cleanup();
-  // With lazy init, the builtin scheme is re-seeded on the next registry
-  // access — cleanup clears custom registrations, and the builtin comes
+  // With lazy init, the builtin schemes are re-seeded on the next registry
+  // access — cleanup clears custom registrations, and the builtins come
   // back automatically (keyring verification must never find an empty
-  // registry). Assert the new contract: count is back to 1 via lazy init,
+  // registry). Assert the new contract: count is back to 3 via lazy init,
   // and custom schemes stay gone.
-  EXPECT_EQ(crypto_sig_scheme_count(), 1u);
+  EXPECT_EQ(crypto_sig_scheme_count(), 3u);
   EXPECT_NE(crypto_sig_scheme_get(ECDSA_SECP256K1), nullptr);
+  EXPECT_NE(crypto_sig_scheme_get(DILITHIUM_3), nullptr);
+  EXPECT_NE(crypto_sig_scheme_get(ECDSA_P384), nullptr);
 }
 
 TEST(TestSigScheme, ReinitAfterCleanup) {
@@ -342,7 +346,7 @@ TEST(TestSigScheme, ReinitAfterCleanup) {
   crypto_sig_scheme_cleanup();
 
   crypto_sig_scheme_init();
-  EXPECT_EQ(crypto_sig_scheme_count(), 1u);
+  EXPECT_EQ(crypto_sig_scheme_count(), 3u);
   const signature_vtable_t* vt = crypto_sig_scheme_get(ECDSA_SECP256K1);
   ASSERT_NE(vt, nullptr);
 }

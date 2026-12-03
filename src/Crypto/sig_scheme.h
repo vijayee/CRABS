@@ -27,6 +27,7 @@ typedef enum {
   FALCON_512            = 0x0B,
   FALCON_1024           = 0x0C,
   SPHINCS_PLUS_128S     = 0x0D,
+  ECDSA_P384            = 0x0E,
   CUSTOM_BASE           = 0xF0,
   CUSTOM_MAX            = 0xFE,
   SCHEME_CUSTOM         = 0xFF
