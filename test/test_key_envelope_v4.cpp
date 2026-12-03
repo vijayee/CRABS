@@ -1,0 +1,375 @@
+//
+// Task 8 (PQC design 2026-12-03 §envelope): the unified v4 key envelope —
+// create/serialize/deserialize/decrypt/verify across the P-384 ECIES and
+// hybrid ML-KEM modes, with the v3 constructor untouched (its byte-freeze is
+// covered by KeyEnvelopeTest.LegacyV3WireLayoutIsFrozen, so no duplicate
+// legacy-create test lives here).
+//
+
+#include <gtest/gtest.h>
+#include <cstring>
+#include <cstdint>
+#include <vector>
+
+extern "C" {
+#include "../src/Crypto/crypto.h"   // pulls in crypto_config.h + pqc.h
+}
+
+static abe_master_key_t* make_authority(void) {
+  abe_master_key_t* mk = crypto_abe_setup();
+  EXPECT_NE(mk, nullptr);
+  return mk;
+}
+
+// Accept-everything config shared by read-path calls (a named object, not a
+// temporary — the APIs take const crypto_config_t*).
+static crypto_config_t accept_all_config = crypto_config_default();
+
+static void fill_p384_keypair(uint8_t* pk, uint8_t* sk) {
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(pk, sk));
+}
+
+TEST(EnvelopeV4, P384EciesEnvelopeRoundTrip) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t node_sk[CRABS_P384_SK_SIZE], node_pk[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(node_pk, node_sk));
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = node_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1, 2, 3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, node_sk, sizeof(node_sk), &recipient, recipient_id,
+      "alice", "role:admin", 7, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  ASSERT_EQ(KEY_ENVELOPE_FORMAT_V4, env->format_version);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_P384_ECIES, env->enc_alg);
+  ASSERT_EQ((uint8_t)ECDSA_P384, env->signature_scheme);
+  ASSERT_EQ(CRABS_P384_SIG_SIZE, env->signature_len);
+  ASSERT_EQ(nullptr, env->kem_ct);
+  ASSERT_EQ(0u, env->kem_ct_len);
+  ASSERT_EQ(0, memcmp(env->recipient_key_id, recipient_id,
+                      CRABS_ENVELOPE_RECIPIENT_ID_SIZE));
+  // The sealed blob carries the eph_pub(49)+iv(12)+ct+tag(16) shape.
+  ASSERT_GT(env->sk_abe_len, (uint32_t)(CRABS_ECIES_P384_OVERHEAD));
+
+  uint8_t buf[CRABS_KEY_ENVELOPE_MAX_SIZE];
+  size_t wire = crypto_key_envelope_serialize_v4(env, buf, sizeof(buf));
+  ASSERT_GT(wire, 0U);
+  key_envelope_t* loaded = crypto_key_envelope_deserialize_v4(buf, wire);
+  ASSERT_NE(nullptr, loaded);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_P384_ECIES, loaded->enc_alg);
+  ASSERT_EQ(KEY_ENVELOPE_FORMAT_V4, loaded->format_version);
+  ASSERT_STREQ("alice", loaded->user_id);
+  ASSERT_EQ((uint8_t)ECDSA_P384, loaded->signature_scheme);
+  ASSERT_EQ(env->sk_abe_len, loaded->sk_abe_len);
+  ASSERT_EQ(0, memcmp(env->sk_abe, loaded->sk_abe, env->sk_abe_len));
+
+  // verify_ex accepts the node's own key under the signed scheme.
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(&accept_all_config, node_pk,
+                                            sizeof(node_pk), ECDSA_P384,
+                                            loaded, 0));
+
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, loaded, node_sk, sizeof(node_sk), NULL, 0,
+      plain_sk, sizeof(plain_sk), &plain_sk_len));
+  ASSERT_GT(plain_sk_len, 0U);
+  // The recovered plaintext is a serialized ABE user key.
+  abe_user_key_t* recovered =
+      crypto_abe_user_key_deserialize(mk, plain_sk, plain_sk_len);
+  ASSERT_NE(nullptr, recovered);
+  crypto_abe_user_key_destroy(recovered);
+  memset(plain_sk, 0, sizeof(plain_sk));
+  crypto_key_envelope_destroy(loaded);
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, P384EnvelopeWrongRecipientUnauthorized) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t recipient_sk[CRABS_P384_SK_SIZE], recipient_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(recipient_pk, recipient_sk);
+  uint8_t other_sk[CRABS_P384_SK_SIZE], other_pk[CRABS_P384_PK_SIZE];
+  // Distinct buffers — reusing recipient_pk would clobber it pre-encrypt.
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(other_pk, other_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = recipient_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {9};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, recipient_sk, sizeof(recipient_sk), &recipient, recipient_id,
+      "alice", "role:admin", 1, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  // A different recipient's private key fails the AEAD tag — indistinguishable
+  // from tampering by design.
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  EXPECT_EQ(CRABS_ERR_UNAUTHORIZED, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, env, other_sk, sizeof(other_sk), NULL, 0,
+      plain_sk, sizeof(plain_sk), &plain_sk_len));
+
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}
+
+// The legacy v3 constructor (crypto_key_envelope_create) is frozen and
+// byte-covered by KeyEnvelopeTest.LegacyV3WireLayoutIsFrozen in
+// test_crypto.cpp — equivalent coverage exists, so no duplicate test here.
+// Instead assert that create_ex REFUSES the legacy alg (no silent downgrade).
+TEST(EnvelopeV4, CreateExRefusesLegacyAlg) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t signing_sk[48], signing_pk[49];
+  fill_p384_keypair(signing_pk, signing_sk);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = signing_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {0};
+  EXPECT_EQ(nullptr, crypto_key_envelope_create_ex(
+      &config, mk, signing_sk, sizeof(signing_sk), &recipient, recipient_id,
+      "alice", "role:admin", 1, 1000, 0));
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, DeserializeRefusesTruncated) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t node_sk[CRABS_P384_SK_SIZE], node_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(node_pk, node_sk);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = node_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1, 2, 3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, node_sk, sizeof(node_sk), &recipient, recipient_id,
+      "alice", "role:admin", 7, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t wire_len = crypto_key_envelope_serialize_v4(env, wire.data(), wire.size());
+  ASSERT_GT(wire_len, 0U);
+  crypto_key_envelope_destroy(env);
+
+  // Truncated at every non-canonical length; the exact full length only.
+  ASSERT_EQ(nullptr, crypto_key_envelope_deserialize_v4(wire.data(), wire_len - 1));
+  ASSERT_EQ(nullptr, crypto_key_envelope_deserialize_v4(wire.data(), 0));
+  key_envelope_t* loaded = crypto_key_envelope_deserialize_v4(wire.data(), wire_len);
+  ASSERT_NE(nullptr, loaded);
+
+  // Trailing slack is unauthenticated — the canonical fit is refused.
+  std::vector<uint8_t> slack(wire.begin(), wire.begin() + wire_len + 8);
+  ASSERT_EQ(nullptr, crypto_key_envelope_deserialize_v4(slack.data(), slack.size()));
+
+  crypto_key_envelope_destroy(loaded);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, HybridMlKemEnvelopeRoundTrip) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  // Recipient: classical P-384 keypair + ML-KEM-768 keypair.
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_sk[CRABS_MLKEM768_SK_SIZE], kem_pk[CRABS_MLKEM768_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  // Signer: ML-DSA-65.
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {4, 5, 6};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &recipient, recipient_id,
+      "alice", "role:admin", 8, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  ASSERT_EQ(KEY_ENVELOPE_FORMAT_V4, env->format_version);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_HYBRID_MLKEM, env->enc_alg);
+  ASSERT_EQ(CRABS_MLKEM768_CT_SIZE, env->kem_ct_len);
+  ASSERT_NE(nullptr, env->kem_ct);
+  ASSERT_EQ(CRABS_MLDSA65_SIG_SIZE, env->signature_len);
+  ASSERT_EQ((uint8_t)DILITHIUM_3, env->signature_scheme);
+
+  uint8_t buf[CRABS_KEY_ENVELOPE_MAX_SIZE];
+  size_t wire = crypto_key_envelope_serialize_v4(env, buf, sizeof(buf));
+  ASSERT_GT(wire, 0U);
+  crypto_key_envelope_destroy(env);
+  key_envelope_t* loaded = crypto_key_envelope_deserialize_v4(buf, wire);
+  ASSERT_NE(nullptr, loaded);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_HYBRID_MLKEM, loaded->enc_alg);
+  ASSERT_EQ(CRABS_MLKEM768_CT_SIZE, loaded->kem_ct_len);
+
+  // verify_ex with the ML-DSA public key under the signed scheme.
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(&accept_all_config, mldsa_pk,
+                                            sizeof(mldsa_pk), DILITHIUM_3,
+                                            loaded, 0));
+
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, loaded, classical_sk, sizeof(classical_sk),
+      kem_sk, sizeof(kem_sk), plain_sk, sizeof(plain_sk), &plain_sk_len));
+  ASSERT_GT(plain_sk_len, 0U);
+  // Recovered plaintext deserializes back into a live ABE user key.
+  abe_user_key_t* recovered =
+      crypto_abe_user_key_deserialize(mk, plain_sk, plain_sk_len);
+  ASSERT_NE(nullptr, recovered);
+  crypto_abe_user_key_destroy(recovered);
+  memset(plain_sk, 0, sizeof(plain_sk));
+
+  crypto_key_envelope_destroy(loaded);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, HybridMlKemMissingKemSecretUnauthorized) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_sk[CRABS_MLKEM768_SK_SIZE], kem_pk[CRABS_MLKEM768_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  uint8_t signing_sk[CRABS_P384_SK_SIZE];
+  // Signing independent of recipient: a fresh P-384 signing key.
+  uint8_t signing_pk[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(signing_pk, signing_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {7};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, signing_sk, sizeof(signing_sk), &recipient, recipient_id,
+      "alice", "role:admin", 1, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  // A missing KEM secret must look exactly like a wrong one: UNAUTHORIZED,
+  // never distinguishable from a decapsulation failure.
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  EXPECT_EQ(CRABS_ERR_UNAUTHORIZED, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, env, classical_sk, sizeof(classical_sk),
+      NULL, 0, plain_sk, sizeof(plain_sk), &plain_sk_len));
+
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, HybridMlKemWrongKemKeyUnauthorized) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t kem_sk[CRABS_MLKEM768_SK_SIZE], kem_pk[CRABS_MLKEM768_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(kem_pk, kem_sk));
+  // A DIFFERENT KEM keypair for the "attacker".
+  uint8_t wrong_kem_sk[CRABS_MLKEM768_SK_SIZE], wrong_kem_pk[CRABS_MLKEM768_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(wrong_kem_pk, wrong_kem_sk));
+  uint8_t signing_sk[CRABS_P384_SK_SIZE], signing_pk[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(signing_pk, signing_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = classical_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  recipient.kem_pub = kem_pk;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {8};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, signing_sk, sizeof(signing_sk), &recipient, recipient_id,
+      "alice", "role:admin", 1, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  // ML-KEM decapsulation on the wrong key SUCCEEDS with the implicitly
+  // rejected shared secret (FIPS 203); the only signal is the folded AES-GCM
+  // tag — so do NOT assert on decapsulate return codes, only the envelope's
+  // UNAUTHORIZED outcome.
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  EXPECT_EQ(CRABS_ERR_UNAUTHORIZED, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, env, classical_sk, sizeof(classical_sk),
+      wrong_kem_sk, sizeof(wrong_kem_sk), plain_sk, sizeof(plain_sk),
+      &plain_sk_len));
+
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, ConfigRefusesDisabledAlg) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t node_sk[CRABS_P384_SK_SIZE], node_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(node_pk, node_sk);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = node_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1, 2, 3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, node_sk, sizeof(node_sk), &recipient, recipient_id,
+      "alice", "role:admin", 7, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  // Clear the P-384 envelope accept bit → the read path refuses the format
+  // before touching key material.
+  crypto_config_t strict = crypto_config_default();
+  strict.envelope_accept_mask &= ~(1u << CRABS_ACCEPT_BIT_ENVELOPE_ECIES_P384);
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED, crypto_key_envelope_decrypt_sk_ex(
+      &strict, env, node_sk, sizeof(node_sk), NULL, 0,
+      plain_sk, sizeof(plain_sk), &plain_sk_len));
+
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, SigSchemeMismatchRefused) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t node_sk[CRABS_P384_SK_SIZE], node_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(node_pk, node_sk);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t recipient = {};
+  recipient.classical_pub = node_pk;
+  recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1, 2, 3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, node_sk, sizeof(node_sk), &recipient, recipient_id,
+      "alice", "role:admin", 7, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  // Positive control: the signed scheme verifies.
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(&accept_all_config, node_pk,
+                                            sizeof(node_pk), ECDSA_P384, env, 0));
+  // Expecting a different scheme (even an accepted one) → refused: the
+  // envelope's scheme byte must EQUAL the verifier's expectation.
+  EXPECT_FALSE(crypto_key_envelope_verify_ex(&accept_all_config, node_pk,
+                                             sizeof(node_pk), ECDSA_SECP256K1,
+                                             env, 0));
+
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}

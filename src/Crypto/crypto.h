@@ -10,6 +10,7 @@
 #include "../CRABS/crabs.h"
 #include "../Attribute/attribute_machine.h"
 #include "pqc.h"   // CRABS_MLKEM768_CT_SIZE for the v4 hybrid kem_ct field
+#include "crypto_config.h"   // crypto_config_t for the v4 envelope APIs
 
 // ============================================================
 // ECDSA Key Pair (§10.2)
@@ -321,7 +322,11 @@ typedef struct key_envelope_t {
   uint8_t  recipient_key_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE];
   // Variable-length serialized ABE user key, sealed per enc_alg:
   //  v3 / v4-secp256k1 ECIES: eph_pub(33) + iv(12) + ct + tag(16)
-  //  (v4-P-384 / v4-hybrid layouts land in later tasks)
+  //  v4-P-384 ECIES:          eph_pub(49) + iv(12) + ct + tag(16)
+  //                           (crypto_ecies_p384_* layout)
+  //  v4-hybrid ML-KEM:        eph_pub(49) + iv(12) + ct + tag(16), AES key
+  //                           = HKDF-SHA-256(ecdh_ss(48) || kem_ss(32),
+  //                           info "CRABS-ENVELOPE-HYBRID-V1")
   uint8_t* sk_abe;
   uint32_t sk_abe_len;
   // v4-hybrid only: ML-KEM-768 encapsulation blob (CRABS_MLKEM768_CT_SIZE).
@@ -376,6 +381,64 @@ crabs_error_e crypto_key_envelope_decrypt_sk(const key_envelope_t* env,
                                                 const uint8_t user_private_key[32],
                                                 uint8_t* out, size_t out_cap,
                                                 size_t* out_len);
+
+// ---------------------------------------------------------------
+// v4 unified envelope API (config-driven; design 2026-12-03 §envelope)
+// ---------------------------------------------------------------
+
+// Recipient credentials for v4 envelope creation. enc_alg
+// CRABS_ENVELOPE_ALG_ECIES_P384 requires classical_pub (49 B);
+// CRABS_ENVELOPE_ALG_HYBRID_MLKEM requires classical_pub (49 B) + kem_pub
+// (CRABS_MLKEM768_PK_SIZE). The legacy v3 constructor keeps its own user_t
+// path and is untouched.
+typedef struct crypto_recipient_pub_t {
+  const uint8_t* classical_pub;    // 33 (secp256k1) or 49 (P-384) compressed
+  uint32_t       classical_pub_len;
+  const uint8_t* kem_pub;          // CRABS_MLKEM768_PK_SIZE or NULL
+} crypto_recipient_pub_t;
+
+// Create a v4 envelope (alg from config->envelope_write). mk generates the
+// ABE user key for attribute_string; signature uses sig_scheme from
+// config->sig_write_scheme. Returns NULL on failure including: legacy alg
+// (use the v3 constructor), hybrid mode with recipient->kem_pub == NULL,
+// malformed recipient keys.
+key_envelope_t* crypto_key_envelope_create_ex(
+    const crypto_config_t* config,
+    const abe_master_key_t* mk,
+    const uint8_t* signing_sk, uint32_t signing_sk_len,   // 32|48|4032 per scheme
+    const crypto_recipient_pub_t* recipient,
+    const uint8_t recipient_key_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE],
+    const char* user_id,
+    const char* attribute_string,
+    uint64_t state_version,
+    uint64_t issued_at, uint64_t expires_at);
+
+// Verify an envelope signature + expiry (v3 or v4). Refuses schemes that
+// don't match the envelope's signature_scheme byte or the config mask.
+bool crypto_key_envelope_verify_ex(
+    const crypto_config_t* config,
+    const uint8_t* node_public_key, uint32_t node_public_key_len,
+    signature_scheme_e expected_scheme,
+    const key_envelope_t* envelope, uint64_t now_ms);
+
+// Decrypt the sealed ABE key. classical_sk: 32 (secp256k1) or 48 (P-384)
+// matching env->enc_alg. kem_sk: 2400-byte ML-KEM-768 secret for hybrid, NULL
+// otherwise. Fails CRABS_ERR_ALG_DISABLED when config refuses the format.
+crabs_error_e crypto_key_envelope_decrypt_sk_ex(
+    const crypto_config_t* config,
+    const key_envelope_t* env,
+    const uint8_t* classical_sk, uint32_t classical_sk_len,
+    const uint8_t* kem_sk, uint32_t kem_sk_len,
+    uint8_t* out, size_t out_cap, size_t* out_len);
+
+// v4 serialize (exact layout frozen in the wire-format comment block above).
+// Returns bytes written, or 0 on overflow/capacity/non-v4 env input.
+size_t crypto_key_envelope_serialize_v4(const key_envelope_t* env,
+                                        uint8_t* buf, size_t buf_len);
+// Strict v4 parse: canonical fit only (no trailing slack), rejects non-0x04
+// formats and enc_alg/kem_ct_len combinations that do not cohere. Returns
+// NULL on failure.
+key_envelope_t* crypto_key_envelope_deserialize_v4(const uint8_t* buf, size_t len);
 
 // Secure cleanup
 void crypto_key_envelope_destroy(key_envelope_t* envelope);

@@ -1830,11 +1830,17 @@ static void _pack_u32_le(uint8_t* buf, uint32_t val) {
 // Returns the buffer and its length via out_len, or NULL on failure.
 //
 // v3 canonical form (FROZEN — byte-identity covered by the
-// LegacyV3WireLayoutIsFrozen test): user_id + state_version +
+// LegacyV3WireLayoutIsFrozen test): format_version + user_id + state_version +
 // attributes_hash + issued_at + expires_at + sk_abe_len + sk_abe, NO
-// signature. The v4 canonical form (adds enc_alg/recipient_key_id/kem_ct/
-// sig_scheme; design §seam-1) lands with the v4 tasks as a new branch below —
-// v3 bytes must stay identical either way.
+// signature.
+//
+// v4 canonical form (FROZEN, design 2026-12-03 §envelope): user_id +
+// state_version + attributes_hash + issued_at + expires_at + enc_alg +
+// recipient_key_id + kem_ct_len + kem_ct + sk_abe_len + sk_abe. Unlike v3,
+// the format_version byte is NOT signed (it is the unambiguous 0x04 constant)
+// and the sig_scheme byte + signature are outside the canonical form — the
+// scheme id rides the wire and is matched against the verifier's expectation
+// in crypto_key_envelope_verify_ex rather than bound into the digest.
 static uint8_t* _envelope_sign_data_alloc(const key_envelope_t* env, size_t* out_len) {
   if (!env || !out_len) return NULL;
   if (env->format_version == KEY_ENVELOPE_FORMAT_V3) {
@@ -1863,7 +1869,43 @@ static uint8_t* _envelope_sign_data_alloc(const key_envelope_t* env, size_t* out
     *out_len = total;
     return buf;
   }
-  // v4 canonical form: implemented with the v4 parse/emit tasks.
+  if (env->format_version == KEY_ENVELOPE_FORMAT_V4) {
+    if (env->kem_ct_len > 0 && !env->kem_ct) return NULL;
+    if (env->sk_abe_len > 0 && !env->sk_abe) return NULL;
+    size_t fixed = CRABS_MAX_USER_ID + 8 + CRABS_HASH_SIZE + 8 + 8 + 1 +
+                   CRABS_ENVELOPE_RECIPIENT_ID_SIZE + 4 + 4;
+    size_t total = fixed + env->kem_ct_len + env->sk_abe_len;
+    uint8_t* buf = get_clear_memory(total);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
+    pos += CRABS_MAX_USER_ID;
+    _pack_u64_le(buf + pos, env->state_version);
+    pos += 8;
+    memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
+    pos += CRABS_HASH_SIZE;
+    _pack_u64_le(buf + pos, env->issued_at);
+    pos += 8;
+    _pack_u64_le(buf + pos, env->expires_at);
+    pos += 8;
+    buf[pos++] = env->enc_alg;
+    memcpy(buf + pos, env->recipient_key_id, CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
+    pos += CRABS_ENVELOPE_RECIPIENT_ID_SIZE;
+    _pack_u32_le(buf + pos, env->kem_ct_len);
+    pos += 4;
+    if (env->kem_ct_len > 0) {
+      memcpy(buf + pos, env->kem_ct, env->kem_ct_len);
+    }
+    pos += env->kem_ct_len;
+    _pack_u32_le(buf + pos, env->sk_abe_len);
+    pos += 4;
+    if (env->sk_abe_len > 0) {
+      memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
+    }
+    pos += env->sk_abe_len;
+    *out_len = total;
+    return buf;
+  }
   return NULL;
 }
 
@@ -2071,6 +2113,149 @@ static size_t _ecies_encrypt_to_pub(const uint8_t recipient_pub[33],
   return (enc_rc == 0) ? need : 0;
 }
 
+// ============================================================
+// v4 hybrid (ML-KEM-768 + P-384 ECDH) envelope seal (enc_alg 0x02).
+// The sk_abe blob shape matches ECIES-P-384 — eph_pub(49) + iv(12) +
+// ct(plain_len) + tag(16) — but the AES key is FOLDED from two secrets:
+//   ks = HKDF-SHA-256(ecdh_ss(48) || kem_ss(32),
+//                     info "CRABS-ENVELOPE-HYBRID-V1")
+// where ecdh_ss = ECDH(ephemeral P-384, recipient classical pub) and
+// kem_ss = ML-KEM-768 encapsulation against the recipient's KEM key.
+// Breaking EITHER leg (classical ECDH or the KEM) makes the tag fail, so
+// confidentiality holds while either primitive survives.
+// ============================================================
+
+static const char _ENVELOPE_HYBRID_LABEL[] = "CRABS-ENVELOPE-HYBRID-V1";
+
+// ks = HKDF-SHA-256(ecdh_ss(48) || kem_ss(32), info "CRABS-ENVELOPE-HYBRID-V1").
+// ikm is assembled in a stack copy and cleansed; ecdh_ss/kem_ss are cleansed
+// by the callers after this returns.
+static crabs_error_e _hybrid_fold_key(const uint8_t ecdh_ss[CRABS_P384_ECDH_SIZE],
+                                      const uint8_t kem_ss[CRABS_MLKEM768_SS_SIZE],
+                                      uint8_t ks[32]) {
+  uint8_t ikm[CRABS_P384_ECDH_SIZE + CRABS_MLKEM768_SS_SIZE];
+  memcpy(ikm, ecdh_ss, CRABS_P384_ECDH_SIZE);
+  memcpy(ikm + CRABS_P384_ECDH_SIZE, kem_ss, CRABS_MLKEM768_SS_SIZE);
+  crabs_error_e rc = crypto_hkdf_sha256(ikm, sizeof(ikm), NULL, 0,
+                                        (const uint8_t*)_ENVELOPE_HYBRID_LABEL,
+                                        sizeof(_ENVELOPE_HYBRID_LABEL) - 1,
+                                        ks, 32);
+  OPENSSL_cleanse(ikm, sizeof(ikm));
+  return rc;
+}
+
+// Total sealed overhead: eph_pub(49) + iv(12) + tag(16). Payload layout:
+// blob[0..49) ephemeral public key, [49..61) IV, [61..61+plain_len)
+// ciphertext, [61+plain_len..61+plain_len+16) GCM tag.
+#define _HYBRID_BLOB_OVERHEAD (CRABS_P384_PK_SIZE + 12 + 16)
+
+// Create-side hybrid seal: blob = eph_pub(49) + iv(12) + ct + tag(16).
+// All intermediate secrets (ephemeral sk, ecdh_ss, kem_ss, ks) are cleansed
+// on every exit path.
+static crabs_error_e _hybrid_seal_sk(const uint8_t recipient_classical_pub[CRABS_P384_PK_SIZE],
+                                     const uint8_t kem_ss[CRABS_MLKEM768_SS_SIZE],
+                                     const uint8_t* plain_sk, size_t plain_len,
+                                     uint8_t* blob, size_t blob_cap) {
+  if (!recipient_classical_pub || !kem_ss || !plain_sk || plain_len == 0 ||
+      !blob) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  size_t need = _HYBRID_BLOB_OVERHEAD + plain_len;
+  if (blob_cap < need) return CRABS_ERR_INVALID_PARAM;
+
+  uint8_t ephemeral_pk[CRABS_P384_PK_SIZE];
+  uint8_t ephemeral_sk[CRABS_P384_SK_SIZE];
+  uint8_t ecdh_ss[CRABS_P384_ECDH_SIZE];
+  uint8_t ks[32];
+  crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+
+  if (crypto_p384_keypair(ephemeral_pk, ephemeral_sk) != CRABS_SUCCESS) return rc;
+  rc = crypto_p384_ecdh(ephemeral_sk, recipient_classical_pub, ecdh_ss);
+  OPENSSL_cleanse(ephemeral_sk, CRABS_P384_SK_SIZE);
+  if (rc != CRABS_SUCCESS) goto seal_done;
+
+  if (crypto_random_bytes(blob + CRABS_P384_PK_SIZE, 12) != CRABS_SUCCESS) {
+    rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    goto seal_done;
+  }
+  memcpy(blob, ephemeral_pk, CRABS_P384_PK_SIZE);
+
+  rc = _hybrid_fold_key(ecdh_ss, kem_ss, ks);
+  if (rc != CRABS_SUCCESS) goto seal_done;
+
+  uint8_t* ciphertext = blob + CRABS_P384_PK_SIZE + 12;
+  if (aes256_gcm_encrypt(ks, blob + CRABS_P384_PK_SIZE, plain_sk, plain_len,
+                         ciphertext, ciphertext + plain_len) != 0) {
+    rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+
+seal_done:
+  OPENSSL_cleanse(ephemeral_pk, CRABS_P384_PK_SIZE);
+  OPENSSL_cleanse(ephemeral_sk, sizeof(ephemeral_sk));
+  OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
+  OPENSSL_cleanse(ks, sizeof(ks));
+  return rc;
+}
+
+// Open-side hybrid unseal. FIPS 203 decapsulation is silent on a wrong key
+// (it returns success with the implicitly-rejected shared secret), so the
+// ONLY failure signal an unauthorized recipient gets is the AEAD tag check —
+// which surfaces as CRABS_ERR_UNAUTHORIZED, indistinguishable for the absent-
+// secret, wrong-secret and tampered-blob cases.
+static crabs_error_e _hybrid_open_sk(const key_envelope_t* env,
+                                     const uint8_t classical_sk[CRABS_P384_SK_SIZE],
+                                     const uint8_t* kem_sk,
+                                     uint8_t* out, size_t out_cap, size_t* out_len) {
+  if (!env || !classical_sk || !kem_sk || !out || !out_len) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (env->kem_ct == NULL || env->kem_ct_len != CRABS_MLKEM768_CT_SIZE) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (env->sk_abe == NULL || env->sk_abe_len < _HYBRID_BLOB_OVERHEAD) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  size_t ct_len = (size_t)env->sk_abe_len - _HYBRID_BLOB_OVERHEAD;
+  if (ct_len > out_cap) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+
+  const uint8_t* eph_pub = env->sk_abe;
+  const uint8_t* iv = env->sk_abe + CRABS_P384_PK_SIZE;
+  const uint8_t* ciphertext = env->sk_abe + CRABS_P384_PK_SIZE + 12;
+  const uint8_t* tag = ciphertext + ct_len;
+
+  uint8_t ecdh_ss[CRABS_P384_ECDH_SIZE];
+  uint8_t kem_ss[CRABS_MLKEM768_SS_SIZE];
+  uint8_t ks[32];
+  crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+
+  if (crypto_p384_ecdh(classical_sk, eph_pub, ecdh_ss) != CRABS_SUCCESS) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  rc = crypto_mlkem768_decapsulate(kem_sk, env->kem_ct, kem_ss);
+  if (rc != CRABS_SUCCESS) {
+    OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
+    // EVP-level decapsulation failure (not a wrong-key case — those return
+    // SUCCESS with the implicitly-rejected ss).
+    return rc;
+  }
+  rc = _hybrid_fold_key(ecdh_ss, kem_ss, ks);
+  OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
+  OPENSSL_cleanse(kem_ss, sizeof(kem_ss));
+  if (rc != CRABS_SUCCESS) {
+    OPENSSL_cleanse(ks, sizeof(ks));
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  // aes256_gcm_decrypt releases plaintext into `out` only after the tag
+  // verifies; on failure `out` is untouched.
+  if (aes256_gcm_decrypt(ks, iv, ciphertext, ct_len, tag, out) != 0) {
+    OPENSSL_cleanse(ks, sizeof(ks));
+    return CRABS_ERR_UNAUTHORIZED;
+  }
+  OPENSSL_cleanse(ks, sizeof(ks));
+  *out_len = ct_len;
+  return CRABS_SUCCESS;
+}
+
 key_envelope_t* crypto_key_envelope_create(
     const abe_master_key_t* mk,
     const uint8_t node_private_key[32],
@@ -2197,6 +2382,203 @@ key_envelope_t* crypto_key_envelope_create(
   return env;
 }
 
+// ============================================================
+// v4 unified envelope creation (config-driven)
+// ============================================================
+
+key_envelope_t* crypto_key_envelope_create_ex(
+    const crypto_config_t* config,
+    const abe_master_key_t* mk,
+    const uint8_t* signing_sk, uint32_t signing_sk_len,
+    const crypto_recipient_pub_t* recipient,
+    const uint8_t recipient_key_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE],
+    const char* user_id,
+    const char* attribute_string,
+    uint64_t state_version,
+    uint64_t issued_at,
+    uint64_t expires_at) {
+  if (!config || !mk || !signing_sk || !recipient || !recipient_key_id ||
+      !user_id || !attribute_string) {
+    return NULL;
+  }
+  // The legacy constructor (crypto_key_envelope_create) owns the v3 wire
+  // form; create_ex only produces 0x04 envelopes whose mode byte comes from
+  // the config's write alg. A silent downgrade to the legacy alg is refused.
+  if (config->envelope_write != CRABS_ENVELOPE_ALG_ECIES_P384 &&
+      config->envelope_write != CRABS_ENVELOPE_ALG_HYBRID_MLKEM) {
+    return NULL;
+  }
+  uint8_t enc_alg = (config->envelope_write == CRABS_ENVELOPE_ALG_ECIES_P384)
+                        ? CRABS_ENVELOPE_ENC_P384_ECIES
+                        : CRABS_ENVELOPE_ENC_HYBRID_MLKEM;
+
+  // Signature scheme: only the three implemented schemes may write envelopes.
+  signature_scheme_e sig_scheme = config->sig_write_scheme;
+  size_t sig_capacity = 0;
+  uint32_t expected_sk_len = 0;
+  switch (sig_scheme) {
+    case ECDSA_SECP256K1: sig_capacity = CRABS_SIG_SIZE;      expected_sk_len = 32;   break;
+    case ECDSA_P384:      sig_capacity = CRABS_P384_SIG_SIZE; expected_sk_len = CRABS_P384_SK_SIZE; break;
+    case DILITHIUM_3:     sig_capacity = CRABS_MLDSA65_SIG_SIZE; expected_sk_len = CRABS_MLDSA65_SK_SIZE; break;
+    default: return NULL;
+  }
+  if (signing_sk_len != expected_sk_len) return NULL;
+
+  // Recipient classical key: both v4 algs seal to a P-384 public key (the
+  // hybrid folds its ECDH leg with the ML-KEM leg). Validation rides the
+  // ECDH call itself (crypto_p384_ecdh decodes + on-curve checks, N-3
+  // discipline) so a malformed key cannot reach the fold.
+  if (!recipient->classical_pub ||
+      recipient->classical_pub_len != CRABS_P384_PK_SIZE) {
+    return NULL;
+  }
+  // Hybrid mode with a missing KEM key would silently downgrade to classical
+  // confidentiality — refuse instead (design decision: no silent downgrade).
+  if (enc_alg == CRABS_ENVELOPE_ENC_HYBRID_MLKEM && !recipient->kem_pub) {
+    return NULL;
+  }
+
+  size_t user_id_len = strlen(user_id);
+  if (user_id_len == 0 || user_id_len >= CRABS_MAX_USER_ID) return NULL;
+
+  // Attribute hash: same convention as the v3 create (empty string hashes a
+  // single zero byte). The signed attributes_hash always describes the exact
+  // string the ABE key below is minted for.
+  uint8_t attributes_hash[CRABS_HASH_SIZE];
+  crabs_error_e hash_rc;
+  size_t attribute_len = strlen(attribute_string);
+  if (attribute_len == 0) {
+    uint8_t zero = 0;
+    hash_rc = crypto_sha256(&zero, 1, attributes_hash);
+  } else {
+    hash_rc = crypto_sha256((const uint8_t*)attribute_string, attribute_len,
+                            attributes_hash);
+  }
+  if (hash_rc != CRABS_SUCCESS) return NULL;
+
+  key_envelope_t* env = get_clear_memory(sizeof(key_envelope_t));
+  if (!env) return NULL;
+  env->format_version = KEY_ENVELOPE_FORMAT_V4;
+  env->enc_alg = enc_alg;
+  env->signature_scheme = (uint8_t)sig_scheme;
+  memcpy(env->user_id, user_id, user_id_len);   // clear memory zeroes the rest
+  env->user_id[CRABS_MAX_USER_ID - 1] = '\0';
+  env->state_version = state_version;
+  memcpy(env->attributes_hash, attributes_hash, CRABS_HASH_SIZE);
+  env->issued_at = issued_at;
+  env->expires_at = expires_at;
+  memcpy(env->recipient_key_id, recipient_key_id, CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
+
+  // ABE keygen + serialize: identical discipline to the v3 create (cap 4096).
+  abe_user_key_t* abe_sk = crypto_abe_keygen(mk, attribute_string);
+  if (!abe_sk) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  size_t plain_sk_len = crypto_abe_user_key_serialize(abe_sk, NULL, 0);
+  if (plain_sk_len == 0 || plain_sk_len > 4096) {
+    crypto_abe_user_key_destroy(abe_sk);
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  uint8_t* plain_sk = get_clear_memory(plain_sk_len);
+  if (!plain_sk) {
+    crypto_abe_user_key_destroy(abe_sk);
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  crypto_abe_user_key_serialize(abe_sk, plain_sk, plain_sk_len);
+  crypto_abe_user_key_destroy(abe_sk);
+
+  crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  if (enc_alg == CRABS_ENVELOPE_ENC_P384_ECIES) {
+    // Classical P-384 ECIES seal — the Task 7 transport helper. Its inner
+    // ECDH validates the recipient key and derives the AES key.
+    size_t seal_cap = CRABS_ECIES_P384_OVERHEAD + plain_sk_len;
+    env->sk_abe = get_clear_memory(seal_cap);
+    if (!env->sk_abe) goto fail;
+    size_t seal_len = seal_cap;
+    rc = crypto_ecies_p384_encrypt(recipient->classical_pub, plain_sk,
+                                   plain_sk_len, env->sk_abe, &seal_len);
+    if (rc != CRABS_SUCCESS) {
+      OPENSSL_cleanse(env->sk_abe, seal_cap);
+      free(env->sk_abe);
+      env->sk_abe = NULL;
+      goto fail;
+    }
+    env->sk_abe_len = (uint32_t)seal_len;
+  } else {
+    // Hybrid: ML-KEM-768 encapsulation + P-384 ECDH fold (see _hybrid_seal_sk).
+    size_t seal_cap = _HYBRID_BLOB_OVERHEAD + plain_sk_len;
+    env->sk_abe = get_clear_memory(seal_cap);
+    env->kem_ct = get_clear_memory(CRABS_MLKEM768_CT_SIZE);
+    if (!env->sk_abe || !env->kem_ct) {
+      OPENSSL_cleanse(env->sk_abe, env->sk_abe ? seal_cap : 0);
+      free(env->sk_abe);
+      OPENSSL_cleanse(env->kem_ct, env->kem_ct ? CRABS_MLKEM768_CT_SIZE : 0);
+      free(env->kem_ct);
+      env->sk_abe = NULL;
+      env->kem_ct = NULL;
+      goto fail;
+    }
+    uint8_t kem_ss[CRABS_MLKEM768_SS_SIZE];
+    rc = crypto_mlkem768_encapsulate(recipient->kem_pub, env->kem_ct, kem_ss);
+    if (rc != CRABS_SUCCESS) goto fail;
+    rc = _hybrid_seal_sk(recipient->classical_pub, kem_ss, plain_sk,
+                         plain_sk_len, env->sk_abe, seal_cap);
+    OPENSSL_cleanse(kem_ss, sizeof(kem_ss));
+    if (rc != CRABS_SUCCESS) {
+      // env->sk_abe_len is still 0 (set only on success), so destroy would
+      // free the blob without cleansing it — do it here.
+      OPENSSL_cleanse(env->sk_abe, seal_cap);
+      OPENSSL_cleanse(env->kem_ct, CRABS_MLKEM768_CT_SIZE);
+      goto fail;
+    }
+    env->sk_abe_len = (uint32_t)seal_cap;
+    env->kem_ct_len = CRABS_MLKEM768_CT_SIZE;
+  }
+
+  // Canonical form over the sealed envelope state, then dispatch on scheme.
+  size_t sign_len = 0;
+  uint8_t* sign_data = _envelope_sign_data_alloc(env, &sign_len);
+  if (!sign_data) goto fail;
+
+  env->signature = get_clear_memory(sig_capacity);
+  if (!env->signature) {
+    OPENSSL_cleanse(sign_data, sign_len);
+    free(sign_data);
+    goto fail;
+  }
+  switch (sig_scheme) {
+    case ECDSA_SECP256K1:
+      rc = crypto_ecdsa_sign(signing_sk, sign_data, sign_len, env->signature);
+      break;
+    case ECDSA_P384:
+      rc = crypto_p384_sign(signing_sk, sign_data, sign_len, env->signature);
+      break;
+    case DILITHIUM_3:
+      rc = crypto_mldsa65_sign(signing_sk, sign_data, sign_len, env->signature);
+      break;
+    default: rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR; break;   // unreachable (guarded above)
+  }
+  OPENSSL_cleanse(sign_data, sign_len);
+  free(sign_data);
+  if (rc != CRABS_SUCCESS) goto fail;
+  env->signature_len = (uint32_t)sig_capacity;
+
+  OPENSSL_cleanse(plain_sk, plain_sk_len);
+  free(plain_sk);
+  return env;
+
+fail:
+  // crypto_key_envelope_destroy handles sk_abe / kem_ct / signature (and the
+  // struct itself); the plaintext ABE key never lived on the envelope.
+  crypto_key_envelope_destroy(env);
+  OPENSSL_cleanse(plain_sk, plain_sk_len);
+  free(plain_sk);
+  return NULL;
+}
+
 bool crypto_key_envelope_verify(
     const uint8_t node_public_key[33],
     const key_envelope_t* envelope,
@@ -2217,6 +2599,62 @@ bool crypto_key_envelope_verify(
   if (!sign_data) return false;
 
   bool ok = crypto_ecdsa_verify(node_public_key, sign_data, sign_len, envelope->signature);
+  OPENSSL_cleanse(sign_data, sign_len);
+  free(sign_data);
+  return ok;
+}
+
+// v4-era unified verify: expiry + scheme-identity + config mask + dispatch.
+// Handles both the legacy v3 envelope (signature_scheme implicit
+// ECDSA_SECP256K1) and any v4 mode. The envelope's own scheme byte must EQUAL
+// the caller's expectation, and the config's sig accept mask must admit it —
+// a verifier cannot be talked into a downgrade by a flipped wire byte.
+bool crypto_key_envelope_verify_ex(
+    const crypto_config_t* config,
+    const uint8_t* node_public_key, uint32_t node_public_key_len,
+    signature_scheme_e expected_scheme,
+    const key_envelope_t* envelope,
+    uint64_t now_ms) {
+  if (!config || !node_public_key || !envelope) return false;
+  if ((uint8_t)expected_scheme != envelope->signature_scheme) return false;
+  if (!crypto_config_sig_accepts(config, expected_scheme)) return false;
+  // Same boundary convention as the v3 verify (see the header's expiry note):
+  // valid at the boundary itself, expired strictly past it, 0 = no expiry.
+  if (envelope->expires_at != 0 && now_ms > envelope->expires_at) return false;
+
+  if (envelope->signature == NULL) return false;
+
+  size_t sign_len = 0;
+  uint8_t* sign_data = _envelope_sign_data_alloc(envelope, &sign_len);
+  if (!sign_data) return false;
+
+  bool ok = false;
+  switch (expected_scheme) {
+    case ECDSA_SECP256K1:
+      if (envelope->signature_len == CRABS_SIG_SIZE &&
+          node_public_key_len == 33) {
+        ok = crypto_ecdsa_verify(node_public_key, sign_data, sign_len,
+                                 envelope->signature);
+      }
+      break;
+    case ECDSA_P384:
+      if (envelope->signature_len == CRABS_P384_SIG_SIZE &&
+          node_public_key_len == CRABS_P384_PK_SIZE) {
+        ok = crypto_p384_verify(node_public_key, sign_data, sign_len,
+                                envelope->signature);
+      }
+      break;
+    case DILITHIUM_3:
+      if (envelope->signature_len == CRABS_MLDSA65_SIG_SIZE &&
+          node_public_key_len == CRABS_MLDSA65_PK_SIZE) {
+        crabs_error_e rc = crypto_mldsa65_verify(node_public_key, sign_data,
+                                                 sign_len, envelope->signature);
+        ok = (rc == CRABS_SUCCESS);
+      }
+      break;
+    default:
+      break;   // unregistered scheme — fail closed
+  }
   OPENSSL_cleanse(sign_data, sign_len);
   free(sign_data);
   return ok;
@@ -2353,6 +2791,183 @@ key_envelope_t* crypto_key_envelope_deserialize(const abe_master_key_t* mk,
   return env;
 }
 
+// v4 wire layout (FROZEN — see the crypto.h comment block):
+//   format_version(1)=0x04 | enc_alg(1) | user_id(64) |
+//   state_version(8le) | attributes_hash(32) | issued_at(8le) |
+//   expires_at(8le) | recipient_key_id(32) | kem_ct_len(4le) |
+//   kem_ct(0 or CRABS_MLKEM768_CT_SIZE) | sk_abe_len(4le) |
+//   sk_abe(sk_abe_len) | sig_scheme(1) | sig_len(4le) | sig(sig_len)
+#define _ENV_V4_FIXED_LEN \
+  (1 + 1 + CRABS_MAX_USER_ID + 8 + CRABS_HASH_SIZE + 8 + 8 + \
+   CRABS_ENVELOPE_RECIPIENT_ID_SIZE + 4 + 4 + 1 + 4)
+
+size_t crypto_key_envelope_serialize_v4(const key_envelope_t* env,
+                                        uint8_t* buf, size_t buf_len) {
+  if (!env || !buf) return 0;
+  if (env->format_version != KEY_ENVELOPE_FORMAT_V4) return 0;
+  if (env->enc_alg != CRABS_ENVELOPE_ENC_SECP256K1_ECIES &&
+      env->enc_alg != CRABS_ENVELOPE_ENC_P384_ECIES &&
+      env->enc_alg != CRABS_ENVELOPE_ENC_HYBRID_MLKEM) {
+    return 0;
+  }
+  if (env->kem_ct_len > 0 && !env->kem_ct) return 0;
+  if (env->sk_abe_len > 0 && !env->sk_abe) return 0;
+  if (env->signature == NULL) return 0;
+
+  size_t total = _ENV_V4_FIXED_LEN + env->kem_ct_len + env->sk_abe_len +
+                 env->signature_len;
+  if (total > buf_len) return 0;
+
+  size_t pos = 0;
+  buf[pos++] = env->format_version;
+  buf[pos++] = env->enc_alg;
+  memcpy(buf + pos, env->user_id, CRABS_MAX_USER_ID);
+  pos += CRABS_MAX_USER_ID;
+  _pack_u64_le(buf + pos, env->state_version);
+  pos += 8;
+  memcpy(buf + pos, env->attributes_hash, CRABS_HASH_SIZE);
+  pos += CRABS_HASH_SIZE;
+  _pack_u64_le(buf + pos, env->issued_at);
+  pos += 8;
+  _pack_u64_le(buf + pos, env->expires_at);
+  pos += 8;
+  memcpy(buf + pos, env->recipient_key_id, CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
+  pos += CRABS_ENVELOPE_RECIPIENT_ID_SIZE;
+  _pack_u32_le(buf + pos, env->kem_ct_len);
+  pos += 4;
+  if (env->kem_ct_len > 0) {
+    memcpy(buf + pos, env->kem_ct, env->kem_ct_len);
+  }
+  pos += env->kem_ct_len;
+  _pack_u32_le(buf + pos, env->sk_abe_len);
+  pos += 4;
+  if (env->sk_abe_len > 0) {
+    memcpy(buf + pos, env->sk_abe, env->sk_abe_len);
+  }
+  pos += env->sk_abe_len;
+  buf[pos++] = env->signature_scheme;
+  _pack_u32_le(buf + pos, env->signature_len);
+  pos += 4;
+  memcpy(buf + pos, env->signature, env->signature_len);
+  pos += env->signature_len;
+  return pos;
+}
+
+key_envelope_t* crypto_key_envelope_deserialize_v4(const uint8_t* buf, size_t len) {
+  if (!buf || len < _ENV_V4_FIXED_LEN) return NULL;
+  key_envelope_t* env = get_clear_memory(sizeof(key_envelope_t));
+  if (!env) return NULL;
+  size_t pos = 0;
+  if (buf[pos] != KEY_ENVELOPE_FORMAT_V4) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  env->format_version = KEY_ENVELOPE_FORMAT_V4;
+  pos += 1;
+  env->enc_alg = buf[pos++];
+  if (env->enc_alg != CRABS_ENVELOPE_ENC_SECP256K1_ECIES &&
+      env->enc_alg != CRABS_ENVELOPE_ENC_P384_ECIES &&
+      env->enc_alg != CRABS_ENVELOPE_ENC_HYBRID_MLKEM) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  memcpy(env->user_id, buf + pos, CRABS_MAX_USER_ID);
+  // R8-C-9 discipline: force NUL termination — a crafted 64 raw bytes without
+  // a NUL would leave downstream str* calls over-reading.
+  env->user_id[CRABS_MAX_USER_ID - 1] = '\0';
+  pos += CRABS_MAX_USER_ID;
+  for (int shift_index = 0; shift_index < 8; shift_index++) {
+    env->state_version |= ((uint64_t)buf[pos + shift_index]) << (shift_index * 8);
+  }
+  pos += 8;
+  memcpy(env->attributes_hash, buf + pos, CRABS_HASH_SIZE);
+  pos += CRABS_HASH_SIZE;
+  for (int shift_index = 0; shift_index < 8; shift_index++) {
+    env->issued_at |= ((uint64_t)buf[pos + shift_index]) << (shift_index * 8);
+  }
+  pos += 8;
+  for (int shift_index = 0; shift_index < 8; shift_index++) {
+    env->expires_at |= ((uint64_t)buf[pos + shift_index]) << (shift_index * 8);
+  }
+  pos += 8;
+  memcpy(env->recipient_key_id, buf + pos, CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
+  pos += CRABS_ENVELOPE_RECIPIENT_ID_SIZE;
+  uint32_t kem_ct_len = 0, sk_len = 0;
+  for (int shift_index = 0; shift_index < 4; shift_index++) {
+    kem_ct_len |= ((uint32_t)buf[pos + shift_index]) << (shift_index * 8);
+  }
+  pos += 4;
+  // kem_ct_len is constrained by the enc_alg byte, not free-form: the hybrid
+  // mode MUST carry an ML-KEM capsule, the ECIES modes MUST NOT.
+  if (env->enc_alg == CRABS_ENVELOPE_ENC_HYBRID_MLKEM) {
+    if (kem_ct_len != CRABS_MLKEM768_CT_SIZE) {
+      crypto_key_envelope_destroy(env);
+      return NULL;
+    }
+  } else if (kem_ct_len != 0) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  if (kem_ct_len > len - pos) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  if (kem_ct_len > 0) {
+    env->kem_ct = get_clear_memory(kem_ct_len);
+    if (!env->kem_ct) {
+      crypto_key_envelope_destroy(env);
+      return NULL;
+    }
+    memcpy(env->kem_ct, buf + pos, kem_ct_len);
+  }
+  env->kem_ct_len = kem_ct_len;
+  pos += kem_ct_len;
+  for (int shift_index = 0; shift_index < 4; shift_index++) {
+    sk_len |= ((uint32_t)buf[pos + shift_index]) << (shift_index * 8);
+  }
+  pos += 4;
+  if (sk_len > len - pos) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  if (sk_len > 0) {
+    env->sk_abe = get_clear_memory(sk_len);
+    if (!env->sk_abe) {
+      crypto_key_envelope_destroy(env);
+      return NULL;
+    }
+    memcpy(env->sk_abe, buf + pos, sk_len);
+  }
+  env->sk_abe_len = sk_len;
+  pos += sk_len;
+  env->signature_scheme = buf[pos++];
+  // sig_len must consume EXACTLY the remaining bytes: trailing slack would be
+  // unauthenticated and unexamined (same canonical-fit refusal as the v3
+  // deserializer).
+  size_t remaining = len - pos;
+  if (remaining < 4) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  uint32_t sig_len = 0;
+  for (int shift_index = 0; shift_index < 4; shift_index++) {
+    sig_len |= ((uint32_t)buf[pos + shift_index]) << (shift_index * 8);
+  }
+  pos += 4;
+  if ((size_t)sig_len != len - pos || sig_len == 0) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  env->signature = get_clear_memory(sig_len);
+  if (!env->signature) {
+    crypto_key_envelope_destroy(env);
+    return NULL;
+  }
+  memcpy(env->signature, buf + pos, sig_len);
+  env->signature_len = sig_len;
+  return env;
+}
+
 // Audit H-A: decrypt the ECIES-encrypted sk_abe using the recipient's private
 // key. The blob layout is eph_pub(33) + iv(12) + ct(ct_len) + tag(16). Returns
 // the plaintext ABE key bytes in `out`; the caller must cleanse `out` after
@@ -2393,6 +3008,71 @@ crabs_error_e crypto_key_envelope_decrypt_sk(const key_envelope_t* env,
   }
   *out_len = ct_len;
   return CRABS_SUCCESS;
+}
+
+// v4-era unified decrypt: config-gated dispatch on format_version + enc_alg.
+//   v3 (0x03) and v4 enc_alg 0x00        → legacy secp256k1 ECIES blob
+//   v4 enc_alg 0x01                      → crypto_ecies_p384_* blob
+//   v4 enc_alg 0x02                      → hybrid P-384 ECDH + ML-KEM fold
+crabs_error_e crypto_key_envelope_decrypt_sk_ex(
+    const crypto_config_t* config,
+    const key_envelope_t* env,
+    const uint8_t* classical_sk, uint32_t classical_sk_len,
+    const uint8_t* kem_sk, uint32_t kem_sk_len,
+    uint8_t* out, size_t out_cap, size_t* out_len) {
+  if (!config || !env || !classical_sk || !out || !out_len) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // The config's accept mask is the gate: a format the config refuses is
+  // CRABS_ERR_ALG_DISABLED before any key material is touched.
+  if (!crypto_config_envelope_accepts(config, env->format_version, env->enc_alg)) {
+    return CRABS_ERR_ALG_DISABLED;
+  }
+
+  if (env->format_version == KEY_ENVELOPE_FORMAT_V3) {
+    // Legacy envelope: fixed secp256k1 ECIES. The private key MUST be the
+    // 32-byte secp256k1 scalar — a mismatched length is a hard error.
+    if (classical_sk_len != 32) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    return crypto_key_envelope_decrypt_sk(env, classical_sk, out, out_cap, out_len);
+  }
+  if (env->format_version != KEY_ENVELOPE_FORMAT_V4) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+
+  switch (env->enc_alg) {
+    case CRABS_ENVELOPE_ENC_HYBRID_MLKEM:
+      if (classical_sk_len != CRABS_P384_SK_SIZE) {
+        return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+      }
+      // FIPS 203 decapsulation cannot distinguish a wrong KEM key from a
+      // tampered capsule — both produce the implicitly-rejected shared
+      // secret and only the AEAD tag below reveals the mismatch. Keeping a
+      // missing kem_sk in the same UNAUTHORIZED family avoids an error
+      // oracle: a caller passing NULL must learn nothing beyond
+      // "not authorized".
+      if (!kem_sk || kem_sk_len != CRABS_MLKEM768_SK_SIZE) {
+        return CRABS_ERR_UNAUTHORIZED;
+      }
+      return _hybrid_open_sk(env, classical_sk, kem_sk, out, out_cap, out_len);
+
+    case CRABS_ENVELOPE_ENC_P384_ECIES:
+      if (classical_sk_len != CRABS_P384_SK_SIZE) {
+        return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+      }
+      return crypto_ecies_p384_decrypt(classical_sk, env->sk_abe,
+                                       env->sk_abe_len, out, out_cap, out_len);
+
+    case CRABS_ENVELOPE_ENC_SECP256K1_ECIES:
+      // v4's classical ECIES mode shares the v3 blob layout (eph_pub(33) +
+      // iv(12) + ct + tag, SHA-256-folded key), so the legacy decrypt path
+      // is byte-compatible.
+      if (classical_sk_len != 32) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+      return crypto_key_envelope_decrypt_sk(env, classical_sk, out, out_cap,
+                                            out_len);
+
+    default:
+      return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
 }
 
 // ============================================================

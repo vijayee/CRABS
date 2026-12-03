@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 extern "C" {
 #include "Crypto/crypto_config.h"
+#include "Crypto/crypto.h"     // CRABS_ENVELOPE_ENC_* bytes (no longer via crypto_config.h)
 #include "Crypto/sig_scheme.h"
 }
 

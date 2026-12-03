@@ -12,7 +12,10 @@
 #include <stdbool.h>
 #include "../CRABS/crabs.h"
 #include "sig_scheme.h"
-#include "crypto.h"
+// NOTE: crypto.h includes this header (the v4 envelope APIs are
+// config-driven), so including crypto.h back here would create a cycle that
+// breaks when crypto_config.h itself is included first. Consumers of this
+// header that need the crypto.h declarations must include crypto.h directly.
 
 typedef enum {
   CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3 = 0,

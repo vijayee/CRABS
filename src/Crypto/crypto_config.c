@@ -1,4 +1,5 @@
 #include "crypto_config.h"
+#include "crypto.h"   // CRABS_ENVELOPE_ENC_* bytes (no longer via crypto_config.h)
 
 static const crypto_config_t _CONFIG_DEFAULT = {
   .envelope_write       = CRABS_ENVELOPE_ALG_ECIES_P384,
