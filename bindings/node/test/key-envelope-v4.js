@@ -48,6 +48,8 @@ async function main() {
   // ------------------------------------------------------------------
   const issuer = KeyPair.generate();                       // sigWrite = secp256k1
   const reader = KeyEnvelope.generateSigningKeypair('ecdsa-p384');
+  assert.strictEqual(reader.publicKeyHex.length, 98,
+    'the ecdsa-p384 public key is the 49-byte C shape (98 hex)');
   const envelope = KeyEnvelope.create(node, {
     signingSecretKeyHex: issuer.privateKeyHex(),
     recipientPublicKeyHex: reader.publicKeyHex,
@@ -92,6 +94,10 @@ async function main() {
   // ------------------------------------------------------------------
   const hybridConfig = configWithField(defaultConfig, 0, 2);
   const kemReader = KeyEnvelope.generateMlkem768Keypair();
+  assert.strictEqual(kemReader.publicKeyHex.length, 2368,
+    'the ML-KEM-768 public key is the 1184-byte C shape');
+  assert.strictEqual(kemReader.secretKeyHex.length, 4800,
+    'the ML-KEM-768 secret key is the 2400-byte C shape (4800 hex)');
   const hybridEnvelope = KeyEnvelope.create(node, {
     signingSecretKeyHex: issuer.privateKeyHex(),
     recipientPublicKeyHex: reader.publicKeyHex,
@@ -101,6 +107,11 @@ async function main() {
     config: hybridConfig,
   });
   const hybridWire = hybridEnvelope.serialize();
+  // The frozen v4 wire adds exactly the ML-KEM-768 kem_ct capsule over the
+  // classic form (kem_ct_len is fixed-width either way; every other field is
+  // the same shape for the same recipient/attributes).
+  assert.strictEqual(hybridWire.length - wire.length, 1088,
+    'the hybrid wire carries exactly the 1088-byte ML-KEM-768 kem_ct delta');
   const hybridLoaded = KeyEnvelope.deserialize(hybridWire);
   const hybridPlain = KeyEnvelope.decrypt(
       defaultConfig, hybridLoaded,
@@ -124,6 +135,10 @@ async function main() {
   // ------------------------------------------------------------------
   const mldsaConfig = configWithField(defaultConfig, 10, 0x09);
   const pqSigner = KeyEnvelope.generateSigningKeypair('mldsa65');
+  assert.strictEqual(pqSigner.publicKeyHex.length, 3904,
+    'the ML-DSA-65 public key is the 1952-byte C shape');
+  assert.strictEqual(pqSigner.secretKeyHex.length, 8064,
+    'the ML-DSA-65 secret key is the 4032-byte C shape (8064 hex)');
   const pqEnvelope = KeyEnvelope.create(node, {
     signingSecretKeyHex: pqSigner.secretKeyHex,
     recipientPublicKeyHex: reader.publicKeyHex,

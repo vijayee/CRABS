@@ -7330,8 +7330,10 @@ public:
     }
 
     // The recovered plaintext (key material!) never outlives the frame —
-    // the guard cleanses it after the copy-out on every path.
+    // the guard cleanses it on EVERY exit (refusals AND the Copy throw's
+    // unwinding), not just the tidy path.
     std::vector<uint8_t> plain(4096, 0);
+    SecretBytesGuard plain_guard{&plain, nullptr};
     size_t plain_len = 0;
     crabs_error_e rc = crypto_key_envelope_decrypt_sk_ex(
         &config, envelope_ptr, classical_sk.data(), (uint32_t)classical_len,
@@ -7341,7 +7343,6 @@ public:
     if (rc == CRABS_SUCCESS) {
       out = Napi::Buffer<uint8_t>::Copy(env, plain.data(), plain_len);
     }
-    OPENSSL_cleanse(plain.data(), plain.size());
     if (temporary_handle) crypto_key_envelope_destroy(envelope_ptr);
     if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
     return out;
