@@ -1386,15 +1386,6 @@ class Node {
     wrapRc(rc, 'setCryptoConfig');
   }
 
-  // Apply a `{ envelopeWrite?, ... sigAcceptMask? }` override over the
-  // CURRENT config (the create-time shape; setCryptoConfig replaces wholesale).
-  _applyCryptoOption(option, ctx) {
-    const crypto = parseCryptoConfigOption({ crypto: option }, ctx);
-    if (crypto) {
-      applyCryptoConfigOverride(this._M, this._am, crypto, ctx);
-    }
-  }
-
   getNodeKey() {
     // The node private key lives inside the C state and is used internally for
     // admin-level signing (e.g., createTrigger). It is intentionally not
