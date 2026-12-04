@@ -1273,6 +1273,191 @@ class KeyEnvelope {
 }
 
 // ============================================================
+// Content (phase-3a Task 3: the dual-split container seams)
+// ============================================================
+
+// The wire-policy ceiling the seal refuses at (CRABS_MAX_POLICY_EXPR,
+// src/CRABS/crabs.h: the C seal refuses a policy the cap would truncate so
+// the wire carries EXACTLY the caller's policy; the JS gate names the shape
+// before any staging runs).
+const CONTENT_MAX_POLICY_BYTES = 255;   // CRABS_MAX_POLICY_EXPR - 1
+// The plaintext crosses the C EVP int-length gate: refuse past INT_MAX
+// (0x7FFFFFFF bytes) at the wrapper — the wasm heap cannot stage it anyway.
+const CONTENT_MAX_PLAINTEXT_BYTES = 0x7FFFFFFF;
+
+// The dual-split at-rest/transit envelope (crypto_content_seal/open):
+// seal wraps fresh CEK halves under an ABE policy (the WHO layer, via the
+// machine's own authority — the SAME abe_mk encrypt/abeKeygen use) PLUS an
+// ML-KEM-768 encapsulation of the reader's seal key (the PQ backstop that
+// survives a pairing break). open needs BOTH halves: a reader key AND the
+// matching ML-KEM seal secret. Config conventions mirror KeyEnvelope
+// exactly: seal takes a `config` OPTION (the packed 15-byte image) or
+// defaults to the machine's live config; open carries no machine, so its
+// packed config is REQUIRED. Failure surfacing is the C seam's codes
+// VERBATIM: 'alg_disabled' for a config/mask refusal (a classic-only write
+// config refuses SEAL too — the write gate is ALG_DISABLED), 'unauthorized'
+// for the no-oracle refusals (missing seal sk refuses BEFORE the container
+// is parsed — indistinguishable from a non-qualifying key or tampering),
+// and 'invalid_param' for malformed/truncated containers. The container
+// bytes are opaque beyond open.
+class Content {
+  // Seal `plaintext` under `policy` for the reader whose ML-KEM-768 seal
+  // key is `sealPublicKeyHex` (2368 hex / 1184 bytes, from
+  // KeyEnvelope.generateMlkem768Keypair). plaintext is a string (UTF-8) or
+  // a byte view. Returns the container bytes (Uint8Array).
+  static async seal(node, policy, sealPublicKeyHex, plaintext, options) {
+    if (!(node instanceof Node)) {
+      throw new TypeError('Content.seal: expected a Node (the sealing machine)');
+    }
+    if (node._am === null) {
+      throw new Error('Content.seal: a destroyed node cannot seal content');
+    }
+    if (typeof policy !== 'string' || policy.length === 0) {
+      throw new TypeError('Content.seal: policy must be a non-empty string');
+    }
+    const policyBytes = encodeText(policy);
+    if (policyBytes.length > CONTENT_MAX_POLICY_BYTES) {
+      throw new TypeError(
+          `Content.seal: policy must be at most ${CONTENT_MAX_POLICY_BYTES} ` +
+          `UTF-8 bytes (got ${policyBytes.length})`);
+    }
+    if (typeof sealPublicKeyHex !== 'string' ||
+        !/^[0-9a-fA-F]{2368}$/.test(sealPublicKeyHex)) {
+      throw new TypeError(
+          'Content.seal: sealPublicKeyHex must be 2368 hex characters (1184-byte ML-KEM-768 seal public key)');
+    }
+    if (typeof plaintext === 'string') {
+      plaintext = encodeText(plaintext);
+    } else if (!ArrayBuffer.isView(plaintext)) {
+      throw new TypeError('Content.seal: plaintext must be a string or a byte view');
+    }
+    if (plaintext.length > CONTENT_MAX_PLAINTEXT_BYTES) {
+      throw new TypeError('Content.seal: plaintext must be at most 2^31 - 1 bytes');
+    }
+
+    // Config selection: the explicit packed option or the machine's LIVE
+    // config — the pre-read lets JS name the wrong-shape refusal BEFORE any
+    // staging, and the C seal receives the same bytes.
+    const M = await getModule();
+    const ctx = 'Content.seal';
+    const packedConfig = (options !== undefined && options !== null &&
+                          options.config !== undefined && options.config !== null)
+        ? options.config
+        : readPackedCryptoConfig(M, node._am, ctx);
+    if (!ArrayBuffer.isView(packedConfig) ||
+        packedConfig.byteLength !== CRYPTO_PACKED_SIZE) {
+      throw new TypeError(
+          `${ctx}: config must be the packed 15-byte crypto config image (getCryptoConfig shape)`);
+    }
+    const configBytes = packedConfig instanceof Uint8Array
+        ? packedConfig
+        : new Uint8Array(packedConfig.buffer, packedConfig.byteOffset,
+                         packedConfig.byteLength);
+
+    // Staging: the plaintext bytes (and a copy of the seal secret whenever
+    // it goes through) are wiped + freed on every path — the config and pk
+    // stagings are public material and plain-free.
+    const plainBytes = plaintext instanceof Uint8Array
+        ? plaintext
+        : new Uint8Array(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength);
+    const configPtr = writeBytes(M, configBytes);
+    const policyPtr = writeCstring(M, policy);
+    const pkPtr = writeBytes(M, hexToBytes(sealPublicKeyHex));
+    const { ptr: plainPtr, len: plainLen } = writeBytes(M, plainBytes);
+    const outPtrPtr = M._malloc(4);
+    const outLenPtr = M._malloc(4);
+    try {
+      const rc = M._crabs_wasm_content_seal(
+          node._am, configPtr.ptr, configBytes.byteLength, policyPtr,
+          pkPtr.ptr, MLKEM768_PK_BYTES, plainPtr, plainLen, outPtrPtr, outLenPtr);
+      if (rc !== 0) throw crabsError(rc, ctx);
+      const outLen = M.getValue(outLenPtr, 'i32');
+      const outPtr = M.getValue(outPtrPtr, 'i32');
+      const container = new Uint8Array(M.HEAPU8.subarray(outPtr, outPtr + outLen));
+      // The C-side container copy never outlives this frame's read.
+      M.HEAPU8.fill(0, outPtr, outPtr + outLen);
+      return container;
+    } finally {
+      wipeFree(M, plainPtr, plainLen);   // the staged plaintext is a secret
+      freeAll(M, configPtr.ptr, policyPtr, pkPtr.ptr, outPtrPtr, outLenPtr);
+    }
+  }
+
+  // Open a container with the reader's CP-ABE key (an AbeKey from
+  // abeKeygen) AND its ML-KEM-768 seal secret
+  // (options.sealSecretKeyHex — 4800 hex / 2400 bytes, the sk that owns the
+  // seal key the container was sealed to). config — the packed 15-byte
+  // image (REQUIRED: open carries no machine; its content accept mask gates
+  // BEFORE the container is touched). A MISSING or wrong-shaped seal
+  // secret refuses with the SAME unauthorized a wrong key produces — no
+  // oracle: a caller holding the reader key alone learns nothing beyond
+  // "not authorized". Returns the plaintext bytes (Uint8Array).
+  static async open(configPacked, readerKey, container, options) {
+    if (!ArrayBuffer.isView(configPacked) ||
+        configPacked.byteLength !== CRYPTO_PACKED_SIZE) {
+      throw new TypeError(
+          'Content.open: config must be the packed 15-byte crypto config image (getCryptoConfig shape)');
+    }
+    if (!(readerKey instanceof AbeKey) || readerKey._ptr === null) {
+      throw new Error('Content.open: expected a live AbeKey (from abeKeygen; a destroyed key refuses)');
+    }
+    if (!ArrayBuffer.isView(container) || container.byteLength === 0) {
+      throw new TypeError('Content.open: expected the container Content.seal returned');
+    }
+    let sealSecretHex = null;
+    if (options !== undefined && options !== null &&
+        options.sealSecretKeyHex !== undefined && options.sealSecretKeyHex !== null) {
+      if (typeof options.sealSecretKeyHex !== 'string' ||
+          !/^[0-9a-fA-F]{4800}$/.test(options.sealSecretKeyHex)) {
+        throw new TypeError(
+            'Content.open: options.sealSecretKeyHex must be 4800 hex characters (2400-byte ML-KEM-768 seal secret key)');
+      }
+      sealSecretHex = options.sealSecretKeyHex;
+    }
+
+    const M = await getModule();
+    const configBytes = configPacked instanceof Uint8Array
+        ? configPacked
+        : new Uint8Array(configPacked.buffer, configPacked.byteOffset,
+                         configPacked.byteLength);
+    const configPtr = writeBytes(M, configBytes);
+    const { ptr: containerPtr, len: containerLen } = writeBytes(
+        M, new Uint8Array(container.buffer, container.byteOffset, container.byteLength));
+    const skLen = MLKEM768_SK_BYTES;
+    const skPtr = (sealSecretHex !== null)
+        ? stageSecretHex(M, sealSecretHex, skLen, 'Content.open', 'sealSecretKeyHex')
+        : 0;
+    const outPtrPtr = M._malloc(4);
+    const outLenPtr = M._malloc(4);
+    let plainPtr = null;
+    try {
+      const rc = M._crabs_wasm_content_open(
+          configPtr.ptr, CRYPTO_PACKED_SIZE, readerKey._ptr,
+          skPtr, skPtr ? skLen : 0, containerPtr, containerLen,
+          outPtrPtr, outLenPtr);
+      if (rc !== 0) throw crabsError(rc, 'Content.open');
+      plainPtr = M.getValue(outPtrPtr, 'i32');
+      const plainLen = M.getValue(outLenPtr, 'i32');
+      const plaintext = new Uint8Array(M.HEAPU8.subarray(plainPtr, plainPtr + plainLen));
+      wipeFree(M, plainPtr, plainLen);   // copied above — the heap copy must not linger
+      plainPtr = null;
+      return plaintext;
+    } finally {
+      if (skPtr) {
+        M.HEAPU8.fill(0, skPtr, skPtr + skLen);
+        M._free(skPtr);
+      }
+      if (plainPtr) {
+        // A failure landed between the success read and the copy — the
+        // staging still holds plaintext-shaped bytes; wipe it.
+        wipeFree(M, plainPtr, containerLen);
+      }
+      freeAll(M, configPtr.ptr, containerPtr, outPtrPtr, outLenPtr);
+    }
+  }
+}
+
+// ============================================================
 // Operation
 // ============================================================
 
@@ -5059,7 +5244,7 @@ class RaftHost {
 // Module exports
 // ============================================================
 
-  return { Node, KeyPair, Operation, Blueprint, KeyEnvelope, TRUST_MODE, DATA_TYPE, CRDT_TYPE, WRITE_DOMAIN, getModule, wireVersions };
+  return { Node, KeyPair, Operation, Blueprint, KeyEnvelope, Content, TRUST_MODE, DATA_TYPE, CRDT_TYPE, WRITE_DOMAIN, getModule, wireVersions };
 }
 
 // UMD: CommonJS for Node/bundlers; window.CRABSWasmCore for plain <script>

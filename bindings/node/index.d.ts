@@ -163,6 +163,51 @@ export interface KeyEnvelopeStatic {
       { scheme: string; publicKeyHex: string; secretKeyHex: string };
 }
 
+/**
+ * The dual-split at-rest/transit content envelope (crypto_content_seal/
+ * open, crypto_container wire v1 'CCS1'): seal wraps a fresh content key
+ * (HKDF-split CEK — the halves are useless alone) under an ABE policy (the
+ * WHO layer, via the machine's own authority — the same abe_mk
+ * encrypt/abeKeygen mint from) PLUS an ML-KEM-768 encapsulation of the
+ * reader's seal key (the PQ backstop that survives a pairing break); open
+ * needs BOTH halves — a reader key (a live AbeKey) AND the matching
+ * ML-KEM-768 seal secret. Config conventions mirror KeyEnvelope: seal's
+ * config is an OPTION (packed 15-byte image, else the machine's live
+ * config); open has no machine, so its packed config is REQUIRED. The
+ * container bytes are opaque beyond open.
+ *
+ * Failure surfacing (the C seam contract): codes surface VERBATIM —
+ * 'alg_disabled' for a config/mask refusal (a classic-only WRITE config
+ * refuses seal too; an accept mask without the dual-split bit refuses
+ * open), 'unauthorized' for the no-oracle refusals (a missing seal secret
+ * refuses BEFORE the container is parsed — indistinguishable from a
+ * non-qualifying key or tampered bytes), and 'invalid_param' for
+ * malformed/truncated containers.
+ */
+export interface ContentStatic {
+  /**
+   * Seal `plaintext` (Buffer) under `policy` for the reader whose
+   * ML-KEM-768 seal key is `sealPublicKeyHex` (2368 hex / 1184 bytes, from
+   * KeyEnvelope.generateMlkem768Keypair). options.config — the packed
+   * 15-byte crypto config image; DEFAULT the machine's CURRENT config.
+   * Its contentWrite gate applies: a config whose content_write is not the
+   * dual-split alg refuses with 'alg_disabled'.
+   */
+  seal(node: Node, policy: string, sealPublicKeyHex: string,
+       plaintext: Buffer, options?: { config?: Buffer }): Buffer;
+  /**
+   * Open a container: config — the packed 15-byte image (REQUIRED; its
+   * content accept mask gates BEFORE the container is touched),
+   * readerKey — a live AbeKey (Node.abeKeygen), container — the Buffer
+   * seal() produced. options.sealSecretKeyHex — the ML-KEM-768 seal secret
+   * (4800 hex / 2400 bytes) owning the seal key the container was sealed
+   * to. A MISSING or wrong-shaped one refuses with the SAME 'unauthorized'
+   * a wrong key produces (no oracle). Returns the plaintext Buffer.
+   */
+  open(config: Buffer, readerKey: AbeKey, container: Buffer,
+       options?: { sealSecretKeyHex?: string }): Buffer;
+}
+
 
 /**
  * A machine-derived CP-ABE reader key (gap-fill A11 + parity-fill P4):
@@ -1434,6 +1479,7 @@ export interface NodeStatic {
 export const KeyPair: KeyPairStatic;
 export const AbeKey: { new (): AbeKey };
 export const KeyEnvelope: KeyEnvelopeStatic;
+export const Content: ContentStatic;
 export const Operation: OperationStatic;
 export const Blueprint: BlueprintStatic;
 export const Node: NodeStatic;
@@ -1454,7 +1500,7 @@ export interface OrderedSetOpId {
   ts?: number;
 }
 
-/** Options for the ordered*/ot* OT op sugars (the same id/deps contract). */
+/** Options for the ordered-set/OT op sugars (the same id/deps contract). */
 export interface OrderedSetApplyOptions {
   /** Required — the op's OT identity (see Node's ordered* docs). */
   id: OrderedSetOpId;

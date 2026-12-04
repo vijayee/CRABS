@@ -32,6 +32,7 @@
 #include "../OT/ot_ordered_set.h"
 #include "../OT/ot_document.h"
 #include "../OT/ot_tree.h"
+#include "../Crypto/content_container.h"
 #include "../TxManager/tx_manager.h"
 #include "../TxManager/tx_manager_memory.h"
 
@@ -3145,6 +3146,149 @@ serialized_buffer_t* crabs_wasm_key_envelope_decrypt_sk_ex(
   OPENSSL_cleanse(plain, sizeof(plain));
   *out_rc = (int32_t)CRABS_SUCCESS;
   return buffer;
+}
+
+// ============================================================
+// Dual-split content container seams (phase-3a bindings parity, Task 3)
+// ============================================================
+// The at-rest/transit envelope over src/Crypto/content_container.c (see that
+// header for the frozen wire layout and the WHY of the HKDF-split CEK — the
+// payload key survives EITHER a pairing break OR an ML-KEM break, never
+// either half alone). Config handling mirrors the envelope `_ex` seams
+// directly above: seal is machine-scoped and takes the OPTIONAL packed
+// 15-byte config → the machine's live config default (the create_ex
+// pattern); open carries NO machine, so its packed config is REQUIRED and
+// its reader key arrives as an abe_user_key_t handle (an AbeKey wrapper's
+// pointer — the SAME handle Node.abeDecrypt takes). Both seams surface the
+// C code VERBATIM: alg_disabled for a refused config/mask, unauthorized for
+// the no-oracle refusals (a missing seal sk refuses BEFORE the container is
+// parsed, a non-qualifying key is indistinguishable from tampering),
+// invalid_param for the shape/truncation gates.
+
+// Seal `plaintext` into a dual-split container under the ABE policy +
+// the reader's ML-KEM-768 `seal_pub`. The machine's own authority wraps the
+// WHO half (the same abe_mk encrypt/abeKeygen mint from — whoever controls
+// the machine can seal to whatever policy it names, the same trust
+// position). The container length is NOT knowable before sealing (the
+// CP-ABE part's framing is policy-dependent), so the seam stages a
+// generous scratch and re-seals on the capacity refusal: the JS wrapper
+// pre-gates the empty/overlong policy and the >INT_MAX plaintext shapes,
+// so a capacity-rejection is the only invalid_param crypto_content_seal can
+// produce past that gate — the grow loop cannot mask a real shape refusal.
+// The malloc'd container (the caller copies and wipes/frees it) is returned
+// only on success; every failed attempt's scratch is freed, and the C seal
+// cleanses its own partial-write paths.
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_content_seal(attribute_machine_t* am,
+                                const uint8_t* packed_config,
+                                uint32_t packed_config_len,
+                                const char* policy,
+                                const uint8_t* seal_pub,
+                                uint32_t seal_pub_len,
+                                const uint8_t* plaintext,
+                                uint32_t plaintext_len,
+                                uint8_t** out, uint32_t* out_len) {
+  if (!out || !out_len) return (int32_t)CRABS_ERR_INVALID_PARAM;
+  *out = NULL;
+  *out_len = 0;
+  if (!am || !policy || !seal_pub ||
+      seal_pub_len != (uint32_t)CRABS_MLKEM768_PK_SIZE ||
+      (!plaintext && plaintext_len != 0)) {
+    return (int32_t)CRABS_ERR_INVALID_PARAM;
+  }
+  if (!am->base_state.abe_mk) {
+    // No live authority: the ABE half cannot be sealed.
+    return (int32_t)CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  crypto_config_t config_storage;
+  const crypto_config_t* config = NULL;
+  if (packed_config != NULL) {
+    if (packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
+        _crypto_config_unpack(packed_config, packed_config_len,
+                              &config_storage) != CRABS_SUCCESS) {
+      return (int32_t)CRABS_ERR_INVALID_PARAM;
+    }
+    config = &config_storage;
+  } else {
+    config = state_get_crypto_config(&am->base_state);
+    if (!config) return (int32_t)CRABS_ERR_INTERNAL;
+  }
+  size_t scratch_cap = (size_t)plaintext_len + strlen(policy) + 8192;
+  for (int grow_attempt = 0; grow_attempt < 3; grow_attempt++) {
+    uint8_t* scratch = (uint8_t*)malloc(scratch_cap);
+    if (!scratch) return (int32_t)CRABS_ERR_OOM;
+    size_t written = scratch_cap;
+    crabs_error_e rc = crypto_content_seal(
+        config, (const abe_master_key_t*)am->base_state.abe_mk, policy,
+        seal_pub, plaintext, (size_t)plaintext_len, scratch, &written);
+    if (rc == CRABS_SUCCESS) {
+      *out = scratch;
+      *out_len = (uint32_t)written;
+      return (int32_t)CRABS_SUCCESS;
+    }
+    free(scratch);
+    if (rc != CRABS_ERR_INVALID_PARAM) return (int32_t)rc;   // verbatim refusal
+    scratch_cap *= 4;
+  }
+  return (int32_t)CRABS_ERR_INVALID_PARAM;   // still capacity-bound at 32x
+}
+
+// Open a dual-split container with the reader's CP-ABE key (the WHO half)
+// and the ML-KEM-768 seal secret (the PQ half). The config is the REQUIRED
+// packed image (open carries no machine — the verify/decrypt pattern), and
+// its content ACCEPT mask gates BEFORE the container is touched
+// (alg_disabled). A MISSING seal secret is the no-oracle refusal: the C
+// seam refuses unauthorized before the container is parsed, so a caller
+// holding the reader key alone learns nothing beyond "not authorized".
+// On success *out carries the malloc'd plaintext (the payload decrypted
+// into it only after its GCM tag verified) — the caller copies, wipes and
+// frees it. Every refusal is the C code VERBATIM: unauthorized for a
+// non-qualifying key / tamper / missing half (indistinguishable by
+// design), invalid_param for a malformed or truncated container, and
+// alg_disabled for a mask that refuses the dual-split format.
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_content_open(const uint8_t* packed_config,
+                                uint32_t packed_config_len,
+                                abe_user_key_t* reader_key,
+                                const uint8_t* seal_sk, uint32_t seal_sk_len,
+                                const uint8_t* container,
+                                uint32_t container_len,
+                                uint8_t** out, uint32_t* out_len) {
+  if (!out || !out_len) return (int32_t)CRABS_ERR_INVALID_PARAM;
+  *out = NULL;
+  *out_len = 0;
+  crypto_config_t config_storage;
+  if (!packed_config ||
+      packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
+      _crypto_config_unpack(packed_config, packed_config_len,
+                            &config_storage) != CRABS_SUCCESS ||
+      !reader_key || !container || container_len == 0) {
+    return (int32_t)CRABS_ERR_INVALID_PARAM;
+  }
+  // A wrong-length staged secret degrades to MISSING (NULL) — the same
+  // no-oracle unauthorized a withheld half produces; the JS wrapper pins
+  // the exact 2400-byte shape, this floor keeps the C API contract.
+  const uint8_t* seal_sk_bytes =
+      (seal_sk != NULL && seal_sk_len == (uint32_t)CRABS_MLKEM768_SK_SIZE)
+          ? seal_sk : NULL;
+  // The payload plaintext is sealed INSIDE the container (iv + ct + tag),
+  // so container_len is always a sufficient output cap.
+  uint8_t* plain = (uint8_t*)malloc(container_len);
+  if (!plain) return (int32_t)CRABS_ERR_OOM;
+  size_t plain_len = 0;
+  crabs_error_e rc = crypto_content_open(
+      &config_storage, reader_key, seal_sk_bytes, container,
+      (size_t)container_len, plain, container_len, &plain_len);
+  if (rc != CRABS_SUCCESS) {
+    // Refused opens release no bytes: the scratch is wiped, not merely
+    // freed (the GCM paths keep their own failure hygiene).
+    OPENSSL_cleanse(plain, container_len);
+    free(plain);
+    return (int32_t)rc;   // verbatim refusal
+  }
+  *out = plain;
+  *out_len = (uint32_t)plain_len;
+  return (int32_t)CRABS_SUCCESS;
 }
 
 // Master-key durability (§11.5 — the C battery's backup/recovery round trip,

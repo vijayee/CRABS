@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits.h>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,7 @@ extern "C" {
 #include "Attribute/attribute_machine.h"
 #include "StateMachine/state_machine.h"
 #include "Crypto/crypto.h"
+#include "Crypto/content_container.h"
 #include "Crypto/sig_scheme.h"
 #include "Crypto/crypto_dispatch.h"
 #include "Serialization/serialization.h"
@@ -231,6 +233,7 @@ struct NodeAddonInstanceData {
   Napi::FunctionReference node_ctor;
   Napi::FunctionReference operation_ctor;
   Napi::FunctionReference key_envelope_ctor;
+  Napi::FunctionReference content_ctor;
 };
 
 // Class-checked unwrap (review follow-up): ObjectWrap::Unwrap is
@@ -7455,6 +7458,198 @@ const KeyEnvelope::SchemeKeyShape KeyEnvelope::kSchemeShapes[3] = {
     {"mldsa65", DILITHIUM_3, CRABS_MLDSA65_SK_SIZE, CRABS_MLDSA65_PK_SIZE},
 };
 
+// ============================================================
+// Content — the dual-split at-rest/transit container (phase-3a Task 3)
+// ============================================================
+//
+// Static seal/open over src/Crypto/content_container.c (the frozen wire
+// layout + the WHY of the HKDF-split CEK live in that header): seal wraps
+// fresh CEK halves under an ABE policy (the WHO layer, via the machine's
+// own authority — the same abe_mk encrypt/abeKeygen mint from) PLUS an
+// ML-KEM-768 encapsulation of the reader's seal key (the PQ backstop that
+// survives a pairing break); open needs BOTH halves — a reader key (an
+// AbeKey, the SAME handle Node.abeDecrypt takes) AND the matching ML-KEM
+// seal secret. Conventions mirror KeyEnvelope exactly: seal's config is an
+// OPTION (packed 15-byte image, else the machine's live config — the
+// create_ex pattern); open carries no machine, so its packed config is
+// REQUIRED (the verify/decrypt pattern). Failure surfacing is the C seam's
+// codes VERBATIM: alg_disabled for a config/mask refusal (a classic-only
+// write config refuses SEAL too), unauthorized for the no-oracle refusals
+// (a missing seal sk refuses BEFORE the container is parsed —
+// indistinguishable from a non-qualifying key or tampering), invalid_param
+// for malformed/truncated containers. The container bytes are opaque
+// beyond open.
+
+class Content : public Napi::ObjectWrap<Content> {
+public:
+  static Napi::Object Init(Napi::Env env, Napi::Object exports) {
+    Napi::Function func = DefineClass(env, "Content", {
+      StaticMethod("seal", &Content::Seal),
+      StaticMethod("open", &Content::Open),
+    });
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    inst->content_ctor = Napi::Persistent(func);
+    exports.Set("Content", func);
+    return exports;
+  }
+
+  Content(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Content>(info) {}
+
+  // Content.seal(node, policy, sealPublicKeyHex, plaintext, options?) →
+  // Buffer container. Seal-side pre-gates name every shape BEFORE the C
+  // call: the policy bytes (the C cap refuses a policy it would truncate;
+  // 1..CRABS_MAX_POLICY_EXPR-1 bytes), the 1184-byte ML-KEM seal public
+  // key, and the INT_MAX EVP gate on the plaintext.
+  static Napi::Value Seal(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Content.seal";
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    if (info.Length() < 4 || !info[0].IsObject() || !info[1].IsString() ||
+        !info[2].IsString())
+      throw Napi::TypeError::New(env,
+          "Expected (node, policy, sealPublicKeyHex, plaintext, options?)");
+    if (!info[3].IsBuffer()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": plaintext must be a Buffer");
+    }
+    auto* node = UnwrapChecked<Node>(env, info[0], inst->node_ctor,
+                                     "a Node (the sealing machine)");
+    std::string policy =
+        info[1].As<Napi::String>().Utf8Value();   // UTF-8 bytes are the wire count
+    if (policy.empty() || policy.size() >= CRABS_MAX_POLICY_EXPR) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": policy must be a non-empty string of at most " +
+          std::to_string(CRABS_MAX_POLICY_EXPR - 1) + " bytes");
+    }
+    std::string seal_pk_hex = require_js_string(info[2], ctx, "sealPublicKeyHex");
+    std::vector<uint8_t> seal_pk =
+        hex_decode_exact(seal_pk_hex, CRABS_MLKEM768_PK_SIZE);
+    if (seal_pk.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": sealPublicKeyHex must be 2368 hex characters (1184-byte ML-KEM-768 seal public key)");
+    }
+    auto plaintext = info[3].As<Napi::Buffer<uint8_t>>();
+    if (plaintext.Length() > static_cast<size_t>(INT_MAX)) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": plaintext must be at most 2^31 - 1 bytes");
+    }
+
+    Napi::Object options = info.Length() >= 5 && info[4].IsObject()
+        ? info[4].As<Napi::Object>() : Napi::Object::New(env);
+    crypto_config_t option_config;
+    const crypto_config_t* config = KeyEnvelope::ResolveMachineConfig(
+        env, node->machine(), ctx, options, &option_config);
+    if (node->machine()->base_state.abe_mk == nullptr) {
+      throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, ctx);
+    }
+
+    // The container length is not knowable before sealing (the CP-ABE part
+    // framing is policy-dependent), so stage a generous scratch and re-seal
+    // on the capacity refusal: every invalid_param crypto_content_seal can
+    // produce past the gates above is capacity, so the grow loop cannot
+    // mask a real shape refusal.
+    crabs_error_e rc = CRABS_ERR_INVALID_PARAM;
+    std::vector<uint8_t> container;
+    size_t scratch_cap =
+        static_cast<size_t>(plaintext.Length()) + policy.size() + 8192;
+    for (int grow_attempt = 0; grow_attempt < 3; grow_attempt++) {
+      std::vector<uint8_t> scratch(scratch_cap);
+      size_t written = scratch_cap;
+      rc = crypto_content_seal(
+          config, (const abe_master_key_t*)node->machine()->base_state.abe_mk,
+          policy.c_str(), seal_pk.data(), plaintext.Data(),
+          static_cast<size_t>(plaintext.Length()), scratch.data(), &written);
+      if (rc == CRABS_SUCCESS) {
+        container.assign(scratch.data(), scratch.data() + written);
+        break;
+      }
+      if (rc != CRABS_ERR_INVALID_PARAM) break;   // verbatim refusal
+      scratch_cap *= 4;
+    }
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return Napi::Buffer<uint8_t>::Copy(env, container.data(), container.size());
+  }
+
+  // Content.open(config, readerKey, container, options?) → Buffer — the
+  // plaintext. config — the REQUIRED packed 15-byte image (open carries no
+  // machine; its content accept mask gates BEFORE the container is
+  // touched). readerKey — a live AbeKey (the reader's CP-ABE key). Options
+  // carry the reader's ML-KEM-768 seal secret (the PQ half): a MISSING one
+  // refuses with the SAME unauthorized a wrong key produces — no oracle.
+  // Error codes surface VERBATIM.
+  static Napi::Value Open(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Content.open";
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    if (info.Length() < 3 || !info[0].IsBuffer() || !info[2].IsBuffer())
+      throw Napi::TypeError::New(env,
+          "Expected (config, readerKey, container, options?)");
+    crypto_config_t config;
+    if (info[0].As<Napi::Buffer<uint8_t>>().Length() !=
+        CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image");
+    }
+    _crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(), &config);
+    if (!info[1].IsObject() ||
+        !info[1].As<Napi::Object>().InstanceOf(inst->abe_key_ctor.Value())) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": readerKey must be a live AbeKey (from abeKeygen)");
+    }
+    AbeKey* reader_key = AbeKey::Unwrap(info[1].As<Napi::Object>());
+    if (reader_key == nullptr || reader_key->raw() == nullptr) {
+      throw Napi::Error::New(env,
+          std::string(ctx) + ": a destroyed reader key refuses");
+    }
+    auto container = info[2].As<Napi::Buffer<uint8_t>>();
+    if (container.Length() == 0) {
+      throw Napi::RangeError::New(env,
+          std::string(ctx) + ": empty container refuses");
+    }
+    // The missing/wrong-shaped seal secret degrades to NULL — the C seam's
+    // no-oracle unauthorized BEFORE the container is parsed.
+    const uint8_t* seal_sk = nullptr;
+    std::vector<uint8_t> seal_sk_bytes;
+    SecretBytesGuard seal_sk_guard{&seal_sk_bytes, nullptr};
+    if (info.Length() >= 4 && info[3].IsObject()) {
+      Napi::Object options = info[3].As<Napi::Object>();
+      if (options.Has("sealSecretKeyHex") &&
+          !options.Get("sealSecretKeyHex").IsNull() &&
+          !options.Get("sealSecretKeyHex").IsUndefined()) {
+        std::string seal_sk_hex = require_js_string(
+            options.Get("sealSecretKeyHex"), ctx, "sealSecretKeyHex");
+        seal_sk_bytes = hex_decode_exact(seal_sk_hex, CRABS_MLKEM768_SK_SIZE);
+        // The hex copy of the seal secret never outlives this block.
+        if (!seal_sk_hex.empty()) OPENSSL_cleanse(&seal_sk_hex[0], seal_sk_hex.size());
+        if (seal_sk_bytes.empty()) {
+          throw Napi::TypeError::New(env,
+              std::string(ctx) +
+              ": sealSecretKeyHex must be 4800 hex characters (2400-byte ML-KEM-768 seal secret key)");
+        }
+        seal_sk = seal_sk_bytes.data();
+      }
+    }
+    // The payload plaintext is sealed INSIDE the container, so the
+    // container length is always a sufficient output cap; the guard
+    // cleanses the staging on every exit (plaintext on success, refuse-void
+    // bytes on every failure path).
+    std::vector<uint8_t> plain(container.Length(), 0);
+    SecretBytesGuard plain_guard{&plain, nullptr};
+    size_t plain_len = 0;
+    crabs_error_e rc = crypto_content_open(
+        &config, reader_key->raw(), seal_sk, container.Data(),
+        container.Length(), plain.data(), plain.size(), &plain_len);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return Napi::Buffer<uint8_t>::Copy(env, plain.data(), plain_len);
+  }
+};
+
+// ============================================================
+// C change-hook trampoline
+
 // C change-hook trampoline: forward-declared before Node so the constructor
 // can register it; defined here so it can reach Node::EmitChange.
 static void _node_change_hook_thunk(state_t* state,
@@ -7478,6 +7673,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   Operation::Init(env, exports);
   Node::Init(env, exports);
   KeyEnvelope::Init(env, exports);
+  Content::Init(env, exports);
 
   // Enum constant tables, mirroring the wasm bindings' tables — the same
   // naming blueprint fields take in wire form.

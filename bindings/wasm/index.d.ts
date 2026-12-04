@@ -197,6 +197,53 @@ export namespace KeyEnvelope {
   }>;
 }
 
+/**
+ * The dual-split at-rest/transit content envelope (crypto_content_seal/
+ * open, container wire v1 'CCS1'): seal wraps a fresh content key
+ * (HKDF-split CEK — the halves are useless alone) under an ABE policy (the
+ * WHO layer, via the machine's own authority — the same abe_mk
+ * encrypt/abeKeygen mint from) PLUS an ML-KEM-768 encapsulation of the
+ * reader's seal key (the PQ backstop that survives a pairing break); open
+ * needs BOTH halves — a reader key (a live AbeKey) AND the matching
+ * ML-KEM-768 seal secret. Config conventions mirror KeyEnvelope: seal's
+ * config is an OPTION (packed 15-byte image, else the machine's live
+ * config); open has no machine, so its packed config is REQUIRED. The
+ * container bytes are opaque beyond open.
+ *
+ * Failure surfacing (the C seam contract): codes surface VERBATIM —
+ * 'alg_disabled' for a config/mask refusal (a classic-only WRITE config
+ * refuses seal too; an accept mask without the dual-split bit refuses
+ * open), 'unauthorized' for the no-oracle refusals (a missing seal secret
+ * refuses BEFORE the container is parsed — indistinguishable from a
+ * non-qualifying key or tampered bytes), and 'invalid_param' for
+ * malformed/truncated containers.
+ */
+export namespace Content {
+  /**
+   * Seal `plaintext` (string = UTF-8, or a byte view) under `policy` for
+   * the reader whose ML-KEM-768 seal key is `sealPublicKeyHex` (2368 hex /
+   * 1184 bytes, from KeyEnvelope.generateMlkem768Keypair). options.config —
+   * the packed 15-byte crypto config image; DEFAULT the machine's CURRENT
+   * config. Its contentWrite gate applies: a config whose content_write is
+   * not the dual-split alg refuses with 'alg_disabled'.
+   */
+  function seal(node: Node, policy: string, sealPublicKeyHex: string,
+                plaintext: string | ArrayBufferView,
+                options?: { config?: Uint8Array }): Promise<Uint8Array>;
+  /**
+   * Open a container: config — the packed 15-byte image (REQUIRED; its
+   * content accept mask gates BEFORE the container is touched), readerKey —
+   * a live AbeKey (Node.abeKeygen), container — the bytes seal() produced.
+   * options.sealSecretKeyHex — the ML-KEM-768 seal secret (4800 hex / 2400
+   * bytes) owning the seal key the container was sealed to. A MISSING or
+   * wrong-shaped one refuses with the SAME 'unauthorized' a wrong key
+   * produces (no oracle). Returns the plaintext.
+   */
+  function open(config: Uint8Array, readerKey: AbeKey,
+                container: Uint8Array,
+                options?: { sealSecretKeyHex?: string }): Promise<Uint8Array>;
+}
+
 
 /**
  * A machine-derived CP-ABE reader key (gap-fill A11 + parity-fill P4):
