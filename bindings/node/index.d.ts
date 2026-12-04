@@ -372,6 +372,45 @@ export interface NodeOptions {
   skew?: { maxSkewMs?: number; replayPolicy?: 'reject' | 'clamp';
            maxReplayAgeMs?: number;
            strategy?: 'naive' | 'bounded' | 'quorum' | 'strict' | 'trusted'; };
+  /** Process-local crypto selection, applied via the config setter after
+   *  create (see CryptoConfigOption). PROCESS-LOCAL — re-apply after
+   *  Node.deserialize: the loaded state always re-seeds the default. */
+  crypto?: CryptoConfigOption;
+}
+
+/**
+ * Process-local crypto selection (crypto_config_t, src/Crypto/crypto_config.h)
+ * applied through the machine's config setter AFTER create. PROCESS-LOCAL:
+ * never serialized anywhere — after Node.deserialize the config is the C
+ * default again and the host must re-apply its selection.
+ * Omitted fields keep the current value (defaults seed
+ * crypto_config_default()); the sig write scheme follows the identity —
+ * the C setter re-pins sigWrite to the installed identity's scheme for any
+ * machine that holds a node key, so a sigWrite pin only sticks on a keyless
+ * machine.
+ */
+export interface CryptoConfigOption {
+  /** What NEW key envelopes use: 'ecies-secp256k1-v3' | 'ecies-p384' |
+   *  'hybrid-mlkem' (crabs_envelope_alg_e ids 0|1|2). */
+  envelopeWrite?: 'ecies-secp256k1-v3' | 'ecies-p384' | 'hybrid-mlkem';
+  /** u32 accept mask (crabs_envelope_accept_bit_e): bit 0 = v3-secp256k1,
+   *  bit 1 = v4-secp256k1, bit 2 = p384, bit 3 = hybrid-mlkem. Reads of a
+   *  cleared envelope format refuse. */
+  envelopeAcceptMask?: number;
+  /** What NEW content writes use: 'abe-only' | 'dual-split-sealed'
+   *  (crabs_content_alg_e ids 0|1). */
+  contentWrite?: 'abe-only' | 'dual-split-sealed';
+  /** u32 accept mask (crabs_content_accept_bit_e): bit 0 = ABE-only,
+   *  bit 1 = dual-split-sealed. */
+  contentAcceptMask?: number;
+  /** Scheme name for NEW sig material: 'ecdsa-secp256k1' | 'ecdsa-p384' |
+   *  'mldsa65' (wire ids 0x01 | 0x0E | 0x09, signature_scheme_e). */
+  sigWrite?: 'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65';
+  /** u32 accept mask (crabs_sig_accept_bit_e): bit 0 = secp256k1,
+   *  bit 1 = p384, bit 2 = mldsa65. Ops signed with a REFUSED scheme fail
+   *  authorization with the same 'unauthorized' a bad signature produces
+   *  (no scheme-enumeration oracle). */
+  sigAcceptMask?: number;
 }
 
 export interface TimeSourceOptions {
@@ -467,6 +506,26 @@ export interface Node {
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;
   getUser(userId: string): UserInfo | undefined;
   getNodeKey(): NodeKey;
+  /**
+   * Packed crypto_config_t readback — 15-byte Buffer, LITTLE-ENDIAN masks
+   * (byte-exact layout of _crypto_config_pack, crabs_node.cc / the C
+   * wasm_helpers.c layout comment):
+   *   [0] u8 envelope_write, [1..4] u32le envelope_accept_mask,
+   *   [5] u8 content_write,  [6..9] u32le content_accept_mask,
+   *   [10] u8 sig_write_scheme, [11..14] u32le sig_accept_mask.
+   * PROCESS-LOCAL: never serialized — after Node.deserialize this returns
+   * the C default (crypto_config_default()) and the host must re-apply its
+   * selection via setCryptoConfig or the create-time { crypto } option.
+   */
+  getCryptoConfig(): Buffer;
+  /**
+   * Replace the crypto config with a packed 15-byte Buffer (exactly the
+   * layout getCryptoConfig returns — WHOLESALE, not merged).
+   * Once the machine holds an installed node identity, the C setter
+   * re-pins sig_write_scheme (field [10]) to that identity's scheme —
+   * config may not demand a scheme the key cannot wield.
+   */
+  setCryptoConfig(packed: Buffer): void;
 
   // Data items
   addCounter(name: string): void;

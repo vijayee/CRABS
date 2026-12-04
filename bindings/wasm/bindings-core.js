@@ -467,6 +467,158 @@ function parseSkewOptions(options) {
   return skew;
 }
 
+// ============================================================
+// Crypto config (process-local selection surface, phase-3a parity)
+// ============================================================
+//
+// { envelopeWrite, envelopeAcceptMask, contentWrite, contentAcceptMask,
+//   sigWrite, sigAcceptMask } — applied through the machine's config setter
+// AFTER create (state_set_crypto_config, src/CRABS/data_model.h). Process
+// LOCAL: never serialized, so a reload re-seeds the C default and the host
+// must re-apply the option after Node.deserialize.
+//
+// Accept masks are u32 with these bit positions (real enums,
+// src/Crypto/crypto_config.h):
+//   sigAcceptMask     — bit 0 secp256k1, bit 1 p384, bit 2 mldsa65
+//                       (crabs_sig_accept_bit_e);
+//   envelopeAcceptMask — bit 0 v3-secp256k1, bit 1 v4-secp256k1, bit 2
+//                       p384, bit 3 hybrid-mlkem (crabs_envelope_accept_bit_e);
+//   contentAcceptMask — bit 0 ABE-only, bit 1 dual-split-sealed
+//                       (crabs_content_accept_bit_e).
+//
+// Packed getter/setter image (getCryptoConfig/setCryptoConfig): 15 bytes,
+// LITTLE-ENDIAN masks, byte-exact mirror of the C helpers' layout comment
+// (src/Util/wasm_helpers.c crabs_wasm_get_crypto_config):
+//   [0] u8 envelope_write, [1..4] u32le envelope_accept_mask,
+//   [5] u8 content_write,  [6..9] u32le content_accept_mask,
+//   [10] u8 sig_write_scheme, [11..14] u32le sig_accept_mask.
+const CRYPTO_PACKED_SIZE = 15;
+
+// Scheme names — the registry naming this phase uses everywhere (id values
+// are signature_scheme_e, src/Crypto/sig_scheme.h).
+const CRYPTO_SCHEME_IDS = Object.assign(Object.create(null), {
+  'ecdsa-secp256k1': 0x01,  // ECDSA_SECP256K1
+  'ecdsa-p384': 0x0E,       // ECDSA_P384
+  'mldsa65': 0x09,          // DILITHIUM_3 (ML-DSA-65)
+});
+
+// Write-alg words (crabs_envelope_alg_e / crabs_content_alg_e ids).
+const CRYPTO_ENVELOPE_WRITE_IDS = Object.assign(Object.create(null), {
+  'ecies-secp256k1-v3': 0, 'ecies-p384': 1, 'hybrid-mlkem': 2,
+});
+const CRYPTO_CONTENT_WRITE_IDS = Object.assign(Object.create(null), {
+  'abe-only': 0, 'dual-split-sealed': 1,
+});
+
+// Safe u32 guard for accept masks: masks ride the packed image as unsigned
+// 32-bit words, so a negative or fractional input would silently wrap in the
+// C unpack instead of being refused.
+function cryptoAcceptMaskU32(value, ctx, field) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0xFFFFFFFF) {
+    throw new TypeError(`${ctx}.${field} must be a non-negative integer < 2^32`);
+  }
+  return value;
+}
+
+// Validate + normalize the `crypto` create option into a PARTIAL packed
+// override ({ envelopeWrite?, envelopeAcceptMask?, contentWrite?,
+// contentAcceptMask?, sigWrite? } as raw C values). Returns null when the
+// option is absent/falsy — create stays byte-identical to today's.
+function parseCryptoConfigOption(options, ctx) {
+  if (!options || !options.crypto) return null;
+  const cryptoInput = options.crypto;
+  if (typeof cryptoInput !== 'object') {
+    throw new TypeError(`${ctx} must be an options object`);
+  }
+  const crypto = {};
+  if (cryptoInput.envelopeWrite !== undefined) {
+    const value = cryptoInput.envelopeWrite;
+    if (typeof value === 'string' && Object.hasOwn(CRYPTO_ENVELOPE_WRITE_IDS, value)) {
+      crypto.envelopeWrite = CRYPTO_ENVELOPE_WRITE_IDS[value];
+    } else if (Number.isSafeInteger(value) && value >= 0 && value <= 2) {
+      crypto.envelopeWrite = value;
+    } else {
+      throw new TypeError(
+          `${ctx}.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)`);
+    }
+  }
+  if (cryptoInput.envelopeAcceptMask !== undefined) {
+    crypto.envelopeAcceptMask =
+        cryptoAcceptMaskU32(cryptoInput.envelopeAcceptMask, ctx, 'envelopeAcceptMask');
+  }
+  if (cryptoInput.contentWrite !== undefined) {
+    const value = cryptoInput.contentWrite;
+    if (typeof value === 'string' && Object.hasOwn(CRYPTO_CONTENT_WRITE_IDS, value)) {
+      crypto.contentWrite = CRYPTO_CONTENT_WRITE_IDS[value];
+    } else if (Number.isSafeInteger(value) && value >= 0 && value <= 1) {
+      crypto.contentWrite = value;
+    } else {
+      throw new TypeError(
+          `${ctx}.contentWrite must be one of 'abe-only'|'dual-split-sealed' (or the enum id 0|1)`);
+    }
+  }
+  if (cryptoInput.contentAcceptMask !== undefined) {
+    crypto.contentAcceptMask =
+        cryptoAcceptMaskU32(cryptoInput.contentAcceptMask, ctx, 'contentAcceptMask');
+  }
+  if (cryptoInput.sigWrite !== undefined) {
+    // Strict names: sigWrite is a scheme-selection promise, not a raw-id
+    // passthrough — a mistyped id (e.g. 9 for mldsa65) must refuse here.
+    if (typeof cryptoInput.sigWrite !== 'string' ||
+        !Object.hasOwn(CRYPTO_SCHEME_IDS, cryptoInput.sigWrite)) {
+      throw new TypeError(
+          `${ctx}.sigWrite must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'`);
+    }
+    crypto.sigWrite = CRYPTO_SCHEME_IDS[cryptoInput.sigWrite];
+  }
+  if (cryptoInput.sigAcceptMask !== undefined) {
+    crypto.sigAcceptMask =
+        cryptoAcceptMaskU32(cryptoInput.sigAcceptMask, ctx, 'sigAcceptMask');
+  }
+  return crypto;
+}
+
+// Merge a parsed override over the machine's CURRENT packed config and write
+// it back (setCryptoConfig). Unspecified fields keep their current value, so
+// a partial option never blanks the un-touched masks. NOTE: once the machine
+// holds an installed node identity, the C setter re-pins sig_write_scheme to
+// that identity's scheme — the identity may wield a scheme, an operator pin
+// may not (data_model.c state_set_crypto_config).
+function applyCryptoConfigOverride(M, amPtr, crypto, ctx) {
+  const currentPtr = M._malloc(CRYPTO_PACKED_SIZE);
+  let rc = M._crabs_wasm_get_crypto_config(amPtr, currentPtr, CRYPTO_PACKED_SIZE);
+  if (rc !== 0) {
+    M._free(currentPtr);
+    throw crabsError(rc, ctx);
+  }
+  const packed = M.HEAPU8.slice(currentPtr, currentPtr + CRYPTO_PACKED_SIZE);
+  M._free(currentPtr);
+  const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+  if (crypto.envelopeWrite !== undefined) {
+    packed[0] = crypto.envelopeWrite;
+  }
+  if (crypto.envelopeAcceptMask !== undefined) {
+    view.setUint32(1, crypto.envelopeAcceptMask, true);
+  }
+  if (crypto.contentWrite !== undefined) {
+    packed[5] = crypto.contentWrite;
+  }
+  if (crypto.contentAcceptMask !== undefined) {
+    view.setUint32(6, crypto.contentAcceptMask, true);
+  }
+  if (crypto.sigWrite !== undefined) {
+    packed[10] = crypto.sigWrite;
+  }
+  if (crypto.sigAcceptMask !== undefined) {
+    view.setUint32(11, crypto.sigAcceptMask, true);
+  }
+  const packedPtr = M._malloc(CRYPTO_PACKED_SIZE);
+  M.HEAPU8.set(packed, packedPtr);
+  rc = M._crabs_wasm_set_crypto_config(amPtr, packedPtr, CRYPTO_PACKED_SIZE);
+  M._free(packedPtr);
+  wrapRc(rc, ctx);
+}
+
 // Protocol states (protocol_state_e, src/CRABS/data_model.h:58-65) as the
 // JS words the recipes use; the executor consumes the numbers 0..4 in the
 // op's per-resource required_state / next_state arrays.
@@ -1174,6 +1326,10 @@ class Node {
     // today's. Validate options BEFORE staging the admin id: a rejected
     // create must not leak the writeString allocation into the module heap.
     const skew = parseSkewOptions(options);
+    // Crypto config (phase-3a parity): validated BEFORE staging the admin id
+    // so a rejected create leaks no writeString/option allocation. Applied
+    // through the config SETTER after create: process-local, never restored.
+    const cryptoOverride = parseCryptoConfigOption(options, 'Node.create: crypto');
     const adminPtr = writeString(M, adminId);
     // max_skew_ms and replay_max_age_ms cross the wasm ABI as i64 → a BigInt
     // is REQUIRED at the call site (a Number throws `Cannot convert N to a
@@ -1187,7 +1343,56 @@ class Node {
     // The bootstrap admin id becomes the node's HLC identity: signing stamps
     // op->node_id from it, and devtools events are attributed per node by it.
     node.adminId = adminId;
+    if (cryptoOverride) {
+      applyCryptoConfigOverride(M, amPtr, cryptoOverride, 'Node.create: crypto');
+    }
     return node;
+  }
+
+  // --- Crypto config (phase-3a parity) ---
+
+  // Packed crypto_config_t readback: 15 bytes little-endian (layout documented
+  // at the C export crabs_wasm_get_crypto_config / module top). PROCESS-LOCAL:
+  // the config is never serialized, so after Node.deserialize this returns
+  // the C default and the host must re-apply its selection.
+  getCryptoConfig() {
+    const M = this._M;
+    const outPtr = M._malloc(CRYPTO_PACKED_SIZE);
+    const rc = M._crabs_wasm_get_crypto_config(this._am, outPtr, CRYPTO_PACKED_SIZE);
+    if (rc !== 0) {
+      M._free(outPtr);
+      throw crabsError(rc, 'getCryptoConfig');
+    }
+    const packed = M.HEAPU8.slice(outPtr, outPtr + CRYPTO_PACKED_SIZE);
+    M._free(outPtr);
+    return packed;
+  }
+
+  // Packed crypto_config_t write (15-byte image, same layout as the getter —
+  // the whole config is replaced, not merged). Once the machine holds an
+  // installed node identity the C setter re-pins sig_write_scheme to that
+  // identity's scheme (data_model.c): a config may not demand a scheme the
+  // node key cannot wield.
+  setCryptoConfig(packed) {
+    if (!(packed instanceof Uint8Array) || packed.length !== CRYPTO_PACKED_SIZE) {
+      throw new TypeError(
+          `setCryptoConfig: packed crypto config must be exactly ${CRYPTO_PACKED_SIZE} bytes`);
+    }
+    const M = this._M;
+    const packedPtr = M._malloc(CRYPTO_PACKED_SIZE);
+    M.HEAPU8.set(packed, packedPtr);
+    const rc = M._crabs_wasm_set_crypto_config(this._am, packedPtr, CRYPTO_PACKED_SIZE);
+    M._free(packedPtr);
+    wrapRc(rc, 'setCryptoConfig');
+  }
+
+  // Apply a `{ envelopeWrite?, ... sigAcceptMask? }` override over the
+  // CURRENT config (the create-time shape; setCryptoConfig replaces wholesale).
+  _applyCryptoOption(option, ctx) {
+    const crypto = parseCryptoConfigOption({ crypto: option }, ctx);
+    if (crypto) {
+      applyCryptoConfigOverride(this._M, this._am, crypto, ctx);
+    }
   }
 
   getNodeKey() {

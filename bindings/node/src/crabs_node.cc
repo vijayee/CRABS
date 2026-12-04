@@ -246,6 +246,77 @@ static std::string require_js_string(const Napi::Value& value,
 // node mirror of CRABS_WASM_HANDLER_SET_PAGE_CAP (wasm_helpers.c:3083).
 static const uint32_t CRABS_NODE_SET_PAGE_CAP = 256u;
 
+// ============================================================
+// Crypto config (process-local selection surface, phase-3a parity)
+// ============================================================
+//
+// state_t.crypto_config is what a machine WRITES and ACCEPTS on reads
+// (crypto_config.h). Runtime-only: never serialized, so a reload re-seeds
+// crypto_config_default() and the host must re-apply its selection.
+//
+// Packed image shared with the wasm binding (bindings-core.js) and the C
+// exports' layout comment (src/Util/wasm_helpers.c
+// crabs_wasm_get_crypto_config): 15 bytes, LITTLE-ENDIAN masks, written
+// field-by-field (never a struct memcpy — enum width/padding is an ABI
+// detail the packed form must not depend on):
+//   [ 0]      u8    envelope_write       (crabs_envelope_alg_e)
+//   [ 1.. 4]  u32le envelope_accept_mask
+//   [ 5]      u8    content_write        (crabs_content_alg_e)
+//   [ 6.. 9]  u32le content_accept_mask
+//   [10]      u8    sig_write_scheme     (signature_scheme_e, low byte)
+//   [11..14]  u32le sig_accept_mask
+static const size_t CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE = 15;
+
+static void _crypto_config_pack(const crypto_config_t* config, uint8_t* out) {
+  out[0] = (uint8_t)config->envelope_write;
+  out[1] = (uint8_t)(config->envelope_accept_mask & 0xFFu);
+  out[2] = (uint8_t)((config->envelope_accept_mask >> 8) & 0xFFu);
+  out[3] = (uint8_t)((config->envelope_accept_mask >> 16) & 0xFFu);
+  out[4] = (uint8_t)((config->envelope_accept_mask >> 24) & 0xFFu);
+  out[5] = (uint8_t)config->content_write;
+  out[6] = (uint8_t)(config->content_accept_mask & 0xFFu);
+  out[7] = (uint8_t)((config->content_accept_mask >> 8) & 0xFFu);
+  out[8] = (uint8_t)((config->content_accept_mask >> 16) & 0xFFu);
+  out[9] = (uint8_t)((config->content_accept_mask >> 24) & 0xFFu);
+  out[10] = (uint8_t)config->sig_write_scheme;
+  out[11] = (uint8_t)(config->sig_accept_mask & 0xFFu);
+  out[12] = (uint8_t)((config->sig_accept_mask >> 8) & 0xFFu);
+  out[13] = (uint8_t)((config->sig_accept_mask >> 16) & 0xFFu);
+  out[14] = (uint8_t)((config->sig_accept_mask >> 24) & 0xFFu);
+}
+
+static void _crypto_config_unpack(const uint8_t* packed, crypto_config_t* out_config) {
+  out_config->envelope_write = (crabs_envelope_alg_e)packed[0];
+  out_config->envelope_accept_mask =
+      (uint32_t)packed[1] | ((uint32_t)packed[2] << 8) |
+      ((uint32_t)packed[3] << 16) | ((uint32_t)packed[4] << 24);
+  out_config->content_write = (crabs_content_alg_e)packed[5];
+  out_config->content_accept_mask =
+      (uint32_t)packed[6] | ((uint32_t)packed[7] << 8) |
+      ((uint32_t)packed[8] << 16) | ((uint32_t)packed[9] << 24);
+  out_config->sig_write_scheme = (signature_scheme_e)packed[10];
+  out_config->sig_accept_mask =
+      (uint32_t)packed[11] | ((uint32_t)packed[12] << 8) |
+      ((uint32_t)packed[13] << 16) | ((uint32_t)packed[14] << 24);
+}
+
+// Safe non-negative u32 for accept masks — masks ride the packed image as
+// unsigned 32-bit words; fractional or negative doubles would truncate/wrap
+// in the unpack instead of refusing (the skew option gate's rule, mirrored).
+static uint32_t require_crypto_mask_u32(Napi::Env env, const Napi::Value& value,
+                                        const char* ctx, const char* field) {
+  if (!value.IsNumber()) {
+    throw Napi::TypeError::New(env,
+        std::string(ctx) + field + " must be a non-negative integer < 2^32");
+  }
+  double mask = value.As<Napi::Number>().DoubleValue();
+  if (!(mask >= 0) || mask > 4294967295.0 || mask != std::floor(mask)) {
+    throw Napi::TypeError::New(env,
+        std::string(ctx) + field + " must be a non-negative integer < 2^32");
+  }
+  return (uint32_t)mask;
+}
+
 // Byte-wise strcmp ordering for the pagination sort (stable across
 // replicas — mirrors _handler_cstr_cmp in wasm_helpers.c).
 static bool _crabs_node_cstr_less(const char* left, const char* right) {
@@ -1537,6 +1608,8 @@ public:
       InstanceMethod("activateUser", &Node::ActivateUser),
       InstanceMethod("getUser", &Node::GetUser),
       InstanceMethod("getNodeKey", &Node::GetNodeKey),
+      InstanceMethod("getCryptoConfig", &Node::GetCryptoConfig),
+      InstanceMethod("setCryptoConfig", &Node::SetCryptoConfig),
       InstanceMethod("addCounter", &Node::AddCounter),
       InstanceMethod("defineItem", &Node::DefineItem),
       InstanceMethod("itemChainHead", &Node::ItemChainHead),
@@ -1705,6 +1778,15 @@ public:
     crabs_hlc_replay_policy_e replay_policy = CRABS_HLC_REPLAY_REJECT;
     // Default bounded — byte-compatible with the pre-parity hardcoded config.
     crabs_hlc_strategy_e skew_strategy_enum = HLC_STRATEGY_BOUNDED;
+    // Crypto config (phase-3a parity): process-local selection applied
+    // through the config setter AFTER create. Parsed in the same pass as the
+    // skew options (a rejected option must not mint a machine); seeded from
+    // the C default so unspecified fields keep the default instead of zero —
+    // state_set_crypto_config replaces the config WHOLESALE. The C setter
+    // still re-pins sigWrite from the installed identity (state_set_node_key
+    // runs below), so the identity-write-scheme contract holds regardless.
+    bool crypto_option_present = false;
+    crypto_config_t crypto_option_config = crypto_config_default();
     if (info.Length() > 1 && info[1].IsObject()) {
       Napi::Object opts = info[1].As<Napi::Object>();
       if (opts.Has("ordering")) {
@@ -1792,6 +1874,108 @@ public:
           }
         }
       }
+      // Crypto config option ({ envelopeWrite?, envelopeAcceptMask?,
+      // contentWrite?, contentAcceptMask?, sigWrite?, sigAcceptMask? } — the
+      // wasm parseCryptoConfigOption whitelist). ACCEPT MASKS ride the
+      // packed image as unsigned 32-bit words with these bit positions
+      // (crabs_envelope_accept_bit_e / crabs_content_accept_bit_e /
+      // crabs_sig_accept_bit_e): sig 0=secp256k1 1=p384 2=mldsa65;
+      // envelope 0=v3-secp256k1 1=v4-secp256k1 2=p384 3=hybrid-mlkem;
+      // content 0=ABE-only 1=dual-split-sealed.
+      if (opts.Has("crypto")) {
+        Napi::Value crypto_option = opts.Get("crypto");
+        if (!crypto_option.ToBoolean().Value()) {
+          // Falsy = no crypto option (wasm parity: only a truthy non-object
+          // value refuses).
+        } else if (!crypto_option.IsObject()) {
+          throw Napi::TypeError::New(env, "Node: crypto must be an options object");
+        } else {
+          Napi::Object crypto = crypto_option.As<Napi::Object>();
+          crypto_option_present = true;
+          if (crypto.Has("envelopeWrite")) {
+            Napi::Value envelope_write = crypto.Get("envelopeWrite");
+            if (envelope_write.IsString()) {
+              std::string word = envelope_write.As<Napi::String>().Utf8Value();
+              if (word == "ecies-secp256k1-v3") {
+                crypto_option_config.envelope_write =
+                    CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3;
+              } else if (word == "ecies-p384") {
+                crypto_option_config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+              } else if (word == "hybrid-mlkem") {
+                crypto_option_config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+              } else {
+                throw Napi::TypeError::New(env,
+                    "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)");
+              }
+            } else if (envelope_write.IsNumber()) {
+              double alg = envelope_write.As<Napi::Number>().DoubleValue();
+              if (alg != std::floor(alg) || alg < 0 || alg > 2) {
+                throw Napi::TypeError::New(env,
+                    "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)");
+              }
+              crypto_option_config.envelope_write = (crabs_envelope_alg_e)(int)alg;
+            } else {
+              throw Napi::TypeError::New(env,
+                  "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)");
+            }
+          }
+          if (crypto.Has("envelopeAcceptMask")) {
+            crypto_option_config.envelope_accept_mask =
+                require_crypto_mask_u32(env, crypto.Get("envelopeAcceptMask"),
+                                        "Node: crypto.", "envelopeAcceptMask");
+          }
+          if (crypto.Has("contentWrite")) {
+            Napi::Value content_write = crypto.Get("contentWrite");
+            if (content_write.IsString()) {
+              std::string word = content_write.As<Napi::String>().Utf8Value();
+              if (word == "abe-only") {
+                crypto_option_config.content_write = CRABS_CONTENT_ALG_ABE_ONLY;
+              } else if (word == "dual-split-sealed") {
+                crypto_option_config.content_write = CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED;
+              } else {
+                throw Napi::TypeError::New(env,
+                    "Node: crypto.contentWrite must be one of 'abe-only'|'dual-split-sealed' (or the enum id 0|1)");
+              }
+            } else if (content_write.IsNumber()) {
+              double alg = content_write.As<Napi::Number>().DoubleValue();
+              if (alg != std::floor(alg) || alg < 0 || alg > 1) {
+                throw Napi::TypeError::New(env,
+                    "Node: crypto.contentWrite must be one of 'abe-only'|'dual-split-sealed' (or the enum id 0|1)");
+              }
+              crypto_option_config.content_write = (crabs_content_alg_e)(int)alg;
+            } else {
+              throw Napi::TypeError::New(env,
+                  "Node: crypto.contentWrite must be one of 'abe-only'|'dual-split-sealed' (or the enum id 0|1)");
+            }
+          }
+          if (crypto.Has("contentAcceptMask")) {
+            crypto_option_config.content_accept_mask =
+                require_crypto_mask_u32(env, crypto.Get("contentAcceptMask"),
+                                        "Node: crypto.", "contentAcceptMask");
+          }
+          if (crypto.Has("sigWrite")) {
+            // Strict scheme NAMES (the phase-3a registry naming; wire ids
+            // signature_scheme_e): a mistyped raw id must refuse, not alias.
+            std::string scheme = require_js_string(crypto.Get("sigWrite"),
+                                                   "Node", "crypto.sigWrite");
+            if (scheme == "ecdsa-secp256k1") {
+              crypto_option_config.sig_write_scheme = ECDSA_SECP256K1;
+            } else if (scheme == "ecdsa-p384") {
+              crypto_option_config.sig_write_scheme = ECDSA_P384;
+            } else if (scheme == "mldsa65") {
+              crypto_option_config.sig_write_scheme = DILITHIUM_3;
+            } else {
+              throw Napi::TypeError::New(env,
+                  "Node: crypto.sigWrite must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
+            }
+          }
+          if (crypto.Has("sigAcceptMask")) {
+            crypto_option_config.sig_accept_mask =
+                require_crypto_mask_u32(env, crypto.Get("sigAcceptMask"),
+                                        "Node: crypto.", "sigAcceptMask");
+          }
+        }
+      }
     }
 
     // Generate node keypair
@@ -1808,6 +1992,15 @@ public:
 
     // Set node key on state
     state_set_node_key(&am_->base_state, node_key_->private_key, node_key_->public_key);
+
+    // Apply the parsed crypto-config option AFTER create (phase-3a parity
+    // with the wasm binding's applyCryptoConfigOverride): process-local —
+    // never serialized, so a reload re-seeds crypto_config_default() and the
+    // host must re-apply its selection. The setter re-pins sig_write_scheme
+    // to the just-installed identity's scheme when node_key_valid.
+    if (crypto_option_present) {
+      state_set_crypto_config(&am_->base_state, &crypto_option_config);
+    }
 
     // Configure ordering
     if (use_hlc) {
@@ -2369,6 +2562,44 @@ private:
     obj.Set("publicKeyHex", Napi::String::New(info.Env(), hex_encode(node_key_->public_key, 33)));
     obj.Set("privateKeyHex", Napi::String::New(info.Env(), hex_encode(node_key_->private_key, 32)));
     return obj;
+  }
+
+  // --- Crypto config (phase-3a parity) ---
+
+  // Packed crypto_config_t readback: 15-byte Buffer, LITTLE-ENDIAN masks
+  // (layout documented at _crypto_config_pack above). PROCESS-LOCAL: the
+  // config is never serialized — after Node.deserialize this is the C
+  // default (crypto_config_default()) again and the host must re-apply its
+  // selection via setCryptoConfig or the create-time { crypto } option.
+  Napi::Value GetCryptoConfig(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const crypto_config_t* config = state_get_crypto_config(&am_->base_state);
+    if (!config)
+      throw crabs_error(env, CRABS_ERR_INTERNAL, "getCryptoConfig");
+    uint8_t packed[CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE];
+    _crypto_config_pack(config, packed);
+    return Napi::Buffer<uint8_t>::Copy(
+        env, packed, CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE);
+  }
+
+  // Replace the crypto config with a packed 15-byte image (exactly the
+  // layout getCryptoConfig returns — WHOLESALE, not merged). Once the
+  // machine holds an installed node identity the C setter re-pins
+  // sig_write_scheme ([10]) to that identity's scheme — a config may not
+  // demand a scheme the node key cannot wield.
+  Napi::Value SetCryptoConfig(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsBuffer())
+      throw Napi::TypeError::New(env,
+          "setCryptoConfig: packed crypto config must be a 15-byte Buffer");
+    Napi::Buffer<uint8_t> packed = info[0].As<Napi::Buffer<uint8_t>>();
+    if (packed.Length() != CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE)
+      throw Napi::TypeError::New(env,
+          "setCryptoConfig: packed crypto config must be exactly 15 bytes");
+    crypto_config_t config;
+    _crypto_config_unpack(packed.Data(), &config);
+    state_set_crypto_config(&am_->base_state, &config);
+    return env.Undefined();
   }
 
   // --- Data items ---

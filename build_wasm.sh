@@ -119,6 +119,8 @@ BASE_EXPORTS='[
   "_state_add_policy",
   "_state_find_policy",
   "_state_set_node_key",
+  "_crabs_wasm_get_crypto_config",
+  "_crabs_wasm_set_crypto_config",
   "_state_machine_execute",
   "_operation_create",
   "_operation_destroy",
