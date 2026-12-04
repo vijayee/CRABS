@@ -1823,12 +1823,20 @@ static crabs_error_e _op_sign_and_execute(cli_node_t* node, operation_t* op) {
             // Bit-equality of signatures is NOT expected: ECDSA nonces are
             // randomized, so two signing calls never produce equal bytes.
             uint8_t signature[CRABS_SIG_SIZE];
-            if (crypto_ecdsa_sign(custody_secret,
-                                  sig_data->data, sig_data->len,
-                                  signature) == CRABS_SUCCESS) {
-              operation_signature_set(op, signature, CRABS_SIG_SIZE);
+            crabs_error_e sign_err = crypto_ecdsa_sign(custody_secret,
+                                                       sig_data->data, sig_data->len,
+                                                       signature);
+            if (sign_err == CRABS_SUCCESS) {
+              sign_err = operation_signature_set(op, signature, CRABS_SIG_SIZE);
             }
             OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
+            if (sign_err != CRABS_SUCCESS) {
+              // A failed sign must not leave a stamped scheme behind unsigned
+              // (same reset as the scheme-tagged path and the serialize
+              // failure below — the stamp-implies-signature invariant).
+              op->sig_scheme = SCHEME_UNSPECIFIED;
+              op->signer_key_version = 0;
+            }
           } else {
             // Scheme-tagged path: sign through the dispatch layer with the
             // custody's registry-exact secret. Verification resolves the
@@ -1849,8 +1857,11 @@ static crabs_error_e _op_sign_and_execute(cli_node_t* node, operation_t* op) {
               sign_err = operation_signature_set(op, signature, signature_len);
             }
             if (sign_err != CRABS_SUCCESS) {
-              // A failed sign must not leave a stamped scheme behind unsigned.
+              // A failed sign must not leave a stamped scheme behind unsigned
+              // (both stamped fields reset, symmetric with the serialize
+              // failure below — the stamp-implies-signature invariant).
               op->sig_scheme = SCHEME_UNSPECIFIED;
+              op->signer_key_version = 0;
             }
             OPENSSL_cleanse(signature, sizeof(signature));
           }

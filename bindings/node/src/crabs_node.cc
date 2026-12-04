@@ -5329,6 +5329,13 @@ private:
     // and only ACTIVE users receive envelopes.
     if (am_->base_state.abe_mk == nullptr || !am_->base_state.node_key_valid)
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
+    // The key-envelope wire (§11.3) is the fixed secp256k1 v3 constructor —
+    // the envelope creator signs with the node's 32-byte secp256k1 secret. A
+    // v20 scheme-tagged identity of any other scheme refuses fail-closed
+    // until the envelope wire grows its own scheme tag (the exact
+    // state_machine_op_refresh_key gate).
+    if (!state_node_key_is_scheme(&am_->base_state, ECDSA_SECP256K1))
+      throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
     user_t* user = attribute_machine_find_user(am_, user_id.c_str());
     if (!user)
       throw crabs_error(env, CRABS_ERR_USER_NOT_FOUND, "mintKeyEnvelope");

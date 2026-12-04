@@ -3209,11 +3209,16 @@ attribute_machine_t* crabs_wasm_deserialize_state(
           state_node_public_key(&previous->base_state,
                                 &previous_public_key_len);
       if (previous_private_key != NULL && previous_public_key != NULL) {
-        state_set_node_key_ex(&restored_machine->base_state,
-                              (signature_scheme_e)state_node_sig_scheme(
-                                  &previous->base_state),
-                              previous_private_key, previous_private_key_len,
-                              previous_public_key, previous_public_key_len);
+        crabs_error_e identity_err =
+            state_set_node_key_ex(&restored_machine->base_state,
+                                  (signature_scheme_e)state_node_sig_scheme(
+                                      &previous->base_state),
+                                  previous_private_key, previous_private_key_len,
+                                  previous_public_key, previous_public_key_len);
+        if (identity_err != CRABS_SUCCESS) {
+          // Refused install (registry-size/validate/OOM): skip it — the
+          // restored machine runs unsigned fail-closed, exactly as before.
+        }
       }
     }
     // The wrapper-owned raft module migrates to the restored machine; the

@@ -33,7 +33,7 @@ ctest --test-dir build --output-on-failure -R "<pat>" # one slice
 
 The registry vtables exist (`crypto_sig_scheme_get`), but every protocol caller hand-rolls dispatch with fixed sizes. Centralize it once.
 
-- [ ] **Step 1: Failing tests** (`test/test_crypto_dispatch.cpp`, copy fixture patterns from `test/test_sig_mldsa.cpp`):
+- [x] **Step 1: Failing tests** (`test/test_crypto_dispatch.cpp`, copy fixture patterns from `test/test_sig_mldsa.cpp`): *(As landed: TestCryptoDispatch — per-scheme keygen/sign/verify round trips, registry size queries, and the NULL-vtable/cap/size refusal matrix.)*
 
 ```cpp
 #include <gtest/gtest.h>
@@ -94,7 +94,7 @@ TEST(CryptoDispatch, SkLenValidation) {
 
 (NB: the first `SchemeSizesMatchRegistry` assertion shown with `generate_keypair_probe_len_pk` is a plan typo to DELETE — implement the second block's form; helpers defined below.)
 
-- [ ] **Step 2: Header** (`src/Crypto/crypto_dispatch.h`):
+- [x] **Step 2: Header** (`src/Crypto/crypto_dispatch.h`): *(As landed: declares the dispatch surface over the `CRABS_MAX_SIG_SIZE 4096` / `CRABS_MAX_PUBLIC_KEY 2048` / `CRABS_MAX_SECRET_KEY 4096` ceilings.)*
 
 ```c
 //
@@ -136,10 +136,10 @@ crabs_error_e crypto_dispatch_verify(signature_scheme_e scheme,
 #endif // CRABS_CRYPTO_DISPATCH_H
 ```
 
-- [ ] **Step 3: Implement** (`src/Crypto/crypto_dispatch.c`): size queries return the registry `properties.*_size` (refuse NULL vtable → 0); keygen/sign/verify resolve the vtable, validate caps/sk_len/pk_len/sig_len against the sizes, then delegate to the vtable functions. `crypto_dispatch_keygen` writes `*pk_len/*sk_len`; `secp256k1` maps onto the EXISTING fixed-size primitives (`crypto_ecdsa_generate`-style via the registry's secp256k1 vtable — read `src/Crypto/sig_scheme.c` to see how the secp256k1 vtable already adapts; if its keygen writes 33/32 with `*len` out, it's directly reusable).
+- [x] **Step 3: Implement** (`src/Crypto/crypto_dispatch.c`): size queries return the registry `properties.*_size` (refuse NULL vtable → 0); keygen/sign/verify resolve the vtable, validate caps/sk_len/pk_len/sig_len against the sizes, then delegate to the vtable functions. `crypto_dispatch_keygen` writes `*pk_len/*sk_len`; `secp256k1` maps onto the EXISTING fixed-size primitives (`crypto_ecdsa_generate`-style via the registry's secp256k1 vtable — read `src/Crypto/sig_scheme.c` to see how the secp256k1 vtable already adapts; if its keygen writes 33/32 with `*len` out, it's directly reusable).
 
-- [ ] **Step 4:** build + `-R CryptoDispatch` green + full suite green.
-- [ ] **Step 5: Commit** `feat(crypto): scheme-generic signature dispatch over the registry`
+- [x] **Step 4:** build + `-R CryptoDispatch` green + full suite green.
+- [x] **Step 5: Commit** `feat(crypto): scheme-generic signature dispatch over the registry` *(1452d41; CONFIGURE_DEPENDS follow-up 4dfbc4d.)*
 
 ---
 
@@ -149,18 +149,18 @@ crabs_error_e crypto_dispatch_verify(signature_scheme_e scheme,
 - Modify: `src/CRABS/data_model.h` (op struct), `src/StateMachine/state_machine.h:65` (`CRABS_OP_FORMAT_VERSION` 6→7), serialization read/write, `src/StateMachine/state_machine.c:881,3640` (signature_len pass), serialization.c co-sign cap
 - Modify tests pinning op wire: `test/test_serialization.cpp`, `test/test_state_machine.cpp` (see surface map for test names; UPDATE those assertions mechanically to the new layout + ADD legacy-v6-read tests)
 
-- [ ] **Step 1: op struct change** — `operation_t.signature[CRABS_SIG_SIZE]` →
+- [x] **Step 1: op struct change** — `operation_t.signature[CRABS_SIG_SIZE]` →
 ```c
   uint8_t*              signature;          // scheme-raw bytes (len-prefixed on wire v7)
   uint32_t              signature_len;
   uint8_t               sig_scheme;         // signature_scheme_e id (ECDSA_SECP256K1 for legacy ops)
 ```
 (+ `co_signature_t` already has `signature_len` but a fixed cap — read `state_machine.h:38-43` and relax cap to CRABS_MAX_SIG_SIZE with a heap-or-fixed decision: if co_signature_t lives inline in ops, keep a fixed `signature[CRABS_MAX_SIG_SIZE]`? NO — ops are numerous: co-sigs also become pointer+len. Sweep every `->signature[` access in `src/StateMachine`, `src/Serialization`, `src/Lineage`.)
-- [ ] **Step 2: wire v7** — writer (`serialization.c:~3497`): replace the fixed 64-byte sig write with `sig_scheme(1) + sig_len(4le) + sig`; reader v7 parses len-prefixed; **v6 ops still parse** (read the old fixed-64 layout when the file's op-format byte is 6, mapping to ECDSA_SECP256K1). Reader must validate `sig_len <= CRABS_MAX_SIG_SIZE` and bounds before copy.
-- [ ] **Step 3:** fix `state_machine.c:881,3640` to pass `op->signature_len`; co-sign read cap at `serialization.c:3775-3783` becomes cap = CRABS_MAX_SIG_SIZE heap path.
-- [ ] **Step 4: tests**: update pinned wire layouts (surface map lists them); add `OperationWireV6StillParses` (craft or serialize-legacy fixture) + `OperationWireV7RoundTripWithMlDsa` (Ml-DSA-signed op → serialize → parse → verify via dispatch).
-- [ ] **Step 5:** full suite green (state_machine/serialization/lineage are the risk zone).
-- [ ] **Step 6: Commit** `feat(model): len-prefixed scheme-tagged op signatures (op wire v7, v6 readable)`
+- [x] **Step 2: wire v7** — writer (`serialization.c:~3497`): replace the fixed 64-byte sig write with `sig_scheme(1) + sig_len(4le) + sig`; reader v7 parses len-prefixed; **v6 ops still parse** (read the old fixed-64 layout when the file's op-format byte is 6, mapping to ECDSA_SECP256K1). Reader must validate `sig_len <= CRABS_MAX_SIG_SIZE` and bounds before copy.
+- [x] **Step 3:** fix `state_machine.c:881,3640` to pass `op->signature_len`; co-sign read cap at `serialization.c:3775-3783` becomes cap = CRABS_MAX_SIG_SIZE heap path.
+- [x] **Step 4: tests**: update pinned wire layouts (surface map lists them); add `OperationWireV6StillParses` (craft or serialize-legacy fixture) + `OperationWireV7RoundTripWithMlDsa` (Ml-DSA-signed op → serialize → parse → verify via dispatch).
+- [x] **Step 5:** full suite green (state_machine/serialization/lineage are the risk zone).
+- [x] **Step 6: Commit** `feat(model): len-prefixed scheme-tagged op signatures (op wire v7, v6 readable)` *(65dd02c; fix passes 43a0ae0 (op sig coherence both directions) + a6dd864 (node binding signing sites). As landed: heap `uint8_t* signature` + `signature_len` + `signature_scheme_e sig_scheme` on `operation_t`, owned/freed by `operation_destroy`, stored via `operation_signature_set`; v7 wire = scheme(1)+len(4le)+bytes with bounds caps, v6 maps to ECDSA_SECP256K1; co-signatures also became pointer+len.)*
 
 ---
 
@@ -215,9 +215,9 @@ Key decisions (implement as follows):
 - Modify: `src/Util/wasm_helpers.c` (op signing paths that touch `op->signature` — keep legacy export behavior byte-identical), `bindings/node/src/crabs_node.cc` (compile fixes only; KeyPair stays 65-byte legacy)
 - Rebuild artifacts per CLAUDE.md pipeline (fork `build_wasm.sh` → root wasm → recopy consumers) and rerun both suites.
 
-- [ ] **Step 1:** wasm/node compile green (`npm --prefix bindings/node run install` or its cmake-js build).
-- [ ] **Step 2:** full artifact rebuild + recopy + `npm --prefix bindings/wasm test` + `npm --prefix bindings/node test` green.
-- [ ] **Step 3: Commit** `build: PQ-era helper compile compat; rebuilt artifacts (op v7 + snapshot v20)`
+- [x] **Step 1:** wasm/node compile green (`npm --prefix bindings/node run install` or its cmake-js build).
+- [x] **Step 2:** full artifact rebuild + recopy + `npm --prefix bindings/wasm test` + `npm --prefix bindings/node test` green. *(As landed at 067362a: pin-based fork build → root wasm build with `OPENABE_DIR` override → automatic recopy into `bindings/wasm/`; wasm artifact 2.22 MB; both binding suites rerun green.)*
+- [x] **Step 3: Commit** `build: PQ-era helper compile compat; rebuilt artifacts (op v7 + snapshot v20)` *(067362a.)*
 
 ---
 

@@ -121,8 +121,10 @@ bool crabs_state_signed_trailer_view(const uint8_t* data, size_t file_len,
                                      crabs_state_signature_view_t* view_out);
 
 // Sealed + node-key-signed full snapshot: _serialize_state_internal with
-// seal_key (requires state->abe_mk), then the ECDSA trailer from
-// state->node_private_key. Returns NULL when the state has no valid node key
+// seal_key (requires state->abe_mk), then the scheme-generic node-identity
+// trailer — scheme(1) + sig_len(4le) + signature over the whole sealed
+// payload, signed with the node identity key via crypto_dispatch_sign
+// (snapshot v20). Returns NULL when the state has no valid node key
 // or no live master key to seal.
 serialized_buffer_t* crabs_serialize_state_sealed_signed(
                          const state_t* state, const uint8_t seal_key[32]);
