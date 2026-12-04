@@ -205,6 +205,61 @@ TEST(PqInteropKat, MlKem768CrabsEncapsulatesProbeDecapsulates) {
   ASSERT_EQ(0, memcmp(crabs_ss, probe_ss, CRABS_MLKEM768_SS_SIZE));
 }
 
+// FIPS 203 implicit rejection, pinned at the KAT level in BOTH directions:
+// a flipped ciphertext byte must NOT surface as an error rc from either API
+// surface. Decapsulation "succeeds" with the deterministic implicitly
+// rejected secret (pseudorandom, indistinguishable from an honest secret),
+// so the observable is ss != honest_ss with rc == CRABS_SUCCESS — precisely
+// the silent-failure semantics callers must build their AEAD-tag mismatch
+// handling around (a wrong-secret KEM never raises here by design).
+TEST(PqInteropKat, MlKem768TamperedCtImplicitRejection) {
+  uint8_t crabs_pk[CRABS_MLKEM768_PK_SIZE];
+  uint8_t crabs_sk[CRABS_MLKEM768_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mlkem768_keypair(crabs_pk, crabs_sk));
+
+  // Direction 1: probe-encapsulated ct, one byte flipped, CRABS decapsulates.
+  uint8_t probe_ct[CRABS_MLKEM768_CT_SIZE];
+  uint8_t honest_probe_ss[CRABS_MLKEM768_SS_SIZE];
+  size_t ct_len = 0;
+  size_t ss_len = 0;
+  ASSERT_TRUE(probe_encapsulate(crabs_pk, CRABS_MLKEM768_PK_SIZE, probe_ct,
+                                sizeof(probe_ct), &ct_len, honest_probe_ss,
+                                sizeof(honest_probe_ss), &ss_len));
+  uint8_t tampered_ct[CRABS_MLKEM768_CT_SIZE];
+  memcpy(tampered_ct, probe_ct, sizeof(tampered_ct));
+  tampered_ct[0] ^= 0x01;
+
+  uint8_t rejected_ss[CRABS_MLKEM768_SS_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_mlkem768_decapsulate(crabs_sk, tampered_ct, rejected_ss));
+  EXPECT_NE(0, memcmp(honest_probe_ss, rejected_ss,
+                      CRABS_MLKEM768_SS_SIZE))
+      << "tampered ct must implicitly reject, not yield the honest ss";
+
+  // Direction 2: CRABS-encapsulated ct, one byte flipped, probe decapsulates.
+  uint8_t probe_pk[1184];
+  uint8_t probe_sk[2400];
+  ASSERT_TRUE(probe_generate("ML-KEM-768", 1184, 2400, probe_pk, probe_sk));
+
+  uint8_t crabs_ct[CRABS_MLKEM768_CT_SIZE];
+  uint8_t honest_crabs_ss[CRABS_MLKEM768_SS_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_mlkem768_encapsulate(probe_pk, crabs_ct, honest_crabs_ss));
+  uint8_t tampered_crabs_ct[CRABS_MLKEM768_CT_SIZE];
+  memcpy(tampered_crabs_ct, crabs_ct, sizeof(tampered_crabs_ct));
+  tampered_crabs_ct[0] ^= 0x80;
+
+  uint8_t probe_rejected_ss[CRABS_MLKEM768_SS_SIZE];
+  ss_len = 0;
+  ASSERT_TRUE(probe_decapsulate(probe_sk, 2400, tampered_crabs_ct,
+                                CRABS_MLKEM768_CT_SIZE, probe_rejected_ss,
+                                sizeof(probe_rejected_ss), &ss_len));
+  ASSERT_EQ(CRABS_MLKEM768_SS_SIZE, ss_len);
+  EXPECT_NE(0, memcmp(honest_crabs_ss, probe_rejected_ss,
+                      CRABS_MLKEM768_SS_SIZE))
+      << "tampered ct must implicitly reject, not yield the honest ss";
+}
+
 // ============================================================
 // ML-DSA-65 cross-interop
 // ============================================================
