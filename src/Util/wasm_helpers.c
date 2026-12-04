@@ -1205,7 +1205,11 @@ crabs_error_e crabs_wasm_op_add_attestation(
   attestation->not_before = not_before;
   attestation->expires_at = expires_at;
   attestation->parent_key_version = parent_key_version;
-  memcpy(attestation->signature, signature, CRABS_SIG_SIZE);
+  // Wire v3: the secp256k1 64-byte slot stores as a heap signature block
+  // (the attestation struct's single store path), owned by the op.
+  crabs_error_e stored = attestation_signature_set(
+      attestation, ECDSA_SECP256K1, signature, CRABS_SIG_SIZE);
+  if (stored != CRABS_SUCCESS) return stored;
   op->attestation_count++;
   return CRABS_SUCCESS;
 }
@@ -4738,15 +4742,19 @@ serialized_buffer_t* crabs_wasm_lineage_attest(attribute_machine_t* am,
   }
   uint64_t now_ms = 0;
   (void)state_get_time_ms(&am->base_state, &now_ms);
-  attestation_t attestation;
+  attestation_t attestation = {0};
   if (crabs_issue_attestation(&am->base_state, &attestation, child_id, user_id,
                               attributes, now_ms) != CRABS_SUCCESS) {
     return NULL;
   }
   serialized_buffer_t* buffer = serialized_buffer_create(CRABS_ATTESTATION_WIRE_MAX);
-  if (buffer == NULL) return NULL;
+  if (buffer == NULL) {
+    attestation_clear(&attestation);
+    return NULL;
+  }
   size_t written = attestation_serialize(&attestation, buffer->data,
                                          CRABS_ATTESTATION_WIRE_MAX);
+  attestation_clear(&attestation);
   if (written == 0) {
     serialized_buffer_destroy(buffer);
     return NULL;

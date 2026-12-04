@@ -29,12 +29,17 @@ const pauseMs = (ms) =>
 // lineage.c, _attestation_write_canonical_body): u32le total length
 // (excluding the prefix itself) + u8 format_version + string16
 // parent/child/user/attributes + u64le not_before, expires_at,
-// parent_key_version + the 64-byte signature.
+// parent_key_version + the signature region: v3 carries sig_scheme(1) +
+// sig_len(4le) + sig bytes (a secp parent stamps ECDSA_SECP256K1 with the
+// 64-byte slot), v2 kept the fixed 64-byte slot and stays byte-exact
+// readable.
 function parseAttestationWire(wire) {
   assert.strictEqual(wire.readUInt32LE(0), wire.length - 4,
     'attestation length prefix must cover body + signature');
   let offset = 4;
-  assert.strictEqual(wire[offset], 0x02, 'attestation body format must be v2');
+  const format = wire[offset];
+  assert(format === 0x03 || format === 0x02,
+    'attestation body format must be v3 (or the byte-exact legacy v2)');
   offset += 1;
   const readString16 = () => {
     const len = wire.readUInt16LE(offset); offset += 2;
@@ -49,11 +54,25 @@ function parseAttestationWire(wire) {
   const notBefore = wire.readBigUInt64LE(offset); offset += 8;
   const expiresAt = wire.readBigUInt64LE(offset); offset += 8;
   const parentKeyVersion = wire.readBigUInt64LE(offset); offset += 8;
+  let signatureBytes;
+  if (format === 0x03) {
+    assert.strictEqual(wire[offset], 0x01,
+      'a secp parent stamps ECDSA_SECP256K1 on the tagged sig region');
+    offset += 1;
+    const sigLen = wire.readUInt32LE(offset); offset += 4;
+    signatureBytes = wire.subarray(offset, offset + sigLen);
+    offset += sigLen;
+    assert.strictEqual(offset, wire.length,
+      'the tagged signature region must end the wire');
+  } else {
+    signatureBytes = wire.subarray(offset, offset + CRABS_SIG_SIZE);
+  }
+  assert.strictEqual(signatureBytes.length, CRABS_SIG_SIZE,
+    'attestation wire must end with the 64-byte signature');
   return { parentId, childId: childIdent, userId, attributes,
            notBefore: Number(notBefore), expiresAt: Number(expiresAt),
            parentKeyVersion: Number(parentKeyVersion),
-           signatureHex: wire.subarray(offset, offset + CRABS_SIG_SIZE)
-                           .toString('hex') };
+           signatureHex: signatureBytes.toString('hex') };
 }
 
 // Flip the first hex digit of a signature — a deterministically tampered

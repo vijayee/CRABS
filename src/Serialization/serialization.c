@@ -4375,8 +4375,12 @@ operation_t* crabs_deserialize_operation(const uint8_t* data, size_t len) {
         attestation_t* parsed = attestation_deserialize(
             buf.data + buf.offset, attestation_wire_len);
         if (parsed == NULL) goto fail;
+        // Value copy borrows the heap signature block (the attestation_t
+        // convention): move ownership into the op's array slot and free
+        // only the shell struct.
         op->attestations[attestation_index] = *parsed;
-        free(parsed);
+        parsed->signature = NULL;
+        attestation_destroy(parsed);
         buf.offset += attestation_wire_len;
       }
     }

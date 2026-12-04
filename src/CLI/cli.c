@@ -2793,10 +2793,10 @@ static cli_result_e _machine_cmd_attest(cli_node_t* node, const char* child_id,
     return CLI_ERR_EXEC;
   }
 
-  // Value struct: everything lives in fixed arrays — no attestation_destroy
-  // here (that frees a heap deserialized copy only).
-  attestation_t attestation;
-  memset(&attestation, 0, sizeof(attestation));
+  // Value struct on this stack frame: the issued attestation owns only its
+  // heap signature block, released by attestation_clear (attestation_destroy
+  // would free the stack address itself).
+  attestation_t attestation = {0};
   crabs_error_e err = crabs_issue_attestation(
       &node->attr_machine->base_state, &attestation, child_id, user_id,
       attributes, now_ms);
@@ -2807,6 +2807,7 @@ static cli_result_e _machine_cmd_attest(cli_node_t* node, const char* child_id,
 
   uint8_t wire[CRABS_ATTESTATION_WIRE_MAX];
   size_t wire_len = attestation_serialize(&attestation, wire, sizeof(wire));
+  attestation_clear(&attestation);
   if (wire_len == 0) {
     printf("Error: attestation serialization failed.\n");
     return CLI_ERR_EXEC;

@@ -1432,8 +1432,16 @@ private:
     attestation->not_before = not_before;
     attestation->expires_at = expires_at;
     attestation->parent_key_version = parent_key_version;
-    memcpy(attestation->signature, signature, CRABS_SIG_SIZE);
+    // Wire v3: the struct owns its signature bytes on the heap (the single
+    // store path); the local decode buffer is cleansed either way.
+    attestation->signature = NULL;
+    attestation->signature_len = 0;
+    crabs_error_e signature_stored = attestation_signature_set(
+        attestation, ECDSA_SECP256K1, signature, CRABS_SIG_SIZE);
     OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
+    if (signature_stored != CRABS_SUCCESS) {
+      throw crabs_error(env, signature_stored, "addAttestation");
+    }
     op_->attestation_count++;
     return info.This();
   }
@@ -7163,8 +7171,9 @@ private:
     size_t wire_len = attestation_serialize(&attestation, wire, sizeof(wire));
     // attestation_destroy free()s its argument — it is only for heap
     // attestations from attestation_deserialize. `attestation` here is a
-    // stack struct crabs_issue_attestation filled inline (signature is a
-    // fixed array), so there is nothing to release.
+    // stack struct, but since the v3 wire it owns its heap signature block:
+    // attestation_clear releases exactly that (zeroes the pointer fields).
+    attestation_clear(&attestation);
     if (wire_len == 0)
       throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "lineageAttest");
     return Napi::Buffer<uint8_t>::Copy(env, wire, wire_len);
@@ -7288,9 +7297,11 @@ private:
     fields.Set("expiresAt", Napi::BigInt::New(env, attestation->expires_at));
     fields.Set("parentKeyVersion",
                Napi::BigInt::New(env, attestation->parent_key_version));
+    // Wire v3: the signature region is variable length (registry-exact for
+    // the attestation's scheme); encode exactly what the wire carried.
     fields.Set("signatureHex",
                Napi::String::New(env, hex_encode(attestation->signature,
-                                                 CRABS_SIG_SIZE)));
+                                                 attestation->signature_len)));
     attestation_destroy(attestation);
     return fields;
   }

@@ -12,3 +12,10 @@ size_t crabs_test_lineage_key_transition_write_body(
   return _lineage_key_transition_write_body(new_key_version, new_pk, old_pk,
                                             parent_id, created_at, out, cap);
 }
+
+// Attestation wire v3 task: the same static-writer access for the v0x02
+// fixture-surgery test (the legacy canonical body the legacy slot signs).
+size_t crabs_test_attestation_write_canonical_body(
+    const attestation_t* attestation, uint8_t* out, size_t cap) {
+  return _attestation_write_canonical_body(attestation, out, cap);
+}

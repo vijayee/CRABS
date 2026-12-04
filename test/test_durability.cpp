@@ -837,9 +837,20 @@ TEST(TestDurability, LineageSurfacesEndToEnd) {
 // attestations — the same idiom test_lineage.cpp uses; op shells are
 // destroyed with operation_destroy, which frees the attached copy).
 static void test_attach_attestation(operation_t* op, const attestation_t* att) {
+  // attestation v3 structs own a heap signature block, and value copies of
+  // attestation_t borrow the pointer (single-owner convention) — the op slot
+  // takes a DEEP copy via the single store path, so the source struct keeps
+  // ownership and its caller frees it with attestation_destroy.
   op->attestations = (attestation_t*)malloc(sizeof(attestation_t));
   ASSERT_NE(op->attestations, nullptr);
   op->attestations[0] = *att;
+  op->attestations[0].signature = nullptr;
+  op->attestations[0].signature_len = 0;
+  ASSERT_EQ(attestation_signature_set(
+                &op->attestations[0],
+                (signature_scheme_e)att->sig_scheme, att->signature,
+                att->signature_len),
+            CRABS_SUCCESS);
   op->attestation_count = 1;
 }
 

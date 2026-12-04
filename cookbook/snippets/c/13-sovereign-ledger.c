@@ -110,8 +110,14 @@ static operation_t* ledger_entry(attribute_machine_t* machine,
   op->payload_size = (uint32_t)amount_length;
   serialized_buffer_t* wire = crabs_serialize_for_signing(op);
   assert(wire != NULL);
-  assert(crypto_sign_operation(signer_key->private_key, wire->data, wire->len,
-                               op->signature) == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(signer_key->private_key, wire->data, wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(wire);
   return op;
 }

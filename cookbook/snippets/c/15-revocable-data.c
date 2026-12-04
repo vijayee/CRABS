@@ -51,9 +51,15 @@ static crabs_error_e execute_adjust_as(attribute_machine_t* am, state_t* state,
   op->sig_scheme = ECDSA_SECP256K1;
   serialized_buffer_t* wire = crabs_serialize_for_signing(op);
   assert(wire != NULL);
-  assert(crypto_sign_operation(signing_key->private_key, wire->data,
-                               wire->len, op->signature)
-         == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(signing_key->private_key, wire->data,
+                               wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(wire);
   crabs_error_e rc = state_machine_execute(state, op);
   operation_destroy(op);
@@ -140,8 +146,14 @@ int main(void) {
     op->sig_scheme = ECDSA_SECP256K1;
     serialized_buffer_t* wire = crabs_serialize_for_signing(op);
     assert(wire != NULL);
-    assert(crypto_sign_operation(k1_key->private_key, wire->data, wire->len,
-                                 op->signature) == CRABS_SUCCESS);
+    {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(k1_key->private_key, wire->data, wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
     serialized_buffer_destroy(wire);
     assert(state_machine_execute(state, op) == CRABS_SUCCESS);
     operation_destroy(op);
@@ -169,8 +181,14 @@ int main(void) {
     op->sig_scheme = ECDSA_SECP256K1;
     serialized_buffer_t* wire = crabs_serialize_for_signing(op);
     assert(wire != NULL);
-    assert(crypto_sign_operation(k1_key->private_key, wire->data, wire->len,
-                                 op->signature) == CRABS_SUCCESS);
+    {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(k1_key->private_key, wire->data, wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
     serialized_buffer_destroy(wire);
     assert(state_machine_execute(state, op) == CRABS_ERR_UNAUTHORIZED);
     operation_destroy(op);

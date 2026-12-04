@@ -853,9 +853,9 @@ const uint8_t* state_node_public_key(const state_t* state, uint32_t* public_key_
 const uint8_t* state_node_private_key(const state_t* state, uint32_t* private_key_len);
 uint8_t        state_node_sig_scheme(const state_t* state);
 // Scheme-independent validity helper: the node key is installed AND matches
-// the queried scheme with registry-exact key sizes (crypto.h fixed-size
-// envelope/attestation seams gate on ECDSA_SECP256K1 here until those wire
-// formats grow their own scheme tags).
+// the queried scheme with registry-exact key sizes (the remaining fixed-size
+// crypto.h envelope seams still gate on ECDSA_SECP256K1 there — attestations
+// grew their own scheme tag in the phase-3b wire break).
 bool state_node_key_is_scheme(const state_t* state, signature_scheme_e sig_scheme);
 
 // Cleanse + free a node identity's heap material (NULL-tolerant no-op): the

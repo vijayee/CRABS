@@ -23,13 +23,20 @@
 #include <string.h>
 #include <time.h>
 
-/* Attach a value copy of the attestation to the op (the executor verifies
- * op->attestations during authorization). Single-op demo; the exec/validate
- * pipeline copies nothing back. */
+/* Attach a DEEP copy of the attestation to the op: since the v3 wire the
+ * struct owns its (variable-length) signature bytes on the heap, and value
+ * copies of attestation_t borrow the pointer (single-owner convention) — the
+ * op slot takes its own copy via the single store path, and the stack struct
+ * keeps ownership (released with attestation_clear at the end). */
 static void attach_attestation(operation_t* op, const attestation_t* att) {
   op->attestations = (attestation_t*)malloc(sizeof(attestation_t));
   assert(op->attestations != NULL);
   op->attestations[0] = *att;
+  op->attestations[0].signature = NULL;
+  op->attestations[0].signature_len = 0;
+  assert(attestation_signature_set(
+             &op->attestations[0], (signature_scheme_e)att->sig_scheme,
+             att->signature, att->signature_len) == CRABS_SUCCESS);
   op->attestation_count = 1;
 }
 
@@ -48,8 +55,14 @@ static operation_t* make_signed_dedup_check_op(attribute_machine_t* registry,
   op->lamport_time = 1;
   serialized_buffer_t* wire = crabs_serialize_for_signing(op);
   assert(wire != NULL);
-  assert(crypto_sign_operation(alice_key->private_key, wire->data, wire->len,
-                               op->signature) == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(alice_key->private_key, wire->data, wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(wire);
   return op;
 }
@@ -87,6 +100,11 @@ int main(void) {
   /* Bind the child to the parent: the parent's public key, ids, bound flag,
    * and chain entry [0] — the spawn pin — so chain-aware verification works
    * from genesis (spawn stamps the same shape; see recipe 11). */
+  /* Snapshot v20: chain entries and the parent binding are scheme-tagged —
+   * a hand-built pin stamps the ECDSA_SECP256K1 identity the fixed 33-byte
+   * pair represents. */
+  child_state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  child_state->lineage_parent_public_key_len = 33;
   memcpy(child_state->lineage_parent_public_key, parent_key->public_key, 33);
   strncpy(child_state->lineage_parent_id, "parent-root",
           sizeof(child_state->lineage_parent_id) - 1);
@@ -98,6 +116,8 @@ int main(void) {
   assert(child_state->lineage_key_chain != NULL);
   child_state->lineage_key_chain[0].key_version =
       CRABS_LINEAGE_KEY_VERSION_START;
+  child_state->lineage_key_chain[0].sig_scheme = ECDSA_SECP256K1;
+  child_state->lineage_key_chain[0].public_key_len = 33;
   memcpy(child_state->lineage_key_chain[0].public_key, parent_key->public_key,
          33);
   child_state->lineage_key_chain_count = 1;
@@ -244,6 +264,13 @@ int main(void) {
   state_destroy(unbound);
   crypto_ecdsa_keypair_destroy(impostor_key);
   state_destroy(impostor);
+  attestation_clear(&attestation);
+  attestation_clear(&multi_attr);
+  attestation_clear(&forged);
+  attestation_clear(&wrong_child);
+  attestation_clear(&wrong_user);
+  attestation_clear(&uncovered);
+  attestation_clear(&expired);
   attribute_machine_destroy(registry);
   state_destroy(child_state);
   state_destroy(parent);

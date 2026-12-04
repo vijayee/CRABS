@@ -331,7 +331,15 @@ void operation_destroy(operation_t* op) {
     op->co_signers = NULL;
     op->co_signer_count = 0;
   }
-  if (op->attestations != NULL) free(op->attestations);
+  if (op->attestations != NULL) {
+    // Wire v3: each carried attestation owns its (variable-length) heap
+    // signature block; cleanse + free per slot before dropping the array.
+    for (uint32_t attestation_index = 0;
+         attestation_index < op->attestation_count; attestation_index++) {
+      attestation_clear(&op->attestations[attestation_index]);
+    }
+    free(op->attestations);
+  }
   free(op);
 }
 

@@ -387,6 +387,18 @@ TEST(TestSerialization, TestHlcOrderingSurvivesWireRoundTrip) {
 // v1.7 §attestation bridge: operations carry parent attestations on the
 // wire. Each entry reuses the attestation wire format, and the deserializer
 // owns the heap array exactly like co_signers.
+// Hand-built attestations own their signature bytes on the heap since wire
+// v3; the single store path fills them (transport-only data — semantic
+// verify lives in test_lineage.cpp).
+static void attestation_fill_signature(attestation_t* attestation,
+                                       uint8_t signature_byte) {
+  uint8_t signature_bytes[CRABS_SIG_SIZE];
+  memset(signature_bytes, signature_byte, sizeof(signature_bytes));
+  ASSERT_EQ(attestation_signature_set(attestation, ECDSA_SECP256K1,
+                                      signature_bytes, CRABS_SIG_SIZE),
+            CRABS_SUCCESS);
+}
+
 TEST(TestSerialization, TestOperationCarriesAttestationsOnWire) {
   operation_t* original = operation_create(CRABS_OP_CHECK_DEDUP);
   memset(original->uuid, 0x55, CRABS_UUID_SIZE);
@@ -404,8 +416,7 @@ TEST(TestSerialization, TestOperationCarriesAttestationsOnWire) {
   // Hand-built attestations: this test covers transport only (opaque
   // signature bytes; semantic verify lives in test_lineage.cpp).
   const uint64_t not_before = 1700000000000ULL;
-  attestation_t first_attestation;
-  memset(&first_attestation, 0, sizeof(first_attestation));
+  attestation_t first_attestation = {0};
   first_attestation.format_version = CRABS_ATTESTATION_FORMAT_VERSION;
   strncpy(first_attestation.parent_id, "parent-root",
           sizeof(first_attestation.parent_id) - 1);
@@ -417,10 +428,9 @@ TEST(TestSerialization, TestOperationCarriesAttestationsOnWire) {
           sizeof(first_attestation.attributes) - 1);
   first_attestation.not_before = not_before;
   first_attestation.expires_at = not_before + 60000;
-  memset(first_attestation.signature, 0x44, CRABS_SIG_SIZE);
+  attestation_fill_signature(&first_attestation, 0x44);
 
-  attestation_t second_attestation;
-  memset(&second_attestation, 0, sizeof(second_attestation));
+  attestation_t second_attestation = {0};
   second_attestation.format_version = CRABS_ATTESTATION_FORMAT_VERSION;
   strncpy(second_attestation.parent_id, "parent-root",
           sizeof(second_attestation.parent_id) - 1);
@@ -432,12 +442,17 @@ TEST(TestSerialization, TestOperationCarriesAttestationsOnWire) {
           sizeof(second_attestation.attributes) - 1);
   second_attestation.not_before = not_before;
   second_attestation.expires_at = not_before + 120000;
-  memset(second_attestation.signature, 0x66, CRABS_SIG_SIZE);
+  attestation_fill_signature(&second_attestation, 0x66);
 
   original->attestations = (attestation_t*)malloc(2 * sizeof(attestation_t));
   ASSERT_NE(original->attestations, nullptr);
+  // Heap signature blocks are single-owner: move them into the op's slots.
   original->attestations[0] = first_attestation;
+  first_attestation.signature = nullptr;
+  first_attestation.signature_len = 0;
   original->attestations[1] = second_attestation;
+  second_attestation.signature = nullptr;
+  second_attestation.signature_len = 0;
   original->attestation_count = 2;
 
   serialized_buffer_t* wire = crabs_serialize_operation(original);
@@ -456,12 +471,19 @@ TEST(TestSerialization, TestOperationCarriesAttestationsOnWire) {
   EXPECT_STREQ(restored->attestations[0].attributes, "role:writer,dept:red");
   EXPECT_EQ(restored->attestations[0].not_before, not_before);
   EXPECT_EQ(restored->attestations[0].expires_at, not_before + 60000);
-  EXPECT_EQ(memcmp(restored->attestations[0].signature,
-                   first_attestation.signature, CRABS_SIG_SIZE), 0);
+  // The heap signature blocks moved in; bytes survive the wire round trip.
+  ASSERT_NE(restored->attestations[0].signature, nullptr);
+  ASSERT_NE(restored->attestations[1].signature, nullptr);
+  EXPECT_EQ(restored->attestations[0].signature_len, CRABS_SIG_SIZE);
+  EXPECT_EQ(restored->attestations[1].signature_len, CRABS_SIG_SIZE);
+  EXPECT_EQ(restored->attestations[0].sig_scheme, (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(restored->attestations[1].sig_scheme, (uint8_t)ECDSA_SECP256K1);
+  for (size_t byte_index = 0; byte_index < CRABS_SIG_SIZE; byte_index++) {
+    EXPECT_EQ(restored->attestations[0].signature[byte_index], 0x44);
+    EXPECT_EQ(restored->attestations[1].signature[byte_index], 0x66);
+  }
   EXPECT_STREQ(restored->attestations[1].user_id, "bob");
   EXPECT_STREQ(restored->attestations[1].attributes, "custody:video");
-  EXPECT_EQ(memcmp(restored->attestations[1].signature,
-                   second_attestation.signature, CRABS_SIG_SIZE), 0);
 
   // The canonical signing form excludes attestations (each carries its own
   // parent signature), so signing bytes are stable across the round trip.
@@ -500,8 +522,7 @@ TEST(TestSerialization, TestOperationAttestationCountBoundAndTruncation) {
   operation_t* original = operation_create(CRABS_OP_CHECK_DEDUP);
   memset(original->uuid, 0x55, CRABS_UUID_SIZE);
   strncpy(original->signer_id, "alice", CRABS_MAX_USER_ID - 1);
-  attestation_t attestation;
-  memset(&attestation, 0, sizeof(attestation));
+  attestation_t attestation = {0};
   attestation.format_version = CRABS_ATTESTATION_FORMAT_VERSION;
   strncpy(attestation.parent_id, "parent-root",
           sizeof(attestation.parent_id) - 1);
@@ -512,10 +533,18 @@ TEST(TestSerialization, TestOperationAttestationCountBoundAndTruncation) {
           sizeof(attestation.attributes) - 1);
   attestation.not_before = 1700000000000ULL;
   attestation.expires_at = 1700000060000ULL;
-  memset(attestation.signature, 0x44, CRABS_SIG_SIZE);
+  attestation_fill_signature(&attestation, 0x44);
   original->attestations = (attestation_t*)malloc(sizeof(attestation_t));
   ASSERT_NE(original->attestations, nullptr);
+  // Heap signature block: the stack struct keeps ownership (it re-serializes
+  // below), so the op slot takes a deep copy via the single store path.
   original->attestations[0] = attestation;
+  original->attestations[0].signature = nullptr;
+  original->attestations[0].signature_len = 0;
+  ASSERT_EQ(attestation_signature_set(&original->attestations[0],
+                                      ECDSA_SECP256K1, attestation.signature,
+                                      attestation.signature_len),
+            CRABS_SUCCESS);
   original->attestation_count = 1;
 
   serialized_buffer_t* wire = crabs_serialize_operation(original);
@@ -545,6 +574,7 @@ TEST(TestSerialization, TestOperationAttestationCountBoundAndTruncation) {
 
   serialized_buffer_destroy(wire);
   operation_destroy(original);
+  attestation_clear(&attestation);
 }
 
 // Symmetry with the reader: the deserializer already fail-closes on
@@ -569,7 +599,7 @@ TEST(TestSerialization, TestOperationWriterEnforcesAttestationCap) {
     strncpy(entry->attributes, "role:writer", sizeof(entry->attributes) - 1);
     entry->not_before = 1700000000000ULL;
     entry->expires_at = 1700000060000ULL;
-    memset(entry->signature, 0x44, CRABS_SIG_SIZE);
+    attestation_fill_signature(entry, 0x44);
   }
   original->attestations = entries;
 
@@ -583,6 +613,10 @@ TEST(TestSerialization, TestOperationWriterEnforcesAttestationCap) {
   original->attestation_count = CRABS_MAX_OP_ATTESTATIONS + 1;
   EXPECT_EQ(crabs_serialize_operation(original), nullptr);
 
+  for (uint32_t attestation_index = 0;
+       attestation_index <= CRABS_MAX_OP_ATTESTATIONS; attestation_index++) {
+    attestation_clear(&entries[attestation_index]);
+  }
   operation_destroy(original);
 }
 

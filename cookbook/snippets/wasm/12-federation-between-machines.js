@@ -34,7 +34,9 @@ function parseAttestationWire(wire) {
   assert.strictEqual(view.getUint32(0, true), wire.length - 4,
     'attestation length prefix must cover body + signature');
   let offset = 4;
-  assert.strictEqual(wire[offset], 0x02, 'attestation body format must be v2');
+  const format = wire[offset];
+  assert(format === 0x03 || format === 0x02,
+    'attestation body format must be v3 (or the byte-exact legacy v2)');
   offset += 1;
   const readString16 = () => {
     const len = view.getUint16(offset, true); offset += 2;
@@ -49,10 +51,27 @@ function parseAttestationWire(wire) {
   const notBefore = view.getBigUint64(offset, true); offset += 8;
   const expiresAt = view.getBigUint64(offset, true); offset += 8;
   const parentKeyVersion = view.getBigUint64(offset, true); offset += 8;
+  let signatureBytes;
+  if (format === 0x03) {
+    // Tagged region: sig_scheme(1) + sig_len(4le) + sig bytes — a secp
+    // parent stamps ECDSA_SECP256K1 (0x01) with the 64-byte slot.
+    assert.strictEqual(wire[offset], 0x01,
+      'a secp parent stamps ECDSA_SECP256K1 on the tagged sig region');
+    offset += 1;
+    const sigLen = view.getUint32(offset, true); offset += 4;
+    signatureBytes = wire.subarray(offset, offset + sigLen);
+    offset += sigLen;
+    assert.strictEqual(offset, wire.length,
+      'the tagged signature region must end the wire');
+  } else {
+    // Legacy v2: the fixed 64-byte slot stays byte-exact readable.
+    signatureBytes = wire.subarray(offset, offset + CRABS_SIG_SIZE);
+  }
+  assert.strictEqual(signatureBytes.length, CRABS_SIG_SIZE,
+    'attestation wire must end with the 64-byte signature');
   return { parentId, childId: childIdent, userId, attributes,
            notBefore, expiresAt, parentKeyVersion,
-           signatureHex: Buffer.from(
-             wire.subarray(offset, offset + CRABS_SIG_SIZE)).toString('hex') };
+           signatureHex: Buffer.from(signatureBytes).toString('hex') };
 }
 
 // Flip the first hex digit of a signature — a deterministically tampered

@@ -29,14 +29,29 @@
 // key). v1 bodies fail closed — an un-stamped body would be forgeable by
 // any retired chain key, voiding the restriction; children re-attest after
 // every rotation.
-#define CRABS_ATTESTATION_FORMAT_VERSION 0x02
+// v3 (PQ wire breaks phase 3b): the after-body signature slot grows its own
+// scheme tag — sig_scheme(1) + sig_len(4le) + sig bytes — so P-384 / PQ
+// parents sign attestations with their own node identity instead of the
+// fixed secp256k1 slot. The reader keeps v2 byte-exact: a v2 image's fixed
+// 64-byte slot maps to sig_scheme = ECDSA_SECP256K1.
+#define CRABS_ATTESTATION_FORMAT_VERSION 0x03
+#define CRABS_ATTESTATION_FORMAT_VERSION_LEGACY 0x02
 
 // Canonical attestation body cap. The worst-case body (lineage.c's
 // canonical writer) is 1 + 3*(2+63) + (2+255) + 16 + 8 = 477 bytes; the cap
-// gives headroom. The wire image adds a u32le length prefix and the 64-byte
-// signature on top.
+// gives headroom. The wire image adds a u32le length prefix and, over the
+// body, the signature region: v3 carries scheme(1) + sig_len(4le) + sig
+// bytes (registry-exact sizes, up to CRABS_MAX_SIG_SIZE), v2 kept the fixed
+// 64-byte secp256k1 slot. The wire cap is the LARGER of the two encodings.
 #define CRABS_ATTESTATION_BODY_MAX  512
-#define CRABS_ATTESTATION_WIRE_MAX  (4 + CRABS_ATTESTATION_BODY_MAX + CRABS_SIG_SIZE)
+#define CRABS_ATTESTATION_TAG_BYTES (1 + sizeof(uint32_t))
+#define CRABS_ATTESTATION_WIRE_V3_MAX \
+  (4 + CRABS_ATTESTATION_BODY_MAX + CRABS_ATTESTATION_TAG_BYTES + CRABS_MAX_SIG_SIZE)
+#define CRABS_ATTESTATION_WIRE_V2_MAX (4 + CRABS_ATTESTATION_BODY_MAX + CRABS_SIG_SIZE)
+#define CRABS_ATTESTATION_WIRE_MAX \
+  (CRABS_ATTESTATION_WIRE_V3_MAX > CRABS_ATTESTATION_WIRE_V2_MAX \
+      ? CRABS_ATTESTATION_WIRE_V3_MAX \
+      : CRABS_ATTESTATION_WIRE_V2_MAX)
 
 // Canonical blueprint body cap. The worst-case body (lineage.c's
 // _blueprint_write_body, format v2) is 1 + 1 + 2*(2+63) + 8 + 4 +
@@ -100,7 +115,16 @@ typedef struct {
   uint64_t not_before;
   uint64_t expires_at;                            // not_before + ttl <= expires_at
   uint64_t parent_key_version;                    // minting parent's chain version
-  uint8_t  signature[CRABS_SIG_SIZE];             // parent ECDSA over canonical body
+  // Scheme-raw signature bytes over the canonical body, heap-owned (freed by
+  // attestation_destroy / attestation_clear; store via
+  // attestation_signature_set). Variable length because the signing scheme is
+  // no longer fixed at ECDSA secp256k1 (wire v3 carries sig_scheme(1) +
+  // sig_len(4le) + sig bytes; v2 images keep the fixed 64-byte slot and read
+  // as ECDSA_SECP256K1). sig_scheme names the scheme; an unsigned struct
+  // keeps signature == NULL / signature_len == 0 and fails closed on verify.
+  uint8_t  sig_scheme;
+  uint8_t* signature;
+  uint32_t signature_len;
 } attestation_t;
 
 // Blueprint: a fully serializable machine definition a parent machine
@@ -662,12 +686,19 @@ crabs_error_e lineage_op_withdraw_genesis(state_t* state, operation_t* op);
 // ============================================================
 
 // Create an attestation and sign its canonical body with the parent
-// machine's node key (state_set_node_key must have been called — a machine
-// never reads the wall clock itself, so `now_ms` is supplied by the caller).
-// Stamps parent_key_version with the parent's current lineage key version
-// (an unversioned machine key IS the spawn generation —
-// CRABS_LINEAGE_KEY_VERSION_START — mirroring lineage_key_rotate's
-// normalization). `expires_at` must not precede `now_ms`. Returns
+// machine's node identity (state_set_node_key[_ex] must have been called —
+// a machine never reads the wall clock itself, so `now_ms` is supplied by
+// the caller). The signing scheme is the parent's CURRENT node identity
+// (state_node_sig_scheme): the secp256k1 fixed-slot gate is lifted, any
+// registered scheme signs (attestation wire v3). Stamps parent_key_version
+// with the parent's current lineage key version (an unversioned machine key
+// IS the spawn generation — CRABS_LINEAGE_KEY_VERSION_START — mirroring
+// lineage_key_rotate's normalization) and sig_scheme with the identity
+// scheme. `expires_at` must not precede `now_ms`. attestation_out must be
+// zero-initialized (or attestation_clear'ed) at the call site — create
+// writes it wholesale and never frees memory it does not own, so a struct
+// reused after a previous issue has its signature block released by the
+// caller first. Returns
 // CRABS_ERR_INVALID_PARAM on missing or structurally invalid inputs
 // (unsafe/overlong ids or attributes), and CRABS_ERR_CRYPTOGRAPHIC_ERROR
 // when the node key is invalid or signing fails.
@@ -677,9 +708,34 @@ crabs_error_e attestation_create(state_t* parent,
                                  const char* user_id, const char* attributes,
                                  uint64_t now_ms, uint64_t expires_at);
 
-// Canonical checks: format_version match, child_id exact match, validity
-// window (not_before <= now_ms <= expires_at), ECDSA verify over the
-// canonical body against `parent_public_key`. No heap use.
+// Single store path for the heap signature bytes (mirrors
+// operation_signature_set): deep-copies `signature` into the struct and
+// frees any previously owned block. The length must be the registry-exact
+// size of `sig_scheme` (crypto_dispatch_signature_size) — an unregistered
+// scheme or a size mismatch refuses without touching the struct. Used by
+// attestation_create, the deserializer, and hand-building callers (the wasm
+// op-attestation seam).
+crabs_error_e attestation_signature_set(attestation_t* attestation,
+                                        signature_scheme_e sig_scheme,
+                                        const uint8_t* signature,
+                                        uint32_t signature_len);
+
+// Canonical checks: format_version match (v2 or v3), child_id exact match,
+// validity window (not_before <= now_ms <= expires_at), and scheme-aware
+// verify over the canonical body against `parent_public_key` (registered
+// exact length): the attestation's sig_scheme must equal `expected_scheme` —
+// a v2 struct (or its byte-exact wire form) verifies as ECDSA_SECP256K1.
+// Fails closed on any mismatch, including verifying a P-384/PQ attestation
+// against a secp256k1 key or vice versa. No heap use.
+bool attestation_verify_ex(const uint8_t* parent_public_key,
+                           uint32_t parent_public_key_len,
+                           signature_scheme_e expected_scheme,
+                           const char* child_id,
+                           const attestation_t* attestation, uint64_t now_ms);
+
+// Legacy secp256k1-only shape: verifies the attestation as
+// ECDSA_SECP256K1 against the fixed 33-byte compressed key (the pre-v3
+// boundary, byte-identical semantics for secp callers).
 bool attestation_verify(const uint8_t parent_public_key[33],
                         const char* child_id,
                         const attestation_t* attestation, uint64_t now_ms);
@@ -691,6 +747,11 @@ bool attestation_verify(const uint8_t parent_public_key[33],
 // compromised retired parent key can mint no fresh endorsement (its stamp
 // can never equal the tip), and honestly-minted pre-rotation attestations
 // stop verifying at the rotation: children re-attest after every rotation.
+// Scheme-aware (wire v3): the attestation's effective scheme (v2 →
+// ECDSA_SECP256K1, v3 → its sig_scheme) must equal the chain TIP's tagged
+// scheme with registry-exact key sizes — a secp tip verifying a secp/v2
+// attestation behaves byte-identically to the pre-v3 gate, and a P-384/PQ
+// tip now accepts attestations signed with the matching identity.
 // The child_id the canonical check matches is child_state->lineage_self_id.
 // Fails closed (false) on an unbound machine or an empty chain; the
 // caller's own lifecycle gates (dissolution etc.) stay separate. No heap
@@ -699,15 +760,30 @@ bool attestation_verify_by_lineage_key(const state_t* child_state,
                                        const attestation_t* attestation,
                                        uint64_t now_ms);
 
-// Wire format: u32le total length (canonical body + signature, excluding the
-// prefix itself) + the canonical body + signature. Returns bytes written, or
-// 0 on overflow/error.
+// Wire format: u32le total length (canonical body + signature region,
+// excluding the prefix itself) + the canonical body + the signature region.
+// v3 images carry sig_scheme(1) + sig_len(4le) + sig bytes with the length
+// registry-exact against crypto_dispatch_signature_size; v2 structs (read
+// from legacy images) re-serialize to the byte-exact fixed 64-byte slot
+// form. Unregistered schemes, size mismatches, or empty signatures refuse
+// pre-write (returns 0).
 size_t attestation_serialize(const attestation_t* attestation,
                              uint8_t* out_buf, size_t buf_len);
 
 // Parse a wire image back into a heap attestation_t (free with
-// attestation_destroy). Returns NULL on malformed input.
+// attestation_destroy). v3 images parse the tagged signature region
+// (registry-exact length; bounds checked before any allocation; empty sig
+// refuses); v2 images read the fixed 64-byte slot mapping sig_scheme =
+// ECDSA_SECP256K1, byte-exact with the v2 writer's output. Returns NULL on
+// malformed input.
 attestation_t* attestation_deserialize(const uint8_t* buf, size_t len);
+
+// Release a STACK/in-place attestation's owned member (the heap signature
+// block) without freeing the struct itself — the complement of
+// attestation_destroy for callers that declared the value on their own
+// stack (attestation_create fills caller structs in place). NULL-tolerant;
+// zeroes the pointer fields.
+void attestation_clear(attestation_t* attestation);
 
 void attestation_destroy(attestation_t* attestation);
 

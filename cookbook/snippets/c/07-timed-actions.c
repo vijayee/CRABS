@@ -48,8 +48,14 @@ static operation_t* make_signed_mint(attribute_machine_t* am,
   op->signer_key_version = attribute_machine_find_user(am, "admin")->key_version;
   serialized_buffer_t* wire = crabs_serialize_for_signing(op);
   assert(wire != NULL);
-  assert(crypto_sign_operation(admin_key->private_key, wire->data, wire->len,
-                               op->signature) == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(admin_key->private_key, wire->data, wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(wire);
   return op;
 }

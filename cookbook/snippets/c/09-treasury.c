@@ -61,8 +61,14 @@ static void op_sign_as(ecdsa_keypair_t* signer_key, operation_t* op) {
   op->lamport_time = ++lamport_clock;
   serialized_buffer_t* wire = crabs_serialize_for_signing(op);
   assert(wire != NULL);
-  assert(crypto_sign_operation(signer_key->private_key, wire->data, wire->len,
-                               op->signature) == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(signer_key->private_key, wire->data, wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(op, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(wire);
 }
 

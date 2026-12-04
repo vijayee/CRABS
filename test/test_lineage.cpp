@@ -16,6 +16,8 @@ extern "C" {
 #include "../src/CRABS/crabs.h"
 #include "../src/Attribute/attribute_machine.h"
 #include "../src/Crypto/crypto.h"
+#include "../src/Crypto/pqc.h"
+#include "../src/Crypto/crypto_dispatch.h"
 #include "../src/CRDT/one_shot.h"
 #include "../src/CRDT/crdt_merge.h"
 #include "../src/StateMachine/state_machine.h"
@@ -27,6 +29,10 @@ size_t crabs_test_lineage_key_transition_write_body(
     uint64_t new_key_version, const uint8_t new_pk[33],
     const uint8_t old_pk[33], const char* parent_id, uint64_t created_at,
     uint8_t* out, size_t cap);
+// Attestation v3 task: the same static-writer access for the v0x02 legacy
+// fixture-surgery test.
+size_t crabs_test_attestation_write_canonical_body(
+    const attestation_t* attestation, uint8_t* out, size_t cap);
 }
 
 // ============================================================
@@ -436,6 +442,7 @@ TEST(TestLineage, AttestationSignVerifyRoundTrip) {
                                  restored, now));
   attestation_destroy(restored);
 
+  attestation_clear(&attestation);
   crypto_ecdsa_keypair_destroy(parent_key);
   state_destroy(parent);
 }
@@ -506,7 +513,308 @@ TEST(TestLineage, AttestationDeserializeRejectsGarbage) {
   lying[0] = 0xFF;  // u32le total length 0x000000FF > 124 usable bytes
   EXPECT_EQ(attestation_deserialize(lying, sizeof(lying)), nullptr);
 
+  attestation_clear(&attestation);
   crypto_ecdsa_keypair_destroy(parent_key);
+  state_destroy(parent);
+}
+
+// ============================================================
+// Attestation wire v3: scheme-tagged signatures (phase-3b wire break)
+// ============================================================
+// Defined below (the @parent/ endorsement harness keeps its own single-owner
+// attach helper).
+static void attach_attestation(operation_t* op, attestation_t* att);
+
+// A child state (NOT spawned) hand-bound to a scheme-tagged parent chain
+// tip — the child-side shape a P-384/ML-DSA parent's spawn pin produces
+// (v20 identity wiring stamps the scheme onto chain entries).
+static void bind_child_to_tagged_tip(state_t* child_state,
+                                     signature_scheme_e parent_scheme,
+                                     const uint8_t* parent_public_key,
+                                     uint32_t parent_public_key_len,
+                                     const char* parent_id,
+                                     const char* child_id) {
+  child_state->lineage_parent_key_scheme = parent_scheme;
+  child_state->lineage_parent_public_key_len = parent_public_key_len;
+  memcpy(child_state->lineage_parent_public_key, parent_public_key,
+         parent_public_key_len);
+  strncpy(child_state->lineage_parent_id, parent_id,
+          sizeof(child_state->lineage_parent_id) - 1);
+  strncpy(child_state->lineage_self_id, child_id,
+          sizeof(child_state->lineage_self_id) - 1);
+  child_state->lineage_parent_bound = true;
+  child_state->lineage_key_chain = (lineage_key_chain_entry_t*)calloc(
+      1, sizeof(lineage_key_chain_entry_t));
+  ASSERT_NE(child_state->lineage_key_chain, nullptr);
+  child_state->lineage_key_chain[0].key_version =
+      CRABS_LINEAGE_KEY_VERSION_START;
+  child_state->lineage_key_chain[0].sig_scheme = parent_scheme;
+  child_state->lineage_key_chain[0].public_key_len = parent_public_key_len;
+  memcpy(child_state->lineage_key_chain[0].public_key, parent_public_key,
+         parent_public_key_len);
+  child_state->lineage_key_chain_count = 1;
+}
+
+// Full v3 lifecycle for one scheme: a machine with that node identity mints
+// an attestation, the tagged signature verifies (directly, through a wire
+// reload, and against the hand-bound chain tip), tampering and cross-scheme
+// verifications refuse, and the wire truncates fail-closed across the whole
+// tagged signature region.
+static void run_tagged_attestation_wire_e2e(signature_scheme_e scheme,
+                                            const char* scheme_label) {
+  // Mint with the scheme's node identity.
+  state_t* parent = state_create();
+  ASSERT_NE(parent, nullptr);
+  uint8_t private_key[CRABS_MAX_SECRET_KEY];
+  uint8_t public_key[CRABS_MAX_PUBLIC_KEY];
+  uint32_t private_key_len = 0;
+  uint32_t public_key_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(scheme, public_key, sizeof(public_key),
+                                   &public_key_len, private_key,
+                                   sizeof(private_key), &private_key_len),
+            CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(parent, scheme, private_key, private_key_len,
+                                  public_key, public_key_len),
+            CRABS_SUCCESS);
+  strncpy(parent->config.bootstrap_admin, "parent-tagged",
+          sizeof(parent->config.bootstrap_admin) - 1);
+
+  const uint64_t now = 1700000000000ULL;
+  attestation_t attestation = {0};
+  ASSERT_EQ(attestation_create(parent, &attestation, "parent-tagged",
+                               "child-red", "alice", "role:writer",
+                               now, now + 60000),
+            CRABS_SUCCESS) << scheme_label;
+  // Tagged stamps: v3 format, the identity's scheme, registry-exact size.
+  EXPECT_EQ(attestation.format_version, CRABS_ATTESTATION_FORMAT_VERSION);
+  EXPECT_EQ(attestation.sig_scheme, (uint8_t)scheme) << scheme_label;
+  EXPECT_EQ(attestation.signature_len, crypto_dispatch_signature_size(scheme))
+      << scheme_label;
+
+  // Direct verify under the minting identity.
+  EXPECT_TRUE(attestation_verify_ex(public_key, public_key_len, scheme,
+                                    "child-red", &attestation, now))
+      << scheme_label;
+  // Cross-scheme verify refuses: the same bytes verified as secp256k1 — or
+  // against a wrong-size key of a registered scheme — fail closed.
+  EXPECT_FALSE(attestation_verify_ex(public_key, 33, ECDSA_SECP256K1,
+                                     "child-red", &attestation, now))
+      << scheme_label;
+
+  // Tamper + restore on the heap signature block.
+  attestation.signature[0] ^= 0x01;
+  EXPECT_FALSE(attestation_verify_ex(public_key, public_key_len, scheme,
+                                     "child-red", &attestation, now))
+      << scheme_label;
+  attestation.signature[0] ^= 0x01;
+  EXPECT_TRUE(attestation_verify_ex(public_key, public_key_len, scheme,
+                                    "child-red", &attestation, now))
+      << scheme_label;
+
+  // Chain-tip verification with the scheme-tagged tip.
+  state_t* child_state = state_create();
+  ASSERT_NE(child_state, nullptr);
+  bind_child_to_tagged_tip(child_state, scheme, public_key, public_key_len,
+                           "parent-tagged", "child-red");
+  EXPECT_TRUE(attestation_verify_by_lineage_key(child_state, &attestation,
+                                                now))
+      << scheme_label;
+  // Scheme mismatch at the tip: a secp chain refuses this attestation.
+  state_t* secp_child = state_create();
+  ASSERT_NE(secp_child, nullptr);
+  ecdsa_keypair_t* secp_key = crypto_ecdsa_generate();
+  ASSERT_NE(secp_key, nullptr);
+  bind_child_to_tagged_tip(secp_child, ECDSA_SECP256K1,
+                           secp_key->public_key, 33, "parent-tagged",
+                           "child-red");
+  EXPECT_FALSE(attestation_verify_by_lineage_key(secp_child, &attestation,
+                                                 now))
+      << scheme_label;
+
+  // Wire round trip: serialize → deserialize reloads every tagged field and
+  // re-verifies (structurally and against the chain tip).
+  uint8_t wire[CRABS_ATTESTATION_WIRE_MAX];
+  size_t wire_len = attestation_serialize(&attestation, wire, sizeof(wire));
+  ASSERT_GT(wire_len, 0u) << scheme_label;
+  attestation_t* restored = attestation_deserialize(wire, wire_len);
+  ASSERT_NE(restored, nullptr) << scheme_label;
+  EXPECT_EQ(restored->format_version, CRABS_ATTESTATION_FORMAT_VERSION);
+  EXPECT_EQ(restored->sig_scheme, (uint8_t)scheme) << scheme_label;
+  EXPECT_EQ(restored->signature_len,
+            crypto_dispatch_signature_size(scheme)) << scheme_label;
+  EXPECT_STREQ(restored->parent_id, "parent-tagged");
+  EXPECT_EQ(restored->parent_key_version,
+            (uint64_t)CRABS_LINEAGE_KEY_VERSION_START);
+  EXPECT_EQ(memcmp(restored->signature, attestation.signature,
+                   attestation.signature_len), 0);
+  EXPECT_TRUE(attestation_verify_ex(public_key, public_key_len, scheme,
+                                    "child-red", restored, now))
+      << scheme_label;
+  EXPECT_TRUE(attestation_verify_by_lineage_key(child_state, restored, now))
+      << scheme_label;
+  // Truncation sweep: every byte removed from the tagged signature region
+  // fails closed (heap-exact buffers on both parse paths).
+  for (size_t chop = 1; chop <= attestation.signature_len; chop++) {
+    EXPECT_EQ(attestation_deserialize(wire, wire_len - chop), nullptr)
+        << scheme_label << " chop=" << chop;
+  }
+  attestation_destroy(restored);
+
+  attestation_clear(&attestation);
+  crypto_ecdsa_keypair_destroy(secp_key);
+  state_destroy(child_state);
+  state_destroy(secp_child);
+  state_destroy(parent);
+}
+
+TEST(TestLineage, P384IdentityAttestsSchemeTagged) {
+  run_tagged_attestation_wire_e2e(ECDSA_P384, "P384");
+}
+
+TEST(TestLineage, Mldsa65IdentityAttestsSchemeTagged) {
+  run_tagged_attestation_wire_e2e(DILITHIUM_3, "MLDSA65");
+}
+
+// v0x02 byte-exact legacy read: the fixed 64-byte secp256k1 slot parses and
+// maps sig_scheme = ECDSA_SECP256K1. The fixture is SURGERY-crafted: an
+// honest v0x02 struct (format byte 0x02, signature over the legacy body)
+// serialized through the kept legacy emission path — exactly the bytes a
+// pre-v3 writer produced. The loaded legacy struct verifies byte-identically
+// to the pre-v3 behavior and re-serializes to the identical image.
+TEST(TestLineage, AttestationV2FixtureLoadsByteExactAsSecp) {
+  ecdsa_keypair_t* parent_key = nullptr;
+  state_t* parent = make_parent_state(&parent_key);
+  ASSERT_NE(parent, nullptr);
+  ASSERT_NE(parent_key, nullptr);
+  const uint64_t now = 1700000000000ULL;
+
+  // An honest v0x02 struct: every body field copied from a fresh v3 issue,
+  // but the version byte and signature follow the legacy discipline (the
+  // canonical body carries 0x02, signed with the fixed secp256k1 shape).
+  attestation_t current = {0};
+  ASSERT_EQ(attestation_create(parent, &current, "parent-root", "child-red",
+                               "alice", "role:writer", now, now + 60000),
+            CRABS_SUCCESS);
+  attestation_t legacy = {0};
+  legacy.format_version = (uint8_t)CRABS_ATTESTATION_FORMAT_VERSION_LEGACY;
+  memcpy(legacy.parent_id, current.parent_id, sizeof(legacy.parent_id));
+  memcpy(legacy.child_id, current.child_id, sizeof(legacy.child_id));
+  memcpy(legacy.user_id, current.user_id, sizeof(legacy.user_id));
+  memcpy(legacy.attributes, current.attributes, sizeof(legacy.attributes));
+  legacy.not_before = current.not_before;
+  legacy.expires_at = current.expires_at;
+  legacy.parent_key_version = current.parent_key_version;
+  {
+    uint8_t legacy_signature_bytes[CRABS_SIG_SIZE];
+    uint8_t canonical_body[CRABS_ATTESTATION_BODY_MAX];
+    size_t body_len = crabs_test_attestation_write_canonical_body(
+        &legacy, canonical_body, sizeof(canonical_body));
+    ASSERT_GT(body_len, 0u);
+    ASSERT_EQ(crypto_ecdsa_sign(parent_key->private_key, canonical_body,
+                                body_len, legacy_signature_bytes),
+              CRABS_SUCCESS);
+    ASSERT_EQ(attestation_signature_set(&legacy, ECDSA_SECP256K1,
+                                        legacy_signature_bytes,
+                                        CRABS_SIG_SIZE),
+              CRABS_SUCCESS);
+  }
+
+  // Byte-exact v2 wire image.
+  uint8_t v2_wire[CRABS_ATTESTATION_WIRE_MAX];
+  const size_t v2_len = attestation_serialize(&legacy, v2_wire,
+                                              sizeof(v2_wire));
+  ASSERT_GT(v2_len, 0u);
+  ASSERT_EQ(v2_wire[4], (uint8_t)CRABS_ATTESTATION_FORMAT_VERSION_LEGACY);
+
+  // The reader maps the fixed slot to the secp tag and the legacy verify
+  // passes unchanged.
+  attestation_t* loaded = attestation_deserialize(v2_wire, v2_len);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(loaded->format_version,
+            (uint8_t)CRABS_ATTESTATION_FORMAT_VERSION_LEGACY);
+  EXPECT_EQ(loaded->sig_scheme, (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(loaded->signature_len, (uint32_t)CRABS_SIG_SIZE);
+  EXPECT_EQ(memcmp(loaded->signature, legacy.signature, CRABS_SIG_SIZE), 0);
+  EXPECT_TRUE(attestation_verify(parent_key->public_key, "child-red", loaded,
+                                 now));
+
+  // Truncation sweep across the fixed slot: every chopped byte fails closed.
+  for (size_t chop = 1; chop <= CRABS_SIG_SIZE; chop++) {
+    EXPECT_EQ(attestation_deserialize(v2_wire, v2_len - chop), nullptr)
+        << " chop=" << chop;
+  }
+
+  // Re-serializing the loaded v2 struct reproduces the byte-exact image
+  // (legacy emission, not a silent v3 upgrade), and the CURRENT v3 struct
+  // still verifies through the unchanged secp-only entry point.
+  uint8_t v2_again[CRABS_ATTESTATION_WIRE_MAX];
+  const size_t v2_again_len = attestation_serialize(loaded, v2_again,
+                                                    sizeof(v2_again));
+  ASSERT_GT(v2_again_len, 0u);
+  EXPECT_EQ(v2_again_len, v2_len);
+  EXPECT_EQ(memcmp(v2_again, v2_wire, v2_len), 0);
+  EXPECT_TRUE(attestation_verify(parent_key->public_key, "child-red",
+                                 &current, now));
+
+  attestation_destroy(loaded);
+  attestation_clear(&legacy);
+  attestation_clear(&current);
+  crypto_ecdsa_keypair_destroy(parent_key);
+  state_destroy(parent);
+}
+
+// Op-carried attestation wire (serialization.c v5 section): an op carrying a
+// v0x03 attestation round-trips the machine boundary and the reloaded
+// struct still verifies against the chain tip.
+TEST(TestLineage, OpCarriedV3AttestationSurvivesWireReload) {
+  ecdsa_keypair_t* parent_key = nullptr;
+  state_t* parent = make_parent_state(&parent_key);
+  ASSERT_NE(parent, nullptr);
+  ASSERT_NE(parent_key, nullptr);
+  const uint64_t now = 1700000000000ULL;
+  attestation_t attestation = {0};
+  ASSERT_EQ(attestation_create(parent, &attestation, "parent-root",
+                               "child-red", "alice", "role:writer",
+                               now, now + 60000),
+            CRABS_SUCCESS);
+  state_t* child_state = state_create();
+  ASSERT_NE(child_state, nullptr);
+  bind_child_to_tagged_tip(child_state, ECDSA_SECP256K1,
+                           parent_key->public_key, 33, "parent-root",
+                           "child-red");
+
+  operation_t* op = operation_create(CRABS_OP_CHECK_DEDUP);
+  ASSERT_NE(op, nullptr);
+  memset(op->uuid, 0x55, CRABS_UUID_SIZE);
+  strncpy(op->policy, "@parent/role:writer", CRABS_MAX_POLICY_EXPR - 1);
+  strncpy(op->signer_id, "alice", CRABS_MAX_USER_ID - 1);
+  op->lamport_time = 42;
+  strncpy(op->node_id, "node1", CRABS_MAX_USER_ID - 1);
+  uint8_t op_signature[CRABS_SIG_SIZE];
+  memset(op_signature, 0xDD, sizeof(op_signature));
+  ASSERT_EQ(operation_signature_set(op, op_signature, CRABS_SIG_SIZE),
+            CRABS_SUCCESS);
+  attach_attestation(op, &attestation);
+
+  serialized_buffer_t* wire = crabs_serialize_operation(op);
+  ASSERT_NE(wire, nullptr);
+  operation_t* reloaded = crabs_deserialize_operation(wire->data, wire->len);
+  ASSERT_NE(reloaded, nullptr);
+  ASSERT_EQ(reloaded->attestation_count, 1u);
+  EXPECT_EQ(reloaded->attestations[0].format_version,
+            CRABS_ATTESTATION_FORMAT_VERSION);
+  EXPECT_EQ(reloaded->attestations[0].sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(reloaded->attestations[0].signature_len, (uint32_t)CRABS_SIG_SIZE);
+  EXPECT_TRUE(attestation_verify_by_lineage_key(
+      child_state, &reloaded->attestations[0], now));
+
+  serialized_buffer_destroy(wire);
+  operation_destroy(op);
+  operation_destroy(reloaded);
+  attestation_clear(&attestation);
+  crypto_ecdsa_keypair_destroy(parent_key);
+  state_destroy(child_state);
   state_destroy(parent);
 }
 
@@ -642,10 +950,17 @@ static operation_t* make_signed_dedup_check_op(endorsement_harness_t* harness) {
   return op;
 }
 
-static void attach_attestation(operation_t* op, const attestation_t* att) {
+// Install the attestation into the op's slot. attestation v3 structs own a
+// heap signature block, and value copies of attestation_t borrow the
+// pointer (single-owner convention) — so the block MOVES into the op slot
+// (operation_destroy releases it) and the source struct is zeroed to keep
+// the convention mechanical.
+static void attach_attestation(operation_t* op, attestation_t* att) {
   op->attestations = (attestation_t*)malloc(sizeof(attestation_t));
   ASSERT_NE(op->attestations, nullptr);
   op->attestations[0] = *att;
+  att->signature = nullptr;
+  att->signature_len = 0;
   op->attestation_count = 1;
 }
 
@@ -655,7 +970,7 @@ TEST(TestLineage, UnboundMachineFailsClosedOnEndorsementPolicy) {
   endorsement_harness_t harness;
   endorsement_harness_setup(&harness);
   operation_t* op = make_signed_dedup_check_op(&harness);
-  attestation_t attestation;
+  attestation_t attestation = {0};
   issue_attestation(harness.parent_key, "child-red", "alice",
                     "role:writer", &attestation);
   attach_attestation(op, &attestation);
@@ -675,7 +990,7 @@ TEST(TestLineage, AttestationSignedByWrongParentFailsClosed) {
   operation_t* op = make_signed_dedup_check_op(&harness);
 
   // Fabricated: signed by a key that is NOT the machine's parent.
-  attestation_t forged;
+  attestation_t forged = {0};
   issue_attestation(harness.impostor_key, "child-red", "alice",
                     "role:writer", &forged);
   attach_attestation(op, &forged);
@@ -684,7 +999,7 @@ TEST(TestLineage, AttestationSignedByWrongParentFailsClosed) {
 
   // Right parent key but naming a DIFFERENT child.
   operation_t* wrong_child_op = make_signed_dedup_check_op(&harness);
-  attestation_t wrong_child;
+  attestation_t wrong_child = {0};
   issue_attestation(harness.parent_key, "child-blue", "alice",
                     "role:writer", &wrong_child);
   attach_attestation(wrong_child_op, &wrong_child);
@@ -704,7 +1019,7 @@ TEST(TestLineage, AttestationForWrongUserOrAttributesFailsClosed) {
 
   // Attestation names a different user than the op's signer.
   operation_t* wrong_user_op = make_signed_dedup_check_op(&harness);
-  attestation_t wrong_user;
+  attestation_t wrong_user = {0};
   issue_attestation(harness.parent_key, "child-red", "bob", "role:writer",
                     &wrong_user);
   attach_attestation(wrong_user_op, &wrong_user);
@@ -715,7 +1030,7 @@ TEST(TestLineage, AttestationForWrongUserOrAttributesFailsClosed) {
   // Attestation for the right user but an attribute list that does not
   // cover the endorsement.
   operation_t* unrelated_attrs_op = make_signed_dedup_check_op(&harness);
-  attestation_t unrelated_attrs;
+  attestation_t unrelated_attrs = {0};
   issue_attestation(harness.parent_key, "child-red", "alice", "role:reader",
                     &unrelated_attrs);
   attach_attestation(unrelated_attrs_op, &unrelated_attrs);
@@ -739,7 +1054,7 @@ TEST(TestLineage, MatchingAttestationAuthorizesEndorsementPolicy) {
                        "parent-root", "child-red");
   operation_t* op = make_signed_dedup_check_op(&harness);
 
-  attestation_t attestation;
+  attestation_t attestation = {0};
   issue_attestation(harness.parent_key, "child-red", "alice", "role:writer",
                     &attestation);
   attach_attestation(op, &attestation);
@@ -748,7 +1063,7 @@ TEST(TestLineage, MatchingAttestationAuthorizesEndorsementPolicy) {
   // A comma-separated attribute list covers the endorsement when it
   // CONTAINS the exact attribute among several.
   operation_t* covered_among_many = make_signed_dedup_check_op(&harness);
-  attestation_t multi;
+  attestation_t multi = {0};
   issue_attestation(harness.parent_key, "child-red", "alice",
                     "dept:red,role:writer,custody:video", &multi);
   attach_attestation(covered_among_many, &multi);
@@ -773,7 +1088,7 @@ TEST(TestLineage, UnsignedModeBOpRejectedOnEndorsementPolicy) {
   operation_t* op = operation_create(CRABS_OP_CHECK_DEDUP);
   memset(op->uuid, 0x42, CRABS_UUID_SIZE);
   ASSERT_NE(op, nullptr);
-  attestation_t attestation;
+  attestation_t attestation = {0};
   issue_attestation(harness.parent_key, "child-red", "alice", "role:writer",
                     &attestation);
   attach_attestation(op, &attestation);
@@ -3096,7 +3411,7 @@ TEST(TestLineage, DelegatedChildLosesEndorsementAfterAttestationExpiry) {
   register_child_render_handler(child);
 
   // The manifest ttl flows into the wrapper's expiry: expires = T0 + 60000.
-  attestation_t attestation;
+  attestation_t attestation = {0};
   ASSERT_EQ(crabs_issue_attestation(parent, &attestation, "child-delegated",
                                     "child-admin", "role:writer",
                                     g_test_clock_ms), CRABS_SUCCESS);
@@ -3121,7 +3436,7 @@ TEST(TestLineage, DelegatedChildLosesEndorsementAfterAttestationExpiry) {
 
   // Re-issue on the advanced clock (a fresh, still-live window) — the
   // endorsement authorizes again.
-  attestation_t renewed;
+  attestation_t renewed = {0};
   ASSERT_EQ(crabs_issue_attestation(parent, &renewed, "child-delegated",
                                     "child-admin", "role:writer",
                                     g_test_clock_ms), CRABS_SUCCESS);
@@ -3196,7 +3511,7 @@ TEST(TestLineage, DissolveVoidsEndorsementsImmediately) {
   state_set_time_source(&child->base_state, &g_test_clock_ops);
   register_child_render_handler(child);
 
-  attestation_t attestation;
+  attestation_t attestation = {0};
   ASSERT_EQ(crabs_issue_attestation(parent, &attestation, "child-delegated",
                                     "child-admin", "role:writer",
                                     g_test_clock_ms), CRABS_SUCCESS);
@@ -3222,7 +3537,7 @@ TEST(TestLineage, DissolveVoidsEndorsementsImmediately) {
   // cannot cross the severed lineage — dissolution voids endorsements
   // outright. New attestations cannot even be minted: the wrapper refuses a
   // non-ACTIVE lineage.
-  attestation_t renewed;
+  attestation_t renewed = {0};
   EXPECT_EQ(crabs_issue_attestation(parent, &renewed, "child-delegated",
                                     "child-admin", "role:writer",
                                     g_test_clock_ms),
@@ -3254,7 +3569,7 @@ TEST(TestLineage, RevokedChildCannotReceiveNewAttestations) {
 
   // ACTIVE: the wrapper issues with the manifest ttl.
   g_test_clock_ms = 1700000000000ULL;
-  attestation_t attestation;
+  attestation_t attestation = {0};
   ASSERT_EQ(crabs_issue_attestation(parent, &attestation, "child-red",
                                     "alice", "custody:child-red",
                                     g_test_clock_ms), CRABS_SUCCESS);
@@ -3287,6 +3602,7 @@ TEST(TestLineage, RevokedChildCannotReceiveNewAttestations) {
   // revocation stops ISSUING, it does not forge-void what was signed.
   EXPECT_TRUE(attestation_verify(state_node_public_key(parent, nullptr),
                                  "child-red", &attestation, g_test_clock_ms));
+  attestation_clear(&attestation);
 
   machine_blueprint_destroy(blueprint);
   attribute_machine_destroy(child);
@@ -4310,7 +4626,7 @@ TEST(TestLineage, ParentKeyUpdateNewKeyEndorsementSatisfies) {
             CRABS_SUCCESS);
 
   // Endorsement attestation signed with k2 (the parent's CURRENT node key).
-  attestation_t attestation;
+  attestation_t attestation = {0};
   ASSERT_EQ(crabs_issue_attestation(parent, &attestation, "child-delegated",
                                     "child-admin", "role:writer",
                                     g_test_clock_ms), CRABS_SUCCESS);
@@ -4337,7 +4653,12 @@ TEST(TestLineage, ParentKeyUpdateNewKeyEndorsementSatisfies) {
 
   // The SAME signer, SAME k2-signed attestation now authorizes via the
   // chain. (A fresh op shell — lamport monotonicity refuses a literal
-  // re-execution, unrelated to the endorsement gate.)
+  // re-execution, unrelated to the endorsement gate.) The first op's destroy
+  // released the moved signature block, so the identical attestation is
+  // re-issued for the second carrying op.
+  ASSERT_EQ(crabs_issue_attestation(parent, &attestation, "child-delegated",
+                                    "child-admin", "role:writer",
+                                    g_test_clock_ms), CRABS_SUCCESS);
   operation_t* op2 = operation_create("render");
   ASSERT_NE(op2, nullptr);
   strncpy(op2->signer_id, "child-admin", CRABS_MAX_USER_ID - 1);
@@ -4564,6 +4885,7 @@ TEST(TestLineage, AttestationKeyStampBindsVerificationToTip) {
                                                 restored, now));
   attestation_destroy(restored);
 
+  attestation_clear(&attestation);
   keychain_harness_destroy(&harness);
 }
 
@@ -4641,6 +4963,9 @@ TEST(TestLineage, AttestationRetiredKeyVerifiesNothing) {
                                                 &renewed, now));
 
   free(record);
+  attestation_clear(&retired_attestation);
+  attestation_clear(&forged);
+  attestation_clear(&renewed);
   keychain_harness_destroy(&harness);
 }
 
@@ -4673,6 +4998,7 @@ TEST(TestLineage, AttestationV1BodyRejected) {
   wire[4] = 0x01;  // u32le length prefix, then the u8 format version
   EXPECT_EQ(attestation_deserialize(wire, wire_len), nullptr);
 
+  attestation_clear(&attestation);
   keychain_harness_destroy(&harness);
 }
 
@@ -4866,6 +5192,7 @@ TEST(TestLineage, GenesisChainPinCarriesParentsSpawnVersion) {
   machine_blueprint_destroy(blueprint2);
   spawn_parent_destroy(&fresh_harness);
   free(record);
+  attestation_clear(&attestation);
   crypto_ecdsa_keypair_destroy(k2);
   attribute_machine_destroy(child);
   machine_blueprint_destroy(blueprint);

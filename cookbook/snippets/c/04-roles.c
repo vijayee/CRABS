@@ -79,9 +79,15 @@ int main(void) {
   alices->signer_key_version = alice_signer->key_version;
   serialized_buffer_t* alice_wire = crabs_serialize_for_signing(alices);
   assert(alice_wire != NULL);
-  assert(crypto_sign_operation(alice_key->private_key, alice_wire->data,
-                               alice_wire->len, alices->signature)
-         == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(alice_key->private_key, alice_wire->data,
+                               alice_wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(alices, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(alice_wire);
   assert(state_machine_execute(state, alices) == CRABS_SUCCESS);
   operation_destroy(alices);
@@ -99,9 +105,15 @@ int main(void) {
   mallorys->signer_key_version = mallory_signer->key_version;
   serialized_buffer_t* mallory_wire = crabs_serialize_for_signing(mallorys);
   assert(mallory_wire != NULL);
-  assert(crypto_sign_operation(mallory_key->private_key, mallory_wire->data,
-                               mallory_wire->len, mallorys->signature)
-         == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(mallory_key->private_key, mallory_wire->data,
+                               mallory_wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(mallorys, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(mallory_wire);
   assert(state_machine_execute(state, mallorys) == CRABS_ERR_UNAUTHORIZED);
   operation_destroy(mallorys);
@@ -120,9 +132,15 @@ int main(void) {
   forged->signer_key_version = alice_now->key_version;
   serialized_buffer_t* forged_wire = crabs_serialize_for_signing(forged);
   assert(forged_wire != NULL);
-  assert(crypto_sign_operation(eve_key->private_key, forged_wire->data,
-                               forged_wire->len, forged->signature)
-         == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(eve_key->private_key, forged_wire->data,
+                               forged_wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(forged, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(forged_wire);
   assert(state_machine_execute(state, forged) == CRABS_ERR_UNAUTHORIZED);
   operation_destroy(forged);

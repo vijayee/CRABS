@@ -168,6 +168,41 @@ static bool _lineage_public_key_equal(uint8_t sig_scheme_a,
   return memcmp(public_key_a, public_key_b, public_key_len_a) == 0;
 }
 
+// The scheme an attestation struct's signature verifies under. v2 bodies
+// predate the wire tag — their fixed 64-byte slot is always secp256k1; v3
+// structures carry their own scheme (validated against the registry on
+// every store path).
+static signature_scheme_e _attestation_effective_scheme(
+    const attestation_t* attestation) {
+  if (attestation->format_version <= CRABS_ATTESTATION_FORMAT_VERSION_LEGACY) {
+    return ECDSA_SECP256K1;
+  }
+  return (signature_scheme_e)attestation->sig_scheme;
+}
+
+crabs_error_e attestation_signature_set(attestation_t* attestation,
+                                        signature_scheme_e sig_scheme,
+                                        const uint8_t* signature,
+                                        uint32_t signature_len) {
+  if (attestation == NULL || signature == NULL || signature_len == 0 ||
+      signature_len > CRABS_MAX_SIG_SIZE ||
+      signature_len != crypto_dispatch_signature_size(sig_scheme)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  uint8_t* copy = get_clear_memory(signature_len);
+  if (copy == NULL) {
+    return CRABS_ERR_OOM;
+  }
+  memcpy(copy, signature, signature_len);
+  if (attestation->signature != NULL) {
+    free(attestation->signature);
+  }
+  attestation->signature = copy;
+  attestation->signature_len = signature_len;
+  attestation->sig_scheme = (uint8_t)sig_scheme;
+  return CRABS_SUCCESS;
+}
+
 crabs_error_e attestation_create(state_t* parent,
                                  attestation_t* attestation_out,
                                  const char* parent_id, const char* child_id,
@@ -187,16 +222,10 @@ crabs_error_e attestation_create(state_t* parent,
   }
   if (expires_at < now_ms) return CRABS_ERR_INVALID_PARAM;
 
-  // The attestation wire is the fixed secp256k1 form (CRABS_SIG_SIZE slot,
-  // ECDSA verification): snapshot v20 grew scheme-tagged identities, so a
-  // non-secp256k1 node key refuses here — fail closed rather than sign a
-  // P-384/PQ secret into a secp256k1 slot (scheme-tagged attestations are the
-  // follow-up wire task).
-  if (!state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
-    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
-  }
-
-  memset(attestation_out, 0, sizeof(*attestation_out));
+  // The caller's struct is written wholesale — it must be zero-initialized
+  // (or attestation_clear'ed) at the call site: create never frees memory it
+  // does not own, so a struct reused after a previous issue must have its
+  // signature block released by the caller first (attestation_clear).
   attestation_out->format_version = CRABS_ATTESTATION_FORMAT_VERSION;
   strncpy(attestation_out->parent_id, parent_id,
           sizeof(attestation_out->parent_id) - 1);
@@ -221,26 +250,49 @@ crabs_error_e attestation_create(state_t* parent,
   size_t body_len = _attestation_write_canonical_body(
       attestation_out, canonical_body, sizeof(canonical_body));
   if (body_len == 0) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+
+  // Scheme-generic signing (attestation wire v3): the scheme comes from the
+  // parent's CURRENT node identity — a P-384/PQ parent signs with its own
+  // identity instead of being gated to the fixed secp256k1 slot. The
+  // "parent must have a valid node identity" semantics stay: no installed
+  // key yields no signing material, and an unspecified identity cannot be
+  // dispatched — both fail closed here.
   uint32_t signing_key_len = 0;
   const uint8_t* signing_key =
       state_node_private_key(parent, &signing_key_len);
-  if (signing_key == NULL || signing_key_len != 32) {
+  if (signing_key == NULL) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  if (crypto_ecdsa_sign(signing_key, canonical_body, body_len,
-                        attestation_out->signature) != CRABS_SUCCESS) {
+  const signature_scheme_e signed_scheme =
+      (signature_scheme_e)state_node_sig_scheme(parent);
+  uint8_t signature[CRABS_MAX_SIG_SIZE];
+  uint32_t signature_len = 0;
+  if (crypto_dispatch_sign(signed_scheme, signing_key, signing_key_len,
+                           canonical_body, body_len, signature,
+                           sizeof(signature),
+                           &signature_len) != CRABS_SUCCESS) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (attestation_signature_set(attestation_out, signed_scheme, signature,
+                                signature_len) != CRABS_SUCCESS) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
   return CRABS_SUCCESS;
 }
 
-bool attestation_verify(const uint8_t parent_public_key[33],
-                        const char* child_id,
-                        const attestation_t* attestation, uint64_t now_ms) {
+bool attestation_verify_ex(const uint8_t* parent_public_key,
+                           uint32_t parent_public_key_len,
+                           signature_scheme_e expected_scheme,
+                           const char* child_id,
+                           const attestation_t* attestation, uint64_t now_ms) {
   if (parent_public_key == NULL || child_id == NULL || attestation == NULL) {
     return false;
   }
-  if (attestation->format_version != CRABS_ATTESTATION_FORMAT_VERSION) {
+  // Only the accepted wire families verify: the current tagged form and the
+  // byte-exact legacy v2 slot (whose effective scheme is secp256k1).
+  if (attestation->format_version != CRABS_ATTESTATION_FORMAT_VERSION &&
+      attestation->format_version !=
+          CRABS_ATTESTATION_FORMAT_VERSION_LEGACY) {
     return false;
   }
   if (attestation->not_before > now_ms || now_ms > attestation->expires_at) {
@@ -256,8 +308,24 @@ bool attestation_verify(const uint8_t parent_public_key[33],
   size_t body_len = _attestation_write_canonical_body(
       attestation, canonical_body, sizeof(canonical_body));
   if (body_len == 0) return false;
-  return crypto_ecdsa_verify(parent_public_key, canonical_body, body_len,
-                             attestation->signature);
+  // Scheme match is EXPLICIT, not just a length coincidence: the struct's
+  // effective scheme must equal the caller's expected scheme (a v2 struct
+  // is always secp256k1), so a P-384/ML-DSA attestation verified against a
+  // secp256k1 key — or any cross-scheme pairing — refuses here.
+  if (_attestation_effective_scheme(attestation) != expected_scheme) {
+    return false;
+  }
+  return crypto_dispatch_verify(expected_scheme, parent_public_key,
+                                parent_public_key_len, canonical_body,
+                                body_len, attestation->signature,
+                                attestation->signature_len) == CRABS_SUCCESS;
+}
+
+bool attestation_verify(const uint8_t parent_public_key[33],
+                        const char* child_id,
+                        const attestation_t* attestation, uint64_t now_ms) {
+  return attestation_verify_ex(parent_public_key, 33, ECDSA_SECP256K1,
+                               child_id, attestation, now_ms);
 }
 
 bool attestation_verify_by_lineage_key(const state_t* child_state,
@@ -283,33 +351,75 @@ bool attestation_verify_by_lineage_key(const state_t* child_state,
   if (attestation->parent_key_version != tip_entry->key_version) {
     return false;
   }
-  // Snapshot v20: chain keys are scheme-tagged; the attestation wire itself
-  // is the fixed secp256k1 form, so only a secp256k1 tip can verify one. A
-  // P-384/PQ tip (a parent that rotated onto the new identity wire) refuses
-  // fail-closed — its attestations are re-issued once the attestation wire
-  // grows its own scheme tag.
-  if (tip_entry->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
-      tip_entry->public_key_len != 33) {
+  // Wire v3: the attestation's effective scheme must match the chain TIP's
+  // tagged scheme with registry-exact key lengths — a secp tip verifying a
+  // secp (or byte-exact v2) attestation behaves identically to the pre-v3
+  // secp-only gate, while a P-384/PQ tip now accepts attestations signed
+  // under the matching identity. A cross-scheme pairing (e.g. an ML-DSA
+  // attestation against a secp tip) refuses fail-closed.
+  const signature_scheme_e effective_scheme =
+      _attestation_effective_scheme(attestation);
+  if (tip_entry->sig_scheme != (uint8_t)effective_scheme ||
+      tip_entry->public_key_len !=
+          crypto_dispatch_public_key_size(effective_scheme)) {
     return false;
   }
-  return attestation_verify(tip_entry->public_key,
-                            child_state->lineage_self_id, attestation,
-                            now_ms);
+  return attestation_verify_ex(tip_entry->public_key,
+                               tip_entry->public_key_len, effective_scheme,
+                               child_state->lineage_self_id, attestation,
+                               now_ms);
 }
 
 size_t attestation_serialize(const attestation_t* attestation,
                              uint8_t* out_buf, size_t buf_len) {
   if (attestation == NULL || out_buf == NULL) return 0;
+  // Pre-write gate: an unsigned struct or an empty/misregistered signature
+  // is structural garbage — refuse rather than emit an unverifiable image.
+  if (attestation->signature == NULL) return 0;
+  uint32_t signature_wire_len = 0;
+  if (attestation->format_version == CRABS_ATTESTATION_FORMAT_VERSION_LEGACY) {
+    // Byte-exact legacy emission: v2 re-serializes to the fixed 64-byte
+    // secp256k1 slot its reader expects — nothing else is a valid v2 form.
+    if (attestation->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
+        attestation->signature_len != CRABS_SIG_SIZE) {
+      return 0;
+    }
+    signature_wire_len = CRABS_SIG_SIZE;
+  } else if (attestation->format_version ==
+             CRABS_ATTESTATION_FORMAT_VERSION) {
+    // Tagged emission: registry-exact signature size (crypto_dispatch gates
+    // every other tag consumer the same way).
+    signature_wire_len = crypto_dispatch_signature_size(
+        (signature_scheme_e)attestation->sig_scheme);
+    if (signature_wire_len == 0 ||
+        attestation->signature_len != signature_wire_len) {
+      return 0;
+    }
+    signature_wire_len = attestation->signature_len;
+  } else {
+    return 0;
+  }
+
   uint8_t canonical_body[CRABS_ATTESTATION_BODY_MAX];
   size_t body_len = _attestation_write_canonical_body(
       attestation, canonical_body, sizeof(canonical_body));
   if (body_len == 0) return 0;
   // u32le total length of everything that follows the prefix.
-  uint32_t total_len = (uint32_t)(body_len + CRABS_SIG_SIZE);
+  uint32_t total_len =
+      (uint32_t)(body_len + signature_wire_len +
+                 (attestation->format_version == CRABS_ATTESTATION_FORMAT_VERSION
+                      ? CRABS_ATTESTATION_TAG_BYTES
+                      : 0));
   if (buf_len < 4 + total_len) return 0;
   _lineage_u32le_write(out_buf, total_len);
   memcpy(out_buf + 4, canonical_body, body_len);
-  memcpy(out_buf + 4 + body_len, attestation->signature, CRABS_SIG_SIZE);
+  size_t offset = 4 + body_len;
+  if (attestation->format_version == CRABS_ATTESTATION_FORMAT_VERSION) {
+    out_buf[offset++] = attestation->sig_scheme;
+    _lineage_u32le_write(out_buf + offset, attestation->signature_len);
+    offset += CRABS_ATTESTATION_TAG_BYTES - 1;
+  }
+  memcpy(out_buf + offset, attestation->signature, attestation->signature_len);
   return 4 + total_len;
 }
 
@@ -317,9 +427,10 @@ attestation_t* attestation_deserialize(const uint8_t* buf, size_t len) {
   if (buf == NULL) return NULL;
   size_t offset = 0;
   uint32_t total_len;
-  // The prefix must claim exactly the bytes that follow it. Floor: the
-  // signature plus the v2 fixed section (u8 version + not_before +
-  // expires_at + parent_key_version stamp).
+  // The prefix must claim exactly the bytes that follow it. Floor: a
+  // signature region plus the fixed section (u8 version + not_before +
+  // expires_at + parent_key_version stamp) — the legacy 64-byte slot is the
+  // smallest signature region both encodings can carry.
   if (!_lineage_u32le_read(buf, len, &offset, &total_len) ||
       total_len != len - 4 ||
       total_len < CRABS_SIG_SIZE + 1 + 16 + 8) {
@@ -328,7 +439,10 @@ attestation_t* attestation_deserialize(const uint8_t* buf, size_t len) {
   uint8_t format_version;
   if (offset + 1 > len) return NULL;
   format_version = buf[offset++];
-  if (format_version != CRABS_ATTESTATION_FORMAT_VERSION) return NULL;
+  if (format_version != CRABS_ATTESTATION_FORMAT_VERSION &&
+      format_version != CRABS_ATTESTATION_FORMAT_VERSION_LEGACY) {
+    return NULL;
+  }
 
   attestation_t* attestation = get_clear_memory(sizeof(*attestation));
   attestation->format_version = format_version;
@@ -344,18 +458,79 @@ attestation_t* attestation_deserialize(const uint8_t* buf, size_t len) {
       _lineage_u64le_read(buf, len, &offset, &attestation->not_before) &&
       _lineage_u64le_read(buf, len, &offset, &attestation->expires_at) &&
       _lineage_u64le_read(buf, len, &offset,
-                          &attestation->parent_key_version) &&
-      offset + CRABS_SIG_SIZE == len;
-  if (parsed) {
+                          &attestation->parent_key_version);
+  if (!parsed) {
+    free(attestation);
+    return NULL;
+  }
+
+  if (format_version == CRABS_ATTESTATION_FORMAT_VERSION_LEGACY) {
+    // Byte-exact v2 read: the fixed 64-byte slot maps to the secp256k1 tag.
+    if (offset + CRABS_SIG_SIZE != len) {
+      free(attestation);
+      return NULL;
+    }
+    attestation->sig_scheme = (uint8_t)ECDSA_SECP256K1;
+    attestation->signature = get_clear_memory(CRABS_SIG_SIZE);
+    if (attestation->signature == NULL) {
+      free(attestation);
+      return NULL;
+    }
     memcpy(attestation->signature, buf + offset, CRABS_SIG_SIZE);
+    attestation->signature_len = CRABS_SIG_SIZE;
     return attestation;
   }
-  free(attestation);
-  return NULL;
+
+  // Tagged read: scheme(1) + sig_len(4le) + sig bytes, registry-exact and
+  // bounds-checked BEFORE any signature allocation (an over-long claimed
+  // length must never reach get_clear_memory), and an empty signature
+  // refuses.
+  if (offset + 1 > len) {
+    free(attestation);
+    return NULL;
+  }
+  const signature_scheme_e signature_scheme =
+      (signature_scheme_e)buf[offset++];
+  const uint32_t registry_signature_size =
+      crypto_dispatch_signature_size(signature_scheme);
+  if (registry_signature_size == 0) {
+    free(attestation);
+    return NULL;
+  }
+  uint32_t signature_len = 0;
+  if (!_lineage_u32le_read(buf, len, &offset, &signature_len) ||
+      signature_len != registry_signature_size ||
+      offset + signature_len != len) {
+    free(attestation);
+    return NULL;
+  }
+  attestation->signature = get_clear_memory(signature_len);
+  if (attestation->signature == NULL) {
+    free(attestation);
+    return NULL;
+  }
+  memcpy(attestation->signature, buf + offset, signature_len);
+  attestation->signature_len = signature_len;
+  attestation->sig_scheme = (uint8_t)signature_scheme;
+  return attestation;
+}
+
+void attestation_clear(attestation_t* attestation) {
+  if (attestation == NULL) return;
+  // Signatures are public material, but the blocks live in the same
+  // freed-memory hygiene class as every other heap signature store here.
+  if (attestation->signature != NULL) {
+    OPENSSL_cleanse(attestation->signature, attestation->signature_len);
+    free(attestation->signature);
+  }
+  attestation->signature = NULL;
+  attestation->signature_len = 0;
+  attestation->sig_scheme = 0;
 }
 
 void attestation_destroy(attestation_t* attestation) {
   if (attestation == NULL) return;
+  attestation_clear(attestation);
   free(attestation);
 }
 

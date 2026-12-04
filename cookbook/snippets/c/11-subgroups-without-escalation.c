@@ -120,9 +120,15 @@ int main(void) {
   dissolve->payload_size = (uint32_t)strlen("billing-team");
   serialized_buffer_t* dissolve_wire = crabs_serialize_for_signing(dissolve);
   assert(dissolve_wire != NULL);
-  assert(crypto_sign_operation(dissolver_key->private_key, dissolve_wire->data,
-                               dissolve_wire->len, dissolve->signature)
-         == CRABS_SUCCESS);
+  {
+      uint8_t op_signature[CRABS_SIG_SIZE];
+      assert(crypto_sign_operation(dissolver_key->private_key, dissolve_wire->data,
+                               dissolve_wire->len,
+                             op_signature) == CRABS_SUCCESS);
+      assert(operation_signature_set(dissolve, op_signature,
+                                        CRABS_SIG_SIZE) ==
+             CRABS_SUCCESS);
+    }
   serialized_buffer_destroy(dissolve_wire);
   assert(state_machine_execute(&parent->base_state, dissolve)
          == CRABS_SUCCESS);

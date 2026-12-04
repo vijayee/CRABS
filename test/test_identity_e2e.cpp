@@ -11,9 +11,10 @@
 //     the machine verifies them (keyring resolution), and the machine
 //     snapshot round-trips (save -> reload -> keep verifying) with a
 //     scheme-tagged trailer the P-384/PQ public key authenticates.
-//   - The fixed-wire artifact gates (attestation family) refuse non-secp256k1
-//     identities with a clear refusal — pinning the documented secp256k1
-//     boundary (scheme-tagged artifact wires are the follow-up wire task).
+//   - The attestation wire family (v3) mints for non-secp256k1 identities:
+//     the scheme tag rides on the wire, so a P-384 machine attests with its
+//     own node identity (phase-3b wire break; the former secp-only gate is
+//     lifted).
 //   - crypto_dispatch_sign(ECDSA_SECP256K1) resolves to the same primitive
 //     and 64-byte wire shape as legacy crypto_ecdsa_sign (ECDSA nonces are
 //     randomized, so bit-equality across separate signing calls is not a
@@ -351,22 +352,46 @@ TEST_F(TestIdentityE2E, MlDsaNodeKeyE2EOpsSignVerifyPersist) {
   state_destroy(reloaded_state);
 }
 
-// The fixed attestation wire stays the documented secp256k1 boundary: a
-// machine with a P-384 node identity gets a CLEAR refusal when it cannot
-// mint that artifact family (gate kept; scheme-tagged artifact wires are the
-// follow-up wire task — see the plan/spec deferral notes). The same call
-// succeeds for a secp256k1 identity, proving the refusal is the wire family
-// boundary, not a general PQ refusal.
-TEST_F(TestIdentityE2E, AttestationRefusalForP384Documented) {
+// Wire v3: the attestation family carries its own scheme tag, so a machine
+// with a P-384 node identity MINTS attestations under that identity (the
+// former secp-only gate is lifted) and the tagged signature verifies back —
+// including through a wire round trip. The same call succeeds for a
+// secp256k1 identity, whose tagged image maps sig_scheme = ECDSA_SECP256K1.
+TEST_F(TestIdentityE2E, AttestationMintsForTaggedSchemes) {
   ASSERT_TRUE(_identity_machine_create(ECDSA_P384, "admin", &machine_env));
   state_t* p384_state = &machine_env.machine->base_state;
-  attestation_t attestation;
-  memset(&attestation, 0, sizeof(attestation));
+  attestation_t attestation = {0};
   const uint64_t now_ms = 1000;
-  EXPECT_EQ(attestation_create(p384_state, &attestation, "parent_id",
+  ASSERT_EQ(attestation_create(p384_state, &attestation, "parent_id",
                                "child_id", "admin", "attr:value",
                                now_ms, now_ms + 60000),
-            CRABS_ERR_CRYPTOGRAPHIC_ERROR);
+            CRABS_SUCCESS);
+  EXPECT_EQ(attestation.sig_scheme, (uint8_t)ECDSA_P384);
+  EXPECT_EQ(attestation.signature_len, (uint32_t)CRABS_P384_SIG_SIZE);
+  EXPECT_EQ(attestation.format_version, CRABS_ATTESTATION_FORMAT_VERSION);
+  EXPECT_TRUE(attestation_verify_ex(machine_env.pk, machine_env.pk_len,
+                                    ECDSA_P384, "child_id", &attestation,
+                                    now_ms));
+
+  // Tagged wire round trip.
+  uint8_t wire[CRABS_ATTESTATION_WIRE_MAX];
+  size_t wire_len = attestation_serialize(&attestation, wire, sizeof(wire));
+  ASSERT_GT(wire_len, 0u);
+  attestation_t* restored = attestation_deserialize(wire, wire_len);
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(restored->sig_scheme, (uint8_t)ECDSA_P384);
+  EXPECT_EQ(restored->signature_len, (uint32_t)CRABS_P384_SIG_SIZE);
+  EXPECT_TRUE(attestation_verify_ex(machine_env.pk, machine_env.pk_len,
+                                    ECDSA_P384, "child_id", restored,
+                                    now_ms));
+  attestation_destroy(restored);
+
+  // Cross-scheme refusal: the P-384 attestation does not verify as secp —
+  // nor against a wrong-size key of a registered scheme.
+  EXPECT_FALSE(attestation_verify_ex(machine_env.pk, machine_env.pk_len,
+                                     ECDSA_SECP256K1, "child_id",
+                                     &attestation, now_ms));
+  attestation_clear(&attestation);
   _identity_machine_destroy(&machine_env);
 
   ASSERT_TRUE(_identity_machine_create(ECDSA_SECP256K1, "admin", &machine_env));
@@ -375,6 +400,9 @@ TEST_F(TestIdentityE2E, AttestationRefusalForP384Documented) {
                                "child_id", "admin", "attr:value",
                                now_ms, now_ms + 60000),
             CRABS_SUCCESS);
+  EXPECT_EQ(attestation.sig_scheme, (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(attestation.signature_len, (uint32_t)CRABS_SIG_SIZE);
+  attestation_clear(&attestation);
 }
 
 // Routing through the dispatch layer is wire-identical for ECDSA_SECP256K1:

@@ -3024,9 +3024,10 @@ TEST(ShellTokenizer, SingleQuotesAndMixedArgs) {
 // P2 Task 5: opt-in node identity scheme (--node-key-scheme)
 // ============================================================
 // The CLI default node key STAYS secp256k1 (behavior-preserving: the
-// fixed-wire artifact families — attestations, tombstones, genesis
-// signatures, key envelopes — refuse non-secp256k1 identities). The opt-in
-// schemes mint through the dispatch layer, sign ops through the scheme-tagged
+// remaining fixed-wire artifact families — tombstones, genesis signatures,
+// secp-mode key envelopes — refuse non-secp256k1 identities; attestations
+// grew their own scheme tag in the phase-3b wire break). The opt-in schemes
+// mint through the dispatch layer, sign ops through the scheme-tagged
 // keyring custody, and persist a scheme-tagged snapshot trailer.
 
 TEST_F(TestCLI, InitNodeKeySchemeP384OperatesAndSaves) {

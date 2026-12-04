@@ -139,10 +139,10 @@ cli_result_e cli_node_init(cli_node_t* node, const char* admin_id);
 // scheme mints through the dispatch layer and installs the identity via
 // attribute_machine_create_ex + state_set_node_key_ex, which also syncs the
 // state's crypto_config.sig_write_scheme to the identity scheme. NOTE the
-// documented secp256k1 boundary of the fixed-wire artifact families
-// (attestations, dissolution tombstones, genesis signatures, key envelopes):
-// a non-secp256k1 identity rotates/snapshots/signs OPS but cannot mint those
-// artifacts (attestation_create and friends refuse fail-closed).
+// remaining fixed-wire artifact boundaries (dissolution tombstones, genesis
+// signatures, secp-mode key envelopes): a non-secp256k1 identity
+// rotates/snapshots/signs OPS and (since the attestation wire grew its own
+// scheme tag) mints attestations, but cannot mint the remaining ones.
 cli_result_e cli_node_init_ex(cli_node_t* node, const char* admin_id,
                               signature_scheme_e node_key_scheme);
 cli_result_e cli_node_load(cli_node_t* node, const char* path);
