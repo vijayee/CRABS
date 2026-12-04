@@ -3800,18 +3800,24 @@ class Node {
     if (skBytes === 0) {
       throw crabsError(0x5003, label);   // invalid_param — unserved scheme id
     }
-    const keyId = typeof opts.keyId === 'string' ? opts.keyId : '';
     // ALL staging inside the try: an OOM throw must still zeroize the secret.
     let secretKey = 0;
+    let keyIdPtr = 0;
     try {
+      // keyId must cross the ABI as a NUL-terminated wasm-heap char* —
+      // passing the JS string itself coerces to 0/NULL, which would silently
+      // drop an explicit keyId onto the default-key fallback (registerKey
+      // stages its keyId the same writeString way). Omitted/empty → 0 (NULL),
+      // which the C seam treats as the default-key fallback.
+      keyIdPtr = writeString(M, opts.keyId || '');
       secretKey = stageSecretHex(M, opts.secretKeyHex, skBytes,
                                  label, 'opts.secretKeyHex');
       const rc = M._crabs_wasm_sign_operation_ex(
-          this._am, op._ptr, schemeId, keyId, secretKey, skBytes);
+          this._am, op._ptr, schemeId, keyIdPtr, secretKey, skBytes);
       wrapRc(rc, label);
     } finally {
       if (secretKey) M.HEAPU8.fill(0, secretKey, secretKey + skBytes);
-      freeAll(M, secretKey);
+      freeAll(M, keyIdPtr, secretKey);
     }
   }
 

@@ -5093,7 +5093,11 @@ private:
     }
     // sig_scheme + key_id are IN the canonical signed bytes
     // (serialization.c): stamp BEFORE serialization. An explicit keyId wins;
-    // otherwise fall back to the signer's keyring default.
+    // otherwise fall back to the signer's keyring default. NOTE: this
+    // re-implements the wasm seam body (crabs_wasm_sign_operation_ex)
+    // rather than forwarding like bindings-core.js does — keyId arrives as
+    // a positional N-API string (std::string → strncpy), so the wasm
+    // ABI's string→char* staging hazard has no node-side counterpart.
     std::string resolved_key_id =
         info.Length() > 3 && !info[3].IsUndefined()
             ? require_js_string(info[3], ctx, "keyId") : std::string();

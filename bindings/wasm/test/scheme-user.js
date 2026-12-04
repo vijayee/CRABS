@@ -204,6 +204,74 @@ function hexToBytes(hex) {
   assert.strictEqual(node.listKeys('p384user').length, 4,
     'the default key still signs and executes after the first registration');
 
+  // ------------------------------------------------------------------
+  // signEx explicit keyId staging (regression): the keyId must cross the
+  // wasm ABI as a NUL-terminated char* — passing the JS string coerces to
+  // NULL and the C seam silently falls back to the keyring DEFAULT key.
+  // Mode A resolves the op's key_id against the keyring at execute, so a
+  // signature made with the named key's own secret executes while the SAME
+  // key_id paired with the DEFAULT key's secret refuses (unauthorized —
+  // the canonical form covers key_id + sig_scheme, so the mismatched
+  // signature fails the named key's trial). Pre-fix, the explicit-keyId op
+  // below refused too: the string→NULL coercion re-named the op 'bootstrap'
+  // and verified against the wrong key.
+  // ------------------------------------------------------------------
+  const buildRegisterKeyOp = async (userId, schemeId, payloadKeyId,
+                                    registerMaterial) => {
+    const config = `key_id=${payloadKeyId};scheme=${schemeId}` +
+      `;public_key_len=${registerMaterial.publicKeyHex.length / 2}`;
+    const configBytes = Buffer.from(config, 'utf8');
+    const pkBytes = hexToBytes(registerMaterial.publicKeyHex);
+    const payload = new Uint8Array(configBytes.length + 1 + pkBytes.length);
+    payload.set(configBytes, 0);
+    payload[configBytes.length] = 0;
+    payload.set(pkBytes, configBytes.length + 1);
+    const op = await Operation.create('__register_key__');
+    op.signerId = userId;
+    op.payload = payload;
+    return op;
+  };
+
+  // Explicit keyId 'w1' + 'w1's OWN secret: Mode A resolves 'w1' → verifies.
+  const p384Fifth = await Dispatch.keygen('ecdsa-p384');
+  const explicitKeyOp = await buildRegisterKeyOp(
+      'p384user', 0x0E, 'x1', p384Fifth);
+  node.signEx(explicitKeyOp, {
+    scheme: 'ecdsa-p384',
+    keyId: 'w1',
+    secretKeyHex: p384Second.secretKeyHex,
+  });
+  node.execute(explicitKeyOp);
+  assert.strictEqual(node.listKeys('p384user')[0].keyId, 'x1',
+    'an op signed with an EXPLICIT keyId executes under the named key');
+
+  // The SAME keyId paired with the DEFAULT key's secret: the named-key
+  // trial fails (wrong signer material) → unauthorized.
+  const mismatchedKeyOp = await buildRegisterKeyOp(
+      'p384user', 0x0E, 'x2', p384Fifth);
+  node.signEx(mismatchedKeyOp, {
+    scheme: 'ecdsa-p384',
+    keyId: 'w1',
+    secretKeyHex: p384.secretKeyHex,   // the 'bootstrap' key's secret
+  });
+  assert.throws(() => node.execute(mismatchedKeyOp), /unauthorized/,
+    'a keyId-named signature with the wrong key material refuses');
+  assert.strictEqual(node.listKeys('p384user')[0].keyId, 'x1',
+    'the refused op registers nothing');
+
+  // Omitted keyId STILL falls back to the keyring default ('bootstrap') —
+  // the fix must not break the NULL path.
+  const p384Sixth = await Dispatch.keygen('ecdsa-p384');
+  const defaultKeyOp = await buildRegisterKeyOp(
+      'p384user', 0x0E, 'x3', p384Sixth);
+  node.signEx(defaultKeyOp, {
+    scheme: 'ecdsa-p384',
+    secretKeyHex: p384.secretKeyHex,
+  });
+  node.execute(defaultKeyOp);
+  assert.strictEqual(node.listKeys('p384user')[0].keyId, 'x3',
+    'an op signed WITHOUT keyId executes under the default key');
+
   assert.throws(() => node.signEx({}, { scheme: 'ecdsa-p384',
     secretKeyHex: 'a'.repeat(P384_SK_HEX_BYTES) }),
     /expected an Operation from this module/, 'signEx refuses foreign ops');
