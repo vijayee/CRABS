@@ -366,7 +366,7 @@ export interface AbeKey {
  * secp256k1 form). These wrapper surfaces remain secp-exact — attach
  * (Operation.addAttestation) still refuses signature_len != 64 with the
  * typed error — so a scheme-tagged attestation parses but will not attach
- * here; PQ attestation attach is a follow-on (Phase 3b bindings work).
+ * here; PQ attestation attach is a follow-on binding-parity task (still deferred after Phase 3b).
  */
 export interface AttestationFields {
   parentId: string;
@@ -445,7 +445,7 @@ export interface Operation {
   // Phase 3b wire note: the wire may now carry v3 scheme-tagged
   // attestations (P-384/ML-DSA signatures), but attach stays secp-exact —
   // a signature_len != 64 refuses with the typed error. PQ attestation
-  // attach is a follow-on (Phase 3b bindings work).
+  // attach is a follow-on binding-parity task (still deferred after Phase 3b).
   addAttestation(attestation: AttestationFields): this;
   /** Wire bytes of the op as currently staged (sign first, then serialize). */
   serialize(): Buffer;
@@ -1709,7 +1709,7 @@ export interface Node {
    * Phase 3b wire note: a v3 scheme-tagged attestation (P-384/ML-DSA
    * signature) parses fine but will NOT attach — addAttestation stays
    * secp-exact (signature_len != 64 refuses, typed error); PQ attestation
-   * attach is a follow-on (Phase 3b bindings work).
+   * attach is a follow-on binding-parity task (still deferred after Phase 3b).
    */
   attestationFromWire(wire: Buffer): AttestationFields;
 

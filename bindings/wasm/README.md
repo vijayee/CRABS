@@ -159,7 +159,10 @@ Phase 3a exposes the PQ crypto core (spec: `docs/superpowers/specs/2026-12-03-po
   `.decrypt(config, envelope, { classicalSecretKeyHex, kemSecretKeyHex? })`;
   `KeyEnvelope.generateSigningKeypair(scheme)` and
   `generateMlkem768Keypair()` mint the raw key material. The legacy
-  `mintKeyEnvelope`/`decryptKeyEnvelope` flows stay byte-compatible.
+  `decryptKeyEnvelope` flow stays byte-compatible; as of Phase 3b the
+  `mintKeyEnvelope` wire is ALWAYS the unified v4 form (signed with the
+  installed identity scheme, sealed per recipient capability — a secp
+  recipient gets v4 `enc_alg 0x00`).
 - **Content** — dual-split seal/open (`Content.seal`/`Content.open`, wire
   `CCS1`): a fresh content key split HKDF-style and sealed under an ABE
   policy PLUS an ML-KEM-768 encapsulation of the reader's seal key; open
@@ -186,7 +189,8 @@ Phase 3a exposes the PQ crypto core (spec: `docs/superpowers/specs/2026-12-03-po
   (`deserialize { dropNodeKey: true }` drops even that). The wrapper op
   seams (triggers, OT appliers, equivocation reports, define-op) sign with
   the INSTALLED identity through the dispatch layer — after a PQ re-key
-  they mint scheme-tagged ops the machine's verify accepts (Phase 3b);
+  they mint scheme-tagged ops the machine's verify accepts (landed in
+  Phase 3b);
   `setNodeKey` also re-keys the bootstrap admin's registered capability so
   those ops resolve. On the keyring-less secp256k1 mint the seams keep the
   legacy unstamped 64-byte shape (byte-identical signing serialization).

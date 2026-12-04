@@ -52,3 +52,28 @@ Full artifact pipeline; both binding suites + native + KATs; spec §deferrals re
 | Snapshot v21 breaks v20 fixtures | v20/v19 reads retained + surgery tests for each retained version (phase-2 discipline) |
 | Tombstone/attestation caps change transport ceilings | recompute with CRABS_MAX_SIG_SIZE; bound readers before alloc (bounds-before-alloc rule) |
 | Node wrapper behavior change for PQ machines | Task 5b pins secp byte-identity + existing PQ-rekey fail-closed tests replaced by success tests |
+
+---
+
+### Execution notes (as landed)
+
+- **Task 1 — Attestation v0x03 scheme-tagged signature: DONE** (d19f097). `CRABS_ATTESTATION_FORMAT_VERSION` 0x02→0x03; post-body `sig_scheme(1)+sig_len(4le)+sig` with registry-exact size validation on write AND read; 0x02 reads the fixed 64-byte slot byte-exact (mapped ECDSA_SECP256K1); `attestation_t.signature` became pointer+len+scheme (single-store setter, cleanse-on-release); `attestation_verify_ex` (legacy `attestation_verify` keeps its secp-only pin); op-carried attestation wire (serialization.c) handles both versions with truncation sweeps.
+- **Task 2 — Dissolution tombstone scheme tags: DONE** (243133f; docs precision a365335; disambiguation wording + sign-failure zeroing 0cc34ff). Tagged body version byte **0x10** (see decisions below); v1 reads byte-exact; `signature_out[CRABS_SIG_SIZE]` → pointer+len+scheme; `CRABS_DISSOLUTION_WIRE_MAX` = larger of legacy/tagged encodings bounded by `CRABS_MAX_SIG_SIZE`; receiver parses both versions, tip-only verify unchanged.
+- **Task 3 — Spawn/genesis snapshot v21: DONE** (81f0fc8). `genesis_attestation_signature[CRABS_SIG_SIZE]` → pointer+len+scheme on `child_manifest_entry_t`; v21 child-manifest writes `sig_scheme(1)+sig_len(4le)+sig`, v20/v19 reads map fixed-64 → secp; `CRABS_SERIAL_VERSION` 20→21; `lineage_spawn_machine` signs genesis with the identity scheme; v20 fixture surgery tests per the phase-2 discipline.
+- **Task 4 — v4 envelope minting for PQ signers: DONE** (d467879; naming/composition refactor 2fcf5e0). Mint/refresh switched to `crypto_key_envelope_create_ex` via a shared mint composition helper; recipient capability pins enc_alg (write mask still gates); the Phase-1 `create_ex` refusal of the legacy alg lifted via the new write enum **`CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4` (id 3)** — enc_alg 0x00 writes now legal for secp recipients; both alg paths pinned in tests.
+- **Task 5 — Custody + wrapper seams: DONE** (db784c0; re-key fix 1860a14). 5a: `key import --scheme {secp256k1|p384|mldsa65} [--key-id]` — variable hex decode through `state_set_node_key_ex`, v20-trailer verify lifts off the secp pin only when the imported scheme matches, legacy syntax byte-unchanged. 5b: node/wasm wrapper op seams (createTrigger/OtOpExecute/reportEquivocation/defineOperationType + wasm sign-with-node-key) sign with the INSTALLED identity through crypto_dispatch (scheme/identity mismatch refuses); secp output pinned byte-identical; `node_key_` kept for mint-compat but bypassed for non-secp signing. Follow-up hardening (1860a14): re-key refuses custody on a REVOKED identity and preserves the live default key against concurrent replacement, with new identity-e2e tests.
+- **Task 6 — Pipeline + docs + closeout: DONE** (this commit). Full pipeline rerun off the pinned deps archives; all four wasm consumers verified sha256-identical (`build-wasm/`, `bindings/wasm/`, `examples/video_platform_p2p/public/`, `cookbook/site/dist/assets/wasm/`); tracked `bindings/wasm/{crabs.wasm,crabs.dev.wasm}` drift committed; node addon rebuilt; native full suite + both binding suites green; ASan spot pass on the lineage/attestation/serialization suites; spec §deferrals rewritten (3b landed; remaining deferrals listed there).
+
+### Notable decisions
+
+- **Tombstone 0x10 discriminator** — the tagged tombstone reuses the legacy body layout with a prepended `u8 body_version = 0x10`; the value is deliberately ABOVE every legal legacy leading byte, so the reader resolves v1 vs v2 from the version byte alone without lookahead. Covered by the `CRABS_DISSOLUTION_FORMAT_VERSION` disambiguation rule in `src/Lineage/lineage.h`.
+- **Genesis hash-as-message for PQ** — the genesis attestation signature signs the genesis hash VALUE directly. EC schemes have no digest-input ambiguity and PQ schemes can't re-derive the legacy over-bytes form, so both signer families dispatch the stored hash as the message and the verifier mirrors it scheme-neutrally (no per-scheme serialization of pre-image bytes).
+- **v4-secp write enum id 3** — enabling `enc_alg 0x00` writes is not a format change: 0x00 was always a defined v4 alg with working accept bits; the lift is a writer-side policy change expressed as the new `CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4` config value (id 3), completing the 0x04 unified-format design.
+- **Re-key REVOKED refusal + default preservation** — a re-key against a revoked custody identity now refuses (fail-closed) instead of succeeding silently, and the live default key write is preserved against concurrent replacement (the fix commit 1860a14 with identity-e2e).
+
+### Self-review checklist (fill at execution end)
+
+- [x] Artifact freshness: full pipeline + consumers recopied, sha256-pinned, tracked drift committed
+- [x] All suites green on fresh artifacts (native + wasm + node; ASan spot pass on lineage/attestation/serialization)
+- [x] Spec §deferrals rewritten (3b LANDED with SHAs d19f097..1860a14; remaining = dual-split property-harness extension, lattice CP-ABE, per-machine lineage PQ keys, SLH-DSA, PQ raft transport)
+- [x] Plan checkboxes + execution notes + notable decisions recorded

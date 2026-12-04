@@ -286,8 +286,10 @@ warning — so keep it out of logs and generic at-rest storage.
   `serialize()` / `deserialize(wire)` / `verify(config, nodePublicKeyHex,
   expectedScheme, envelope, nowMs?)` / `decrypt(config, envelope, options)`;
   material seams `generateSigningKeypair(scheme)` and
-  `generateMlkem768Keypair()`. Legacy `mintKeyEnvelope`/`decryptKeyEnvelope`
-  flows stay byte-compatible.
+  `generateMlkem768Keypair()`. Legacy `decryptKeyEnvelope` stays
+  byte-compatible; as of Phase 3b the `mintKeyEnvelope` wire is ALWAYS the
+  unified v4 form (signed with the installed identity scheme, sealed per
+  recipient capability — a secp recipient gets v4 `enc_alg 0x00`).
 - **Content** — `Content.seal(...)`/`Content.open(...)`: the dual-split
   (HKDF-split CEK → ABE policy + ML-KEM backstop) container alongside the
   ABE-only path; config conventions mirror KeyEnvelope (open's packed
@@ -307,7 +309,7 @@ warning — so keep it out of logs and generic at-rest storage.
   drops even that). The wrapper op seams (triggers, OT appliers,
   equivocation reports, define-op) sign with the INSTALLED identity through
   the dispatch layer — after a PQ re-key they mint scheme-tagged ops the
-  machine's verify accepts (Phase 3b); `setNodeKey` also re-keys the
+  machine's verify accepts (landed in Phase 3b); `setNodeKey` also re-keys the
   bootstrap admin's registered capability so those ops resolve. On the
   keyring-less secp256k1 mint the seams keep the legacy unstamped 64-byte
   shape (byte-identical signing serialization).
