@@ -7674,6 +7674,319 @@ public:
 };
 
 // ============================================================
+// Dispatch — scheme-generic signature seams (phase-3a bindings parity,
+// Task 4)
+// ============================================================
+//
+// The scheme-parameterized surface over Crypto/crypto_dispatch.c (the
+// sig_scheme registry): the SAME seam native code uses, so this binding
+// carries zero per-scheme crypto and zero size tables — every exact size is
+// read from the registry at call time, and the scheme NAMES reuse the
+// KeyEnvelope::kSchemeShapes map Task 1 pinned. Scheme arguments accept the
+// name form ('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65') or a raw
+// signature_scheme_e number (0x01 secp256k1 / 0x09 mldsa65 / 0x0E p384),
+// mirroring rotateKey's word-or-id convention; a registered-name typo
+// refuses (no aliasing) and an unserved raw id refuses invalid_param.
+//
+// The JS surface shape mirrors KeyEnvelope.generateSigningKeypair (Task 2):
+// hex strings for keys/signatures, and secretKeyHex IS THE KEY — every
+// decoded copy (and its hex source) is cleansed via SecretBytesGuard.
+//
+// NOTE (frozen legacy): the legacy KeyPair class is the machine identity
+// path and stays as-is; this class is the scheme-generic MATERIAL surface.
+//
+// Failure surfacing: verify maps the wrong-signature refusal codes to FALSE
+// (a wrong signature is the ANSWER to the question, per the KeyEnvelope.
+// verify convention) — the code is per-scheme (ECDSA vtables surface
+// cryptographic_error; the ML-DSA path mirrors the op-signature convention
+// and surfaces unauthorized) — and throws every other code verbatim:
+// wrong-length key/sig blobs, empty messages and unknown/unserved schemes
+// are invalid_param. validatePublicKey is boolean at every layer: a
+// wrong-LENGTH blob (the length the caller claims IS the test) and unknown
+// raw ids answer false.
+
+class Dispatch : public Napi::ObjectWrap<Dispatch> {
+public:
+  static Napi::Object Init(Napi::Env env, Napi::Object exports) {
+    Napi::Function func = DefineClass(env, "Dispatch", {
+      StaticMethod("keygen", &Dispatch::Keygen),
+      StaticMethod("sign", &Dispatch::Sign),
+      StaticMethod("verify", &Dispatch::Verify),
+      StaticMethod("signatureSize", &Dispatch::SignatureSize),
+      StaticMethod("publicKeySize", &Dispatch::PublicKeySize),
+      StaticMethod("secretKeySize", &Dispatch::SecretKeySize),
+      StaticMethod("validatePublicKey", &Dispatch::ValidatePublicKey),
+    });
+    exports.Set("Dispatch", func);
+    return exports;
+  }
+
+  Dispatch(const Napi::CallbackInfo& info)
+      : Napi::ObjectWrap<Dispatch>(info) {}
+
+private:
+  // The scheme argument: a served scheme NAME or a raw
+  // signature_scheme_e id number (0..255). Unknown names refuse with the
+  // served list named; malformed numbers refuse RangeError.
+  static uint32_t ResolveSchemeId(Napi::Env env, const Napi::Value& value,
+                                  const char* ctx) {
+    if (value.IsString()) {
+      const KeyEnvelope::SchemeKeyShape* scheme_shape =
+          KeyEnvelope::SchemeShapeByName(value.As<Napi::String>().Utf8Value());
+      if (scheme_shape == nullptr) {
+        throw Napi::TypeError::New(env,
+            std::string(ctx) +
+            ": scheme must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
+      }
+      return (uint32_t)scheme_shape->scheme;
+    }
+    if (value.IsNumber()) {
+      double raw = value.As<Napi::Number>().DoubleValue();
+      if (raw < 0.0 || raw > 255.0 || raw != std::floor(raw)) {
+        throw Napi::RangeError::New(env,
+            std::string(ctx) +
+            ": scheme id must be a whole signature_scheme_e number (0..255)");
+      }
+      return (uint32_t)raw;
+    }
+    throw Napi::TypeError::New(env,
+        std::string(ctx) +
+        ": scheme must be a scheme name ('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65')"
+        " or a signature_scheme_e id number");
+  }
+
+  // The registry sizes for a scheme, refusing an unserved id (sizes come
+  // back 0 from C) with the typed invalid_param shared by the wasm wrapper.
+  static void RequireSizes(Napi::Env env, uint32_t scheme_id, const char* ctx,
+                           uint32_t* public_key_size, uint32_t* secret_key_size,
+                           uint32_t* signature_size) {
+    if (public_key_size != nullptr)
+      *public_key_size = crypto_dispatch_public_key_size((signature_scheme_e)scheme_id);
+    if (secret_key_size != nullptr)
+      *secret_key_size = crypto_dispatch_secret_key_size((signature_scheme_e)scheme_id);
+    if (signature_size != nullptr)
+      *signature_size = crypto_dispatch_signature_size((signature_scheme_e)scheme_id);
+    bool any_served = false;
+    if (public_key_size != nullptr && *public_key_size > 0) any_served = true;
+    if (secret_key_size != nullptr && *secret_key_size > 0) any_served = true;
+    if (signature_size != nullptr && *signature_size > 0) any_served = true;
+    if (!any_served) throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+  }
+
+  // A string or byte-view message (the Content.seal plaintext convention)
+  // staged into a vector. Empty messages refuse — the C dispatch layer
+  // refuses them uniformly, and JS names the shape before anything stages.
+  static std::vector<uint8_t> MessageBytes(Napi::Env env,
+                                           const Napi::Value& value,
+                                           const char* ctx) {
+    std::vector<uint8_t> message_bytes;
+    if (value.IsString()) {
+      std::string text = value.As<Napi::String>().Utf8Value();
+      message_bytes.assign(text.begin(), text.end());
+    } else if (value.IsBuffer()) {
+      Napi::Buffer<uint8_t> buffer = value.As<Napi::Buffer<uint8_t>>();
+      message_bytes.assign(buffer.Data(), buffer.Data() + buffer.Length());
+    } else if (value.IsTypedArray()) {
+      Napi::Uint8Array view = value.As<Napi::Uint8Array>();
+      message_bytes.assign(view.Data(), view.Data() + view.ByteLength());
+    } else {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": message must be a string (UTF-8) or a byte view");
+    }
+    if (message_bytes.empty()) {
+      throw Napi::RangeError::New(env,
+          std::string(ctx) +
+          ": message must be non-empty (the dispatch layer refuses empty messages uniformly)");
+    }
+    return message_bytes;
+  }
+
+  static Napi::Value SignatureSize(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.signatureSize";
+    if (info.Length() < 1) throw Napi::TypeError::New(env, "Expected (scheme)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    uint32_t signature_size = 0;
+    RequireSizes(env, scheme_id, ctx, nullptr, nullptr, &signature_size);
+    return Napi::Number::New(env, (double)signature_size);
+  }
+
+  static Napi::Value PublicKeySize(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.publicKeySize";
+    if (info.Length() < 1) throw Napi::TypeError::New(env, "Expected (scheme)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    uint32_t public_key_size = 0;
+    RequireSizes(env, scheme_id, ctx, &public_key_size, nullptr, nullptr);
+    return Napi::Number::New(env, (double)public_key_size);
+  }
+
+  static Napi::Value SecretKeySize(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.secretKeySize";
+    if (info.Length() < 1) throw Napi::TypeError::New(env, "Expected (scheme)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    uint32_t secret_key_size = 0;
+    RequireSizes(env, scheme_id, ctx, nullptr, &secret_key_size, nullptr);
+    return Napi::Number::New(env, (double)secret_key_size);
+  }
+
+  // Dispatch.keygen(scheme) → { scheme, publicKeyHex, secretKeyHex }.
+  // Sizes are read from the registry (not pinned here); a raw numeric scheme
+  // canonicalizes to the map name when served.
+  static Napi::Value Keygen(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.keygen";
+    if (info.Length() < 1) throw Napi::TypeError::New(env, "Expected (scheme)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    uint32_t public_key_size = 0;
+    uint32_t secret_key_size = 0;
+    RequireSizes(env, scheme_id, ctx, &public_key_size, &secret_key_size,
+                 nullptr);
+
+    std::vector<uint8_t> public_key(public_key_size, 0);
+    std::vector<uint8_t> secret_key(secret_key_size, 0);
+    SecretBytesGuard secret_guard{&secret_key, nullptr};
+    uint32_t pk_len = 0;
+    uint32_t sk_len = 0;
+    crabs_error_e rc = crypto_dispatch_keygen(
+        (signature_scheme_e)scheme_id,
+        public_key.data(), public_key_size, &pk_len,
+        secret_key.data(), secret_key_size, &sk_len);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+
+    const KeyEnvelope::SchemeKeyShape* scheme_shape =
+        KeyEnvelope::SchemeShapeById((signature_scheme_e)scheme_id);
+    Napi::Object out = Napi::Object::New(env);
+    if (scheme_shape != nullptr) {
+      out.Set("scheme", Napi::String::New(env, scheme_shape->name));
+    } else {
+      out.Set("scheme", Napi::Number::New(env, (double)scheme_id));
+    }
+    out.Set("publicKeyHex",
+            Napi::String::New(env, hex_encode(public_key.data(), pk_len)));
+    out.Set("secretKeyHex",
+            Napi::String::New(env, hex_encode(secret_key.data(), sk_len)));
+    return out;
+  }
+
+  // Dispatch.sign(scheme, secretKeyHex, message) → the signature as a hex
+  // string. message: a UTF-8 string or a byte view. The exact sk/sig shapes
+  // are read from the registry and pre-gated for instructive refusals before
+  // anything decodes.
+  static Napi::Value Sign(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.sign";
+    if (info.Length() < 3 || !info[1].IsString())
+      throw Napi::TypeError::New(env, "Expected (scheme, secretKeyHex, message)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    uint32_t secret_key_size = 0;
+    uint32_t signature_size = 0;
+    RequireSizes(env, scheme_id, ctx, nullptr, &secret_key_size, &signature_size);
+
+    std::string secret_key_hex = require_js_string(info[1], ctx, "secretKeyHex");
+    std::vector<uint8_t> secret_key =
+        hex_decode_exact(secret_key_hex, secret_key_size);
+    if (secret_key.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": secretKeyHex must be " +
+          std::to_string(secret_key_size * 2) + " hex characters (" +
+          std::to_string(secret_key_size) + "-byte scheme secret key)");
+    }
+    // The hex source of the secret never outlives the frame either — the
+    // guard spans every remaining path (the message staging may throw).
+    SecretBytesGuard secret_guard{&secret_key, &secret_key_hex};
+    std::vector<uint8_t> message_bytes =
+        MessageBytes(env, info[2], ctx);
+    std::vector<uint8_t> signature(signature_size, 0);
+    uint32_t sig_len = 0;
+    crabs_error_e rc = crypto_dispatch_sign(
+        (signature_scheme_e)scheme_id,
+        secret_key.data(), (uint32_t)secret_key.size(),
+        message_bytes.data(), message_bytes.size(),
+        signature.data(), (uint32_t)signature.size(), &sig_len);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return Napi::String::New(env, hex_encode(signature.data(), sig_len));
+  }
+
+  // Dispatch.verify(scheme, publicKeyHex, message, signatureHex) → boolean.
+  static Napi::Value Verify(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.verify";
+    if (info.Length() < 4 || !info[1].IsString() || !info[3].IsString())
+      throw Napi::TypeError::New(env,
+          "Expected (scheme, publicKeyHex, message, signatureHex)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    uint32_t public_key_size = 0;
+    uint32_t signature_size = 0;
+    RequireSizes(env, scheme_id, ctx, &public_key_size, nullptr, &signature_size);
+
+    std::string public_key_hex = require_js_string(info[1], ctx, "publicKeyHex");
+    std::vector<uint8_t> public_key =
+        hex_decode_exact(public_key_hex, public_key_size);
+    if (public_key.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": publicKeyHex must be " +
+          std::to_string(public_key_size * 2) + " hex characters (" +
+          std::to_string(public_key_size) + "-byte scheme public key)");
+    }
+    std::string signature_hex = require_js_string(info[3], ctx, "signatureHex");
+    std::vector<uint8_t> signature =
+        hex_decode_exact(signature_hex, signature_size);
+    if (signature.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": signatureHex must be " +
+          std::to_string(signature_size * 2) + " hex characters (" +
+          std::to_string(signature_size) + "-byte scheme signature)");
+    }
+    std::vector<uint8_t> message_bytes =
+        MessageBytes(env, info[2], ctx);
+    crabs_error_e rc = crypto_dispatch_verify(
+        (signature_scheme_e)scheme_id,
+        public_key.data(), (uint32_t)public_key.size(),
+        message_bytes.data(), message_bytes.size(),
+        signature.data(), (uint32_t)signature.size());
+    if (rc == CRABS_SUCCESS) return Napi::Boolean::New(env, true);
+    // A wrong signature is a REFUSAL CODE, per-scheme: the ECDSA vtables
+    // surface CRABS_ERR_CRYPTOGRAPHIC_ERROR while the ML-DSA path mirrors
+    // the op-signature convention and surfaces CRABS_ERR_UNAUTHORIZED.
+    // Both are the ANSWER to the question (false, the KeyEnvelope.verify
+    // convention); every other code throws verbatim.
+    if (rc == CRABS_ERR_CRYPTOGRAPHIC_ERROR || rc == CRABS_ERR_UNAUTHORIZED) {
+      return Napi::Boolean::New(env, false);
+    }
+    throw crabs_error(env, rc, ctx);
+  }
+
+  // Dispatch.validatePublicKey(scheme, publicKeyHex) → boolean. The claimed
+  // LENGTH is the test: stage the blob at the caller's length (never an
+  // exact-shape gate) and let the C seam answer. Only a malformed hex
+  // argument throws.
+  static Napi::Value ValidatePublicKey(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "Dispatch.validatePublicKey";
+    if (info.Length() < 2 || !info[1].IsString())
+      throw Napi::TypeError::New(env, "Expected (scheme, publicKeyHex)");
+    uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    std::string public_key_hex = require_js_string(info[1], ctx, "publicKeyHex");
+    if (public_key_hex.empty() || public_key_hex.length() % 2 != 0) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": publicKeyHex must be a non-empty even-length hex string");
+    }
+    std::vector<uint8_t> public_key(public_key_hex.length() / 2, 0);
+    if (!hex_decode(public_key_hex, public_key.data(), public_key.size())) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": publicKeyHex must be valid hex");
+    }
+    bool ok = crypto_dispatch_validate_public_key(
+        (signature_scheme_e)scheme_id, public_key.data(),
+        (uint32_t)public_key.size());
+    return Napi::Boolean::New(env, ok);
+  }
+};
+
+// ============================================================
 // C change-hook trampoline
 
 // C change-hook trampoline: forward-declared before Node so the constructor
@@ -7700,6 +8013,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   Node::Init(env, exports);
   KeyEnvelope::Init(env, exports);
   Content::Init(env, exports);
+  Dispatch::Init(env, exports);
 
   // Enum constant tables, mirroring the wasm bindings' tables — the same
   // naming blueprint fields take in wire form.

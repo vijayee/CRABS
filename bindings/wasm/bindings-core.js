@@ -1214,8 +1214,8 @@ class KeyEnvelope {
   }
 
   // Minimal PQ/secp key MATERIAL seam for the envelope parameters (raw
-  // fixed-size keygen over the C primitives; phase-3a Task 4's dispatch
-  // keygen will carry the fuller scheme-parameterized surface):
+  // fixed-size keygen over the C primitives; the fuller scheme-generic
+  // surface is Dispatch.keygen):
   //   generateSigningKeypair('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65')
   //     → { scheme, publicKeyHex, secretKeyHex } (compressed pk form)
   //   generateMlkem768Keypair()
@@ -1268,6 +1268,233 @@ class KeyEnvelope {
       M.HEAPU8.fill(0, skPtr, skPtr + MLKEM768_SK_BYTES);
       M._free(pkPtr);
       M._free(skPtr);
+    }
+  }
+}
+
+// ============================================================
+// Dispatch (phase-3a Task 4: the scheme-generic signature seams)
+// ============================================================
+
+// Stage a caller-supplied-length hex blob (keys/signatures whose LENGTH is a
+// semantic input, e.g. validatePublicKey must hand the C seam the length the
+// caller CLAIMED — a wrong length refuses there, false, never a throw).
+// Strict-even-hex like hexDecode's floor; variable length. Returns {ptr,len}.
+function stageVariableHex(M, hex, label, field) {
+  if (typeof hex !== 'string' || hex.length === 0 ||
+      hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    throw new TypeError(`${label}: ${field} must be a non-empty even-length hex string`);
+  }
+  return writeBytes(M, hexToBytes(hex));
+}
+
+// Normalize a message argument (a UTF-8 string or a byte view) to a
+// Uint8Array for staging — the same convention Content.seal uses for
+// plaintext.
+function dispatchMessageBytes(message, label) {
+  if (typeof message === 'string') return encodeText(message);
+  if (ArrayBuffer.isView(message)) {
+    return message instanceof Uint8Array
+        ? message
+        : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+  }
+  throw new TypeError(`${label}: message must be a string (UTF-8) or a byte view`);
+}
+
+// The C seam contract on the verify path: a WRONG signature (bad math, wrong
+// key, changed message) is a REFUSAL CODE, not an exception — but the code
+// is per-scheme: the ECDSA vtables surface CRABS_ERR_CRYPTOGRAPHIC_ERROR
+// while the ML-DSA path mirrors the op-signature convention and surfaces
+// CRABS_ERR_UNAUTHORIZED. Both are the ANSWER to the question (false);
+// shape/unknown-scheme refusals (invalid_param, ...) still THROW verbatim.
+const CRABS_ERR_CRYPTOGRAPHIC_ERROR = 0x4002;
+const CRABS_ERR_UNAUTHORIZED = 0x2001;
+
+// Scheme-generic dispatch over src/Crypto/crypto_dispatch (the sig_scheme
+// registry): the SAME seam native code uses, so the binding layer carries
+// zero per-scheme crypto and zero size tables — every exact size is read
+// back from C at call time. The scheme argument reuses Task 1's
+// KEY_ENVELOPE_SCHEME_SHAPES id map (name form: 'ecdsa-secp256k1'|
+// 'ecdsa-p384'|'mldsa65') or a raw signature_scheme_e number (0x01/0x09/
+// 0x0E); the word-or-number convention mirrors rotateKey's scheme option.
+// A registered scheme unknown to the registry (a raw id like 2 = P256 that
+// no built-in vtable serves) refuses with the C surface's invalid_param.
+//
+// The JS surface shape mirrors KeyEnvelope.generateSigningKeypair (Task 2):
+// hex strings for keys/signatures, and secretKeyHex IS THE KEY — every
+// secret staging is zeroed + freed on every path.
+//
+// NOTE (frozen legacy): the legacy KeyPair class is the machine identity
+// path and stays as-is; this class is the scheme-generic MATERIAL surface.
+class Dispatch {
+  static _resolveSchemeId(scheme, label) {
+    if (typeof scheme === 'string') {
+      const shape = KEY_ENVELOPE_SCHEME_SHAPES[scheme];
+      if (!shape) {
+        throw new TypeError(
+            `${label}: scheme must be one of ` +
+            "'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65' " +
+            `(got ${JSON.stringify(scheme)})`);
+      }
+      return shape.id;
+    }
+    if (typeof scheme === 'number' && Number.isInteger(scheme) &&
+        scheme >= 0 && scheme <= 0xFF) {
+      return scheme;
+    }
+    throw new TypeError(
+        `${label}: scheme must be one of ` +
+        "'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65' or a signature_scheme_e id " +
+        `(got ${JSON.stringify(scheme)})`);
+  }
+
+  // Exact per-scheme registry sizes (bytes). Unknown/unserved scheme → 0
+  // comes back from C; callers here name the refusal via the shared guard.
+  static async _schemeSizes(label, scheme) {
+    const M = await getModule();
+    const schemeId = Dispatch._resolveSchemeId(scheme, label);
+    const bytes = {
+      schemeId,
+      signature: M._crabs_wasm_dispatch_signature_size(schemeId),
+      publicKey: M._crabs_wasm_dispatch_public_key_size(schemeId),
+      secretKey: M._crabs_wasm_dispatch_secret_key_size(schemeId),
+    };
+    if (bytes.signature === 0) {
+      throw crabsError(0x5003, label);   // invalid_param — unserved scheme id
+    }
+    return bytes;
+  }
+
+  static async signatureSize(scheme) {
+    return (await Dispatch._schemeSizes('Dispatch.signatureSize', scheme)).signature;
+  }
+
+  static async publicKeySize(scheme) {
+    return (await Dispatch._schemeSizes('Dispatch.publicKeySize', scheme)).publicKey;
+  }
+
+  static async secretKeySize(scheme) {
+    return (await Dispatch._schemeSizes('Dispatch.secretKeySize', scheme)).secretKey;
+  }
+
+  // Signature keygen: Dispatch.keygen('mldsa65') →
+  // { scheme: 'mldsa65', publicKeyHex, secretKeyHex } — sizes are read from
+  // C (not pinned in JS), matching the registry properties exactly.
+  // A raw numeric scheme canonicalizes to the map name when served.
+  static async keygen(scheme) {
+    const label = 'Dispatch.keygen';
+    const M = await getModule();
+    const sizes = await Dispatch._schemeSizes(label, scheme);
+    const namedScheme = Object.keys(KEY_ENVELOPE_SCHEME_SHAPES)
+        .find(name => KEY_ENVELOPE_SCHEME_SHAPES[name].id === sizes.schemeId);
+
+    const pkPtr = M._malloc(sizes.publicKey);
+    const skPtr = M._malloc(sizes.secretKey);
+    const pkLenPtr = M._malloc(4);
+    const skLenPtr = M._malloc(4);
+    try {
+      const rc = M._crabs_wasm_dispatch_keygen(
+          sizes.schemeId, pkPtr, sizes.publicKey, pkLenPtr,
+          skPtr, sizes.secretKey, skLenPtr);
+      if (rc !== 0) throw crabsError(rc, label);
+      const publicKeyLen = M.getValue(pkLenPtr, 'i32');
+      const secretKeyLen = M.getValue(skLenPtr, 'i32');
+      const publicKeyHex = hexEncode(M.HEAPU8.subarray(pkPtr, pkPtr + publicKeyLen),
+                                     publicKeyLen);
+      const secretKeyHex = hexEncode(M.HEAPU8.subarray(skPtr, skPtr + secretKeyLen),
+                                     secretKeyLen);
+      return { scheme: namedScheme !== undefined ? namedScheme : sizes.schemeId,
+               publicKeyHex, secretKeyHex };
+    } finally {
+      // The sk staging never lingers past the copy-out read.
+      M.HEAPU8.fill(0, skPtr, skPtr + sizes.secretKey);
+      freeAll(M, pkPtr, skPtr, pkLenPtr, skLenPtr);
+    }
+  }
+
+  // Sign: Dispatch.sign(scheme, secretKeyHex, message) → the signature as a
+  // hex string. message: a UTF-8 string or a byte view. The exact sk/sig
+  // shapes are read from the registry and pre-gated for instructive refusals
+  // before anything stages.
+  static async sign(scheme, secretKeyHex, message) {
+    const label = 'Dispatch.sign';
+    const M = await getModule();
+    const sizes = await Dispatch._schemeSizes(label, scheme);
+    const messageBytes = dispatchMessageBytes(message, label);
+    if (messageBytes.length === 0) {
+      throw new TypeError(
+          `${label}: message must be non-empty (the dispatch layer refuses empty messages uniformly)`);
+    }
+    const secretKey = stageSecretHex(M, secretKeyHex, sizes.secretKey,
+                                     label, 'secretKeyHex');
+    const messagePtr = writeBytes(M, messageBytes);
+    const sigPtr = M._malloc(sizes.signature);
+    const sigLenPtr = M._malloc(4);
+    try {
+      const rc = M._crabs_wasm_dispatch_sign(
+          sizes.schemeId, secretKey, sizes.secretKey,
+          messagePtr.ptr, messageBytes.length, sigPtr, sizes.signature, sigLenPtr);
+      if (rc !== 0) throw crabsError(rc, label);
+      const signatureLen = M.getValue(sigLenPtr, 'i32');
+      return hexEncode(M.HEAPU8.subarray(sigPtr, sigPtr + signatureLen), signatureLen);
+    } finally {
+      // Secret key bytes never linger in the module heap past the call.
+      M.HEAPU8.fill(0, secretKey, sizes.secretKey);
+      freeAll(M, secretKey, messagePtr.ptr, sigPtr, sigLenPtr);
+    }
+  }
+
+  // Verify: boolean. A math-failed/bad-key signature is FALSE (the C seam's
+  // cryptographic_error, mapped per the KeyEnvelope.verify convention); a
+  // shape refusal (wrong-length key/sig, empty message, unknown scheme)
+  // THROWS the C code verbatim.
+  static async verify(scheme, publicKeyHex, message, signatureHex) {
+    const label = 'Dispatch.verify';
+    const M = await getModule();
+    const sizes = await Dispatch._schemeSizes(label, scheme);
+    const messageBytes = dispatchMessageBytes(message, label);
+    if (messageBytes.length === 0) {
+      throw new TypeError(
+          `${label}: message must be non-empty (the dispatch layer refuses empty messages uniformly)`);
+    }
+    const publicKey = stageSecretHex(M, publicKeyHex, sizes.publicKey,
+                                     label, 'publicKeyHex');
+    const signature = stageSecretHex(M, signatureHex, sizes.signature,
+                                     label, 'signatureHex');
+    const messagePtr = writeBytes(M, messageBytes);
+    try {
+      const rc = M._crabs_wasm_dispatch_verify(
+          sizes.schemeId, publicKey, sizes.publicKey,
+          messagePtr.ptr, messageBytes.length, signature, sizes.signature);
+      if (rc === 0) return true;
+      // A wrong signature is a REFUSAL CODE, per-scheme (see the constants
+      // above): false, never a thrown error.
+      if (rc === CRABS_ERR_CRYPTOGRAPHIC_ERROR || rc === CRABS_ERR_UNAUTHORIZED) {
+        return false;
+      }
+      throw crabsError(rc, label);
+    } finally {
+      // Public keys/signatures are publishable material but cost nothing to
+      // wipe alongside the shared staging discipline.
+      freeAll(M, publicKey, signature, messagePtr.ptr);
+    }
+  }
+
+  // Is `publicKeyHex` a well-formed public key for `scheme`? A QUESTION, not
+  // an assertion: a wrong-LENGTH blob (the length the caller claims IS the
+  // test) and unknown raw scheme ids answer FALSE — only a malformed HEX
+  // argument throws. The EC schemes run their native point discipline in C;
+  // ML-DSA keys answer by exact-size shape alone (no point structure).
+  static async validatePublicKey(scheme, publicKeyHex) {
+    const label = 'Dispatch.validatePublicKey';
+    const M = await getModule();
+    const schemeId = Dispatch._resolveSchemeId(scheme, label);
+    const claimed = stageVariableHex(M, publicKeyHex, label, 'publicKeyHex');
+    try {
+      return M._crabs_wasm_dispatch_validate_public_key(
+          schemeId, claimed.ptr, claimed.len) === 1;
+    } finally {
+      freeAll(M, claimed.ptr);
     }
   }
 }
@@ -5246,7 +5473,7 @@ class RaftHost {
 // Module exports
 // ============================================================
 
-  return { Node, KeyPair, Operation, Blueprint, KeyEnvelope, Content, TRUST_MODE, DATA_TYPE, CRDT_TYPE, WRITE_DOMAIN, getModule, wireVersions };
+  return { Node, KeyPair, Operation, Blueprint, KeyEnvelope, Content, Dispatch, TRUST_MODE, DATA_TYPE, CRDT_TYPE, WRITE_DOMAIN, getModule, wireVersions };
 }
 
 // UMD: CommonJS for Node/bundlers; window.CRABSWasmCore for plain <script>

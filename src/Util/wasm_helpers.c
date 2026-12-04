@@ -3149,6 +3149,77 @@ serialized_buffer_t* crabs_wasm_key_envelope_decrypt_sk_ex(
 }
 
 // ============================================================
+// Scheme-generic signature dispatch seams (phase-3a bindings parity,
+// Task 4) — thin forwards onto src/Crypto/crypto_dispatch.c
+// ============================================================
+// The binding layer must NOT re-implement dispatch: the scheme id byte
+// (signature_scheme_e, src/Crypto/sig_scheme.h — 0x01 secp256k1 /
+// 0x09 mldsa65 / 0x0E p384 for the built-ins) crosses as a u32 argument and
+// every size/operation resolves over the sig_scheme registry, exactly as the
+// native surface does. Failure surfacing is the C codes VERBATIM
+// (invalid_param for an unknown scheme / wrong-length blobs / an empty
+// message; a refused signature surfaces the scheme's own refusal code —
+// cryptographic_error on the ECDSA vtables, unauthorized on the ML-DSA
+// path per the op-signature convention) — JS maps BOTH wrong-signature
+// codes to `false` on verify and rethrows everything else.
+
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_dispatch_keygen(
+    uint32_t scheme,
+    uint8_t* pk, uint32_t pk_cap, uint32_t* pk_len,
+    uint8_t* sk, uint32_t sk_cap, uint32_t* sk_len) {
+  return crypto_dispatch_keygen((signature_scheme_e)scheme,
+                                pk, pk_cap, pk_len, sk, sk_cap, sk_len);
+}
+
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_dispatch_sign(
+    uint32_t scheme,
+    const uint8_t* sk, uint32_t sk_len,
+    const uint8_t* message, uint32_t message_len,
+    uint8_t* sig, uint32_t sig_cap, uint32_t* sig_len) {
+  return crypto_dispatch_sign((signature_scheme_e)scheme,
+                              sk, sk_len, message, message_len,
+                              sig, sig_cap, sig_len);
+}
+
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_dispatch_verify(
+    uint32_t scheme,
+    const uint8_t* pk, uint32_t pk_len,
+    const uint8_t* message, uint32_t message_len,
+    const uint8_t* sig, uint32_t sig_len) {
+  return crypto_dispatch_verify((signature_scheme_e)scheme,
+                                pk, pk_len, message, message_len,
+                                sig, sig_len);
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t crabs_wasm_dispatch_signature_size(uint32_t scheme) {
+  return crypto_dispatch_signature_size((signature_scheme_e)scheme);
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t crabs_wasm_dispatch_public_key_size(uint32_t scheme) {
+  return crypto_dispatch_public_key_size((signature_scheme_e)scheme);
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t crabs_wasm_dispatch_secret_key_size(uint32_t scheme) {
+  return crypto_dispatch_secret_key_size((signature_scheme_e)scheme);
+}
+
+// Boolean (true = well-formed public key for the scheme) as an int32 for a
+// stable wasm ABI. Unknown scheme → 0; wrong length → 0 (validate is a
+// QUESTION, not an error, at every layer).
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_dispatch_validate_public_key(
+    uint32_t scheme, const uint8_t* pk, uint32_t pk_len) {
+  return crypto_dispatch_validate_public_key((signature_scheme_e)scheme,
+                                             pk, pk_len) ? 1 : 0;
+}
+
+// ============================================================
 // Dual-split content container seams (phase-3a bindings parity, Task 3)
 // ============================================================
 // The at-rest/transit envelope over src/Crypto/content_container.c (see that

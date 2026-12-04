@@ -147,8 +147,8 @@ export interface KeyEnvelopeStatic {
                      kemSecretKeyHex?: string }): Buffer;
   /**
    * Key MATERIAL seam for the envelope parameters (raw fixed-size keygen;
-   * phase-3a Task 4's dispatch keygen will carry the fuller scheme-generic
-   * surface). scheme: 'ecdsa-secp256k1' → 33/32-byte compressed pair;
+   * the fuller scheme-generic surface is Dispatch.keygen). scheme:
+   * 'ecdsa-secp256k1' → 33/32-byte compressed pair;
    * 'ecdsa-p384' → 49/48; 'mldsa65' → 1952/4032. The secretKeyHex IS THE
    * KEY — a bearer instrument.
    */
@@ -207,6 +207,78 @@ export interface ContentStatic {
    */
   open(config: Buffer, readerKey: AbeKey, container: Buffer | Uint8Array,
        options?: { sealSecretKeyHex?: string }): Buffer;
+}
+
+/** A served dispatch scheme name, or a raw signature_scheme_e id byte
+ *  (src/Crypto/sig_scheme.h: 0x01 secp256k1 / 0x09 mldsa65 / 0x0E p384).
+ *  An unserved raw id (no built-in vtable) refuses invalid_param everywhere
+ *  except validatePublicKey, where it answers false. */
+export type DispatchScheme =
+    'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65' | number;
+
+/**
+ * The scheme-generic signature dispatch (crypto_dispatch_keygen/sign/
+ * verify, crypto_dispatch_validate_public_key and the three size queries,
+ * phase-3a Task 4) — the SAME seam native code uses, so every exact size is
+ * read from the C registry (no per-scheme tables in the binding) and the
+ * scheme names reuse the Task 1 registry map (KeyEnvelope's kSchemeShapes).
+ * Surfaces hex strings for keys/signatures (the
+ * KeyEnvelope.generateSigningKeypair Task 2 shape); secretKeyHex IS THE
+ * KEY — every decoded copy (and its hex source) is cleansed via
+ * SecretBytesGuard.
+ *
+ * NOTE (frozen legacy): KeyPair is the machine identity path and stays
+ * as-is — the legacy node-key surface does NOT grow scheme parameters;
+ * this class is the scheme-generic MATERIAL surface.
+ *
+ * Failure surfacing (the C seam contract): verify maps the wrong-signature
+ * refusal codes to FALSE (a wrong signature is the ANSWER to the question,
+ * the KeyEnvelope.verify convention) — the code is per-scheme (ECDSA
+ * vtables surface cryptographic_error; the ML-DSA path mirrors the
+ * op-signature convention and surfaces unauthorized) — and throws every
+ * other code verbatim: wrong-length key/sig blobs, empty messages and
+ * unknown/unserved schemes are invalid_param. validatePublicKey is a
+ * QUESTION, not an assertion: a wrong-LENGTH blob (the length the caller
+ * claims IS the test) and unknown raw scheme ids answer false — only
+ * malformed hex throws.
+ */
+export interface DispatchStatic {
+  signatureSize(scheme: DispatchScheme): number;
+  publicKeySize(scheme: DispatchScheme): number;
+  secretKeySize(scheme: DispatchScheme): number;
+  /**
+   * Scheme-generic keygen → { scheme, publicKeyHex, secretKeyHex } with
+   * registry-exact shapes (secp256k1 66/64 hex | p384 98/96 |
+   * mldsa65 3904/8064). A raw numeric scheme canonicalizes to the name
+   * when served.
+   */
+  keygen(scheme: DispatchScheme): {
+    scheme: string; publicKeyHex: string; secretKeyHex: string;
+  };
+  /**
+   * Sign with a registry-exact secret key (secretKeyHex length pins per
+   * scheme: 64 | 96 | 8064 hex). message — a UTF-8 string or a byte view
+   * (an empty message refuses invalid_param by the C seam's uniform
+   * convention). Returns the signature hex (128 | 192 | 6618).
+   */
+  sign(scheme: DispatchScheme, secretKeyHex: string,
+       message: string | Buffer | Uint8Array): string;
+  /**
+   * Verify with registry-exact key/signature blobs. boolean: a bad-math or
+   * wrong-key signature is FALSE (the per-scheme wrong-signature refusal
+   * codes — cryptographic_error / unauthorized — map to false); malformed
+   * shapes throw.
+   */
+  verify(scheme: DispatchScheme, publicKeyHex: string,
+         message: string | Buffer | Uint8Array,
+         signatureHex: string): boolean;
+  /**
+   * Is publicKeyHex a well-formed public key for scheme? Wrong lengths and
+   * unknown raw ids answer FALSE; the EC schemes run their native point
+   * discipline (decode + on-curve + not-infinity), ML-DSA keys answer by
+   * exact-size shape alone.
+   */
+  validatePublicKey(scheme: DispatchScheme, publicKeyHex: string): boolean;
 }
 
 
@@ -1481,6 +1553,7 @@ export const KeyPair: KeyPairStatic;
 export const AbeKey: { new (): AbeKey };
 export const KeyEnvelope: KeyEnvelopeStatic;
 export const Content: ContentStatic;
+export const Dispatch: DispatchStatic;
 export const Operation: OperationStatic;
 export const Blueprint: BlueprintStatic;
 export const Node: NodeStatic;
