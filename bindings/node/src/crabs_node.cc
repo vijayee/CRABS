@@ -1591,6 +1591,13 @@ static uint32_t _node_resolve_scheme_id(Napi::Env env,
                                         const char* ctx);
 static const char* _node_scheme_name_by_id(signature_scheme_e scheme);
 
+// Forward declaration: Node's crypto.sigWrite create-option branch resolves
+// the strict scheme-name → signature_scheme_e mapping through the Task-1
+// KeyEnvelope::kSchemeShapes table (the single registry-naming copy in this
+// binding — defined after that class below).
+static bool _node_sig_write_scheme_from_name(const std::string& name,
+                                             signature_scheme_e* out_scheme);
+
 class Node : public Napi::ObjectWrap<Node> {
 public:
   static Napi::Object Init(Napi::Env env, Napi::Object exports) {
@@ -1970,18 +1977,18 @@ public:
           if (crypto.Has("sigWrite")) {
             // Strict scheme NAMES (the phase-3a registry naming; wire ids
             // signature_scheme_e): a mistyped raw id must refuse, not alias.
+            // The name → scheme mapping resolves through Task 1's
+            // kSchemeShapes served-shape table
+            // (_node_sig_write_scheme_from_name, defined after KeyEnvelope
+            // below) — no hard-coded name list here.
             std::string scheme = require_js_string(crypto.Get("sigWrite"),
                                                    "Node", "crypto.sigWrite");
-            if (scheme == "ecdsa-secp256k1") {
-              crypto_option_config.sig_write_scheme = ECDSA_SECP256K1;
-            } else if (scheme == "ecdsa-p384") {
-              crypto_option_config.sig_write_scheme = ECDSA_P384;
-            } else if (scheme == "mldsa65") {
-              crypto_option_config.sig_write_scheme = DILITHIUM_3;
-            } else {
+            signature_scheme_e named_scheme = static_cast<signature_scheme_e>(0);
+            if (!_node_sig_write_scheme_from_name(scheme, &named_scheme)) {
               throw Napi::TypeError::New(env,
                   "Node: crypto.sigWrite must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
             }
+            crypto_option_config.sig_write_scheme = named_scheme;
           }
           if (crypto.Has("sigAcceptMask")) {
             crypto_option_config.sig_accept_mask =
@@ -8432,6 +8439,17 @@ static const char* _node_scheme_name_by_id(signature_scheme_e scheme) {
   const KeyEnvelope::SchemeKeyShape* scheme_shape =
       KeyEnvelope::SchemeShapeById(scheme);
   return scheme_shape != nullptr ? scheme_shape->name : nullptr;
+}
+
+// The crypto.sigWrite branch resolves through KeyEnvelope::kSchemeShapes (see
+// the forward declaration above): no second hard-coded name → enum list.
+static bool _node_sig_write_scheme_from_name(const std::string& name,
+                                             signature_scheme_e* out_scheme) {
+  const KeyEnvelope::SchemeKeyShape* scheme_shape =
+      KeyEnvelope::SchemeShapeByName(name);
+  if (scheme_shape == nullptr) return false;
+  *out_scheme = scheme_shape->scheme;
+  return true;
 }
 
 // ============================================================

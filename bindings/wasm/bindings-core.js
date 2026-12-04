@@ -515,14 +515,6 @@ function parseSkewOptions(options) {
 //   [10] u8 sig_write_scheme, [11..14] u32le sig_accept_mask.
 const CRYPTO_PACKED_SIZE = 15;
 
-// Scheme names — the registry naming this phase uses everywhere (id values
-// are signature_scheme_e, src/Crypto/sig_scheme.h).
-const CRYPTO_SCHEME_IDS = Object.assign(Object.create(null), {
-  'ecdsa-secp256k1': 0x01,  // ECDSA_SECP256K1
-  'ecdsa-p384': 0x0E,       // ECDSA_P384
-  'mldsa65': 0x09,          // DILITHIUM_3 (ML-DSA-65)
-});
-
 // Write-alg words (crabs_envelope_alg_e / crabs_content_alg_e ids).
 const CRYPTO_ENVELOPE_WRITE_IDS = Object.assign(Object.create(null), {
   'ecies-secp256k1-v3': 0, 'ecies-p384': 1, 'hybrid-mlkem': 2,
@@ -882,6 +874,15 @@ const KEY_ENVELOPE_SCHEME_SHAPES = {
   'ecdsa-p384':      { id: 0x0E, skBytes: 48,   pkBytes: 49 },
   'mldsa65':         { id: 0x09, skBytes: 4032, pkBytes: 1952 },
 };
+
+// sigWrite scheme names — DERIVED from KEY_ENVELOPE_SCHEME_SHAPES above (one
+// naming table in this file; this is its id projection, the signature_scheme_e
+// values parsed into the packed crypto config's sig_write byte by
+// parseCryptoConfigOption).
+const CRYPTO_SCHEME_IDS = Object.assign(Object.create(null),
+    Object.fromEntries(Object.entries(KEY_ENVELOPE_SCHEME_SHAPES)
+        .map(([schemeName, shape]) => [schemeName, shape.id])));
+
 // User keyring / identity ceiling (CRABS_MAX_PUBLIC_KEY, crypto_dispatch.h):
 // the ML-DSA-65 public key fits at 1952 and nothing may exceed 2048.
 const CRABS_MAX_PUBLIC_KEY_BYTES = 2048;
@@ -1035,33 +1036,49 @@ class KeyEnvelope {
     const issuedAt = stampAsBigInt(options.issuedAt, ctx, 'issuedAt');
     const expiresAt = stampAsBigInt(options.expiresAt, ctx, 'expiresAt');
 
-    // Staging: EVERY secret pointer is zeroed + freed on every path.
-    const skPtr = stageSecretHex(M, options.signingSecretKeyHex, sigShape.skBytes,
-                                 ctx, 'signingSecretKeyHex');
-    const classicalPtr = writeBytes(M, hexToBytes(recipientKeyHex));
-    const kemPtr = wantsHybrid ? writeBytes(M, hexToBytes(recipientKemHex)) : { ptr: 0, len: 0 };
-    const keyIdPtr = M._malloc(KEY_ENVELOPE_RECIPIENT_ID_BYTES);
-    if (recipientKeyIdHex === undefined || recipientKeyIdHex === null) {
-      M.HEAPU8.fill(0, keyIdPtr, keyIdPtr + KEY_ENVELOPE_RECIPIENT_ID_BYTES);
-    } else {
-      hexDecode(M, recipientKeyIdHex, keyIdPtr, KEY_ENVELOPE_RECIPIENT_ID_BYTES);
-    }
-    const configPtr = writeBytes(M, configBytes);
-    const userIdPtr = writeCstring(M, options.userId);
-    const attrsPtr = writeCstring(M, options.attributes);
-    const rcPtr = M._malloc(4);
+    // Staging: EVERY staged pointer is allocated INSIDE the try (the Dispatch
+    // discipline) — an OOM throw mid-staging still runs the finally, so the
+    // signing-sk bytes already staged never linger. Pointers start NULLed and
+    // the finally guards on them (freeAll skips the zero pointers).
+    let skPtr = 0;
+    let classicalPtr = 0;
+    let kemPtr = 0;
+    let kemLen = 0;
+    let keyIdPtr = 0;
+    let configPtr = 0;
+    let userIdPtr = 0;
+    let attrsPtr = 0;
+    let rcPtr = 0;
     try {
+      skPtr = stageSecretHex(M, options.signingSecretKeyHex, sigShape.skBytes,
+                             ctx, 'signingSecretKeyHex');
+      classicalPtr = writeBytes(M, hexToBytes(recipientKeyHex)).ptr;
+      if (wantsHybrid) {
+        const kemStaged = writeBytes(M, hexToBytes(recipientKemHex));
+        kemPtr = kemStaged.ptr;
+        kemLen = kemStaged.len;
+      }
+      keyIdPtr = M._malloc(KEY_ENVELOPE_RECIPIENT_ID_BYTES);
+      if (recipientKeyIdHex === undefined || recipientKeyIdHex === null) {
+        M.HEAPU8.fill(0, keyIdPtr, keyIdPtr + KEY_ENVELOPE_RECIPIENT_ID_BYTES);
+      } else {
+        hexDecode(M, recipientKeyIdHex, keyIdPtr, KEY_ENVELOPE_RECIPIENT_ID_BYTES);
+      }
+      configPtr = writeBytes(M, configBytes).ptr;
+      userIdPtr = writeCstring(M, options.userId);
+      attrsPtr = writeCstring(M, options.attributes);
+      rcPtr = M._malloc(4);
       const envPtr = M._crabs_wasm_key_envelope_create_ex(
-          node._am, configPtr.ptr, configBytes.byteLength, skPtr, sigShape.skBytes,
-          classicalPtr.ptr, 49, kemPtr.ptr, kemPtr.len,
+          node._am, configPtr, configBytes.byteLength, skPtr, sigShape.skBytes,
+          classicalPtr, 49, kemPtr, kemLen,
           keyIdPtr, KEY_ENVELOPE_RECIPIENT_ID_BYTES, userIdPtr, attrsPtr,
           stateVersion, issuedAt, expiresAt, rcPtr);
       if (!envPtr) throw crabsError(M.getValue(rcPtr, 'i32'), ctx);
       return new KeyEnvelope(M, envPtr);
     } finally {
       // Signing-key bytes never linger in the module heap past the call.
-      M.HEAPU8.fill(0, skPtr, skPtr + sigShape.skBytes);
-      freeAll(M, skPtr, classicalPtr.ptr, kemPtr.ptr, keyIdPtr, configPtr.ptr,
+      if (skPtr) M.HEAPU8.fill(0, skPtr, skPtr + sigShape.skBytes);
+      freeAll(M, skPtr, classicalPtr, kemPtr, keyIdPtr, configPtr,
               userIdPtr, attrsPtr, rcPtr);
     }
   }
@@ -1122,20 +1139,32 @@ class KeyEnvelope {
     // the config/pk stagings too, so nothing is staged on a throw).
     const nowStamp = stampAsBigInt(nowMs, 'KeyEnvelope.verify', 'nowMs');
     const M = await getModule();
-    const { ptr: envPtr, temporary } = resolveEnvelopeArg(M, envelope, KeyEnvelope, 'KeyEnvelope.verify');
-    const configPtr = writeBytes(
-        M, configPacked instanceof Uint8Array
-            ? configPacked
-            : new Uint8Array(configPacked.buffer, configPacked.byteOffset, configPacked.byteLength));
-    const pkPtr = M._malloc(sigShape.pkBytes);
-    hexDecode(M, nodePublicKeyHex, pkPtr, sigShape.pkBytes);
+    // ALL staging INSIDE the try (the Dispatch discipline): the temporary
+    // wire-parsed envelope handle and the config/pk stagings resolve after
+    // the try opens, so an OOM throw mid-staging still runs the finally.
+    // Pointers start NULLed and the finally guards on them.
+    let envPtr = 0;
+    let temporary = false;
+    let configPtr = 0;
+    let pkPtr = 0;
     try {
+      const resolved = resolveEnvelopeArg(
+          M, envelope, KeyEnvelope, 'KeyEnvelope.verify');
+      envPtr = resolved.ptr;
+      temporary = resolved.temporary;
+      configPtr = writeBytes(
+          M, configPacked instanceof Uint8Array
+              ? configPacked
+              : new Uint8Array(configPacked.buffer, configPacked.byteOffset,
+                               configPacked.byteLength)).ptr;
+      pkPtr = M._malloc(sigShape.pkBytes);
+      hexDecode(M, nodePublicKeyHex, pkPtr, sigShape.pkBytes);
       const verified = M._crabs_wasm_key_envelope_verify_ex(
-          configPtr.ptr, CRYPTO_PACKED_SIZE, pkPtr, sigShape.pkBytes, sigShape.id,
+          configPtr, CRYPTO_PACKED_SIZE, pkPtr, sigShape.pkBytes, sigShape.id,
           envPtr, nowStamp);
       return verified === 1;
     } finally {
-      freeAll(M, configPtr.ptr, pkPtr);
+      freeAll(M, configPtr, pkPtr);
       if (temporary) M._crypto_key_envelope_destroy(envPtr);
     }
   }
@@ -1176,25 +1205,42 @@ class KeyEnvelope {
           'KeyEnvelope.decrypt: kemSecretKeyHex must be 4800 hex characters (2400-byte ML-KEM-768 secret)');
     }
     const M = await getModule();
-    const { ptr: envPtr, temporary } = resolveEnvelopeArg(M, envelope, KeyEnvelope, 'KeyEnvelope.decrypt');
-    const configPtr = writeBytes(
-        M, configPacked instanceof Uint8Array
-            ? configPacked
-            : new Uint8Array(configPacked.buffer, configPacked.byteOffset, configPacked.byteLength));
-    const classicalLen = options.classicalSecretKeyHex.length / 2;
-    const classicalPtr = M._malloc(classicalLen);
-    hexDecode(M, options.classicalSecretKeyHex, classicalPtr, classicalLen);
-    const kemLen = MLKEM768_SK_BYTES;
-    const kemPtr = (options.kemSecretKeyHex !== undefined &&
-                    options.kemSecretKeyHex !== null)
-        ? stageSecretHex(M, options.kemSecretKeyHex, kemLen,
-                         'KeyEnvelope.decrypt', 'kemSecretKeyHex')
-        : 0;
-    const rcPtr = M._malloc(4);
+    // ALL staging INSIDE the try (the Dispatch discipline): the envelope
+    // handle resolution and every staging happen after the try opens, so an
+    // OOM throw mid-staging still runs the finally — the classical-sk bytes
+    // already staged never linger. Pointers start NULLed and the finally
+    // guards on them.
+    let envPtr = 0;
+    let temporary = false;
+    let configPtr = 0;
+    let classicalLen = 0;
+    let classicalPtr = 0;
+    let kemLen = 0;
+    let kemPtr = 0;
+    let rcPtr = 0;
     let plain = null;
     try {
+      const resolved = resolveEnvelopeArg(
+          M, envelope, KeyEnvelope, 'KeyEnvelope.decrypt');
+      envPtr = resolved.ptr;
+      temporary = resolved.temporary;
+      configPtr = writeBytes(
+          M, configPacked instanceof Uint8Array
+              ? configPacked
+              : new Uint8Array(configPacked.buffer, configPacked.byteOffset,
+                               configPacked.byteLength)).ptr;
+      classicalLen = options.classicalSecretKeyHex.length / 2;
+      classicalPtr = M._malloc(classicalLen);
+      hexDecode(M, options.classicalSecretKeyHex, classicalPtr, classicalLen);
+      kemLen = MLKEM768_SK_BYTES;
+      kemPtr = (options.kemSecretKeyHex !== undefined &&
+                options.kemSecretKeyHex !== null)
+          ? stageSecretHex(M, options.kemSecretKeyHex, kemLen,
+                           'KeyEnvelope.decrypt', 'kemSecretKeyHex')
+          : 0;
+      rcPtr = M._malloc(4);
       plain = M._crabs_wasm_key_envelope_decrypt_sk_ex(
-          configPtr.ptr, CRYPTO_PACKED_SIZE, envPtr,
+          configPtr, CRYPTO_PACKED_SIZE, envPtr,
           classicalPtr, classicalLen, kemPtr, kemPtr ? kemLen : 0, rcPtr);
       if (!plain) throw crabsError(M.getValue(rcPtr, 'i32'), 'KeyEnvelope.decrypt');
       const plainLen = M._crabs_wasm_buffer_len(plain);
@@ -1203,8 +1249,8 @@ class KeyEnvelope {
       return out;
     } finally {
       // Both private-key stagings never linger past the call.
-      M.HEAPU8.fill(0, classicalPtr, classicalPtr + classicalLen);
-      freeAll(M, configPtr.ptr, classicalPtr, rcPtr);
+      if (classicalPtr) M.HEAPU8.fill(0, classicalPtr, classicalPtr + classicalLen);
+      freeAll(M, configPtr, classicalPtr, rcPtr);
       if (kemPtr) {
         M.HEAPU8.fill(0, kemPtr, kemPtr + kemLen);
         M._free(kemPtr);
@@ -1606,22 +1652,32 @@ class Content {
         : new Uint8Array(packedConfig.buffer, packedConfig.byteOffset,
                          packedConfig.byteLength);
 
-    // Staging: the plaintext bytes (and a copy of the seal secret whenever
-    // it goes through) are wiped + freed on every path — the config and pk
-    // stagings are public material and plain-free.
+    // Staging: ALL staging INSIDE the try (the Dispatch discipline) — an OOM
+    // throw mid-staging still runs the finally, so the already-staged
+    // plaintext never lingers. Pointers start NULLed and the finally guards
+    // on them. The config and pk stagings are public material and plain-free.
     const plainBytes = plaintext instanceof Uint8Array
         ? plaintext
         : new Uint8Array(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength);
-    const configPtr = writeBytes(M, configBytes);
-    const policyPtr = writeCstring(M, policy);
-    const pkPtr = writeBytes(M, hexToBytes(sealPublicKeyHex));
-    const { ptr: plainPtr, len: plainLen } = writeBytes(M, plainBytes);
-    const outPtrPtr = M._malloc(4);
-    const outLenPtr = M._malloc(4);
+    let configPtr = 0;
+    let policyPtr = 0;
+    let pkPtr = 0;
+    let plainPtr = 0;
+    let plainLen = 0;
+    let outPtrPtr = 0;
+    let outLenPtr = 0;
     try {
+      const plainStaged = writeBytes(M, plainBytes);
+      plainPtr = plainStaged.ptr;
+      plainLen = plainStaged.len;
+      configPtr = writeBytes(M, configBytes).ptr;
+      policyPtr = writeCstring(M, policy);
+      pkPtr = writeBytes(M, hexToBytes(sealPublicKeyHex)).ptr;
+      outPtrPtr = M._malloc(4);
+      outLenPtr = M._malloc(4);
       const rc = M._crabs_wasm_content_seal(
-          node._am, configPtr.ptr, configBytes.byteLength, policyPtr,
-          pkPtr.ptr, MLKEM768_PK_BYTES, plainPtr, plainLen, outPtrPtr, outLenPtr);
+          node._am, configPtr, configBytes.byteLength, policyPtr,
+          pkPtr, MLKEM768_PK_BYTES, plainPtr, plainLen, outPtrPtr, outLenPtr);
       if (rc !== 0) throw crabsError(rc, ctx);
       const outLen = M.getValue(outLenPtr, 'i32');
       const outPtr = M.getValue(outPtrPtr, 'i32');
@@ -1632,8 +1688,8 @@ class Content {
       M._free(outPtr);
       return container;
     } finally {
-      wipeFree(M, plainPtr, plainLen);   // the staged plaintext is a secret
-      freeAll(M, configPtr.ptr, policyPtr, pkPtr.ptr, outPtrPtr, outLenPtr);
+      if (plainPtr) wipeFree(M, plainPtr, plainLen);   // the staged plaintext is a secret
+      freeAll(M, configPtr, policyPtr, pkPtr, outPtrPtr, outLenPtr);
     }
   }
 
@@ -1674,19 +1730,32 @@ class Content {
         ? configPacked
         : new Uint8Array(configPacked.buffer, configPacked.byteOffset,
                          configPacked.byteLength);
-    const configPtr = writeBytes(M, configBytes);
-    const { ptr: containerPtr, len: containerLen } = writeBytes(
-        M, new Uint8Array(container.buffer, container.byteOffset, container.byteLength));
-    const skLen = MLKEM768_SK_BYTES;
-    const skPtr = (sealSecretHex !== null)
-        ? stageSecretHex(M, sealSecretHex, skLen, 'Content.open', 'sealSecretKeyHex')
-        : 0;
-    const outPtrPtr = M._malloc(4);
-    const outLenPtr = M._malloc(4);
+    // ALL staging INSIDE the try (the Dispatch discipline): the ML-KEM seal
+    // sk already staged when an OOM throw hits a later staging still lands
+    // in the finally's wipe. Pointers start NULLed and the finally guards
+    // on them.
+    let skLen = 0;
+    let skPtr = 0;
+    let containerLen = 0;
+    let configPtr = 0;
+    let containerPtr = 0;
+    let outPtrPtr = 0;
+    let outLenPtr = 0;
     let plainPtr = null;
     try {
+      const containerStaged = writeBytes(
+          M, new Uint8Array(container.buffer, container.byteOffset, container.byteLength));
+      containerLen = containerStaged.len;
+      skLen = MLKEM768_SK_BYTES;
+      skPtr = (sealSecretHex !== null)
+          ? stageSecretHex(M, sealSecretHex, skLen, 'Content.open', 'sealSecretKeyHex')
+          : 0;
+      configPtr = writeBytes(M, configBytes).ptr;
+      containerPtr = containerStaged.ptr;
+      outPtrPtr = M._malloc(4);
+      outLenPtr = M._malloc(4);
       const rc = M._crabs_wasm_content_open(
-          configPtr.ptr, CRYPTO_PACKED_SIZE, readerKey._ptr,
+          configPtr, CRYPTO_PACKED_SIZE, readerKey._ptr,
           skPtr, skPtr ? skLen : 0, containerPtr, containerLen,
           outPtrPtr, outLenPtr);
       if (rc !== 0) throw crabsError(rc, 'Content.open');
@@ -1706,7 +1775,7 @@ class Content {
         // staging still holds plaintext-shaped bytes; wipe it.
         wipeFree(M, plainPtr, containerLen);
       }
-      freeAll(M, configPtr.ptr, containerPtr, outPtrPtr, outLenPtr);
+      freeAll(M, configPtr, containerPtr, outPtrPtr, outLenPtr);
     }
   }
 }
