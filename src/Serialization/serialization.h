@@ -112,7 +112,8 @@ state_t*             crabs_deserialize_state_signed_ex(const uint8_t* data,
 typedef struct {
   size_t         payload_len;   // bytes before the trailer
   uint8_t        sig_scheme;    // signature_scheme_e id
-  const uint8_t* sig;           // borrowed view into data; freed with it
+  const uint8_t* sig;           // borrowed view INTO data (no copy; lives
+                                // as long as the caller keeps the blob)
   uint32_t       sig_len;
 } crabs_state_signature_view_t;
 

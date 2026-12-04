@@ -23,6 +23,7 @@
 #include "../Serialization/serialization.h"
 #include "../StateMachine/state_machine.h"
 #include "../Util/allocator.h"
+#include <openssl/crypto.h>  // OPENSSL_cleanse (probe signature wipe)
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2528,7 +2529,7 @@ static bool _lineage_key_transition_new_pk_of(const uint8_t* record,
 // key through the dispatcher (the legacy secp256k1-only
 // crypto_ecdsa_derive_public_key check cannot reach other schemes, and a
 // sign-and-verify probe proves exactly the same pairing).
-static const char _LINEAGE_KEYPAIR_PROBE_MESSAGE[] =
+static const uint8_t _LINEAGE_KEYPAIR_PROBE_MESSAGE[] =
     "crabs-lineage-keypair-consistency-v1";
 
 static bool _lineage_keypair_consistent(signature_scheme_e sig_scheme,

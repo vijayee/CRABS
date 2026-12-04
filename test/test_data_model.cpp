@@ -9,6 +9,7 @@ extern "C" {
 #include "../src/StateMachine/state_machine.h"
 #include "../src/Attribute/attribute_machine.h"
 #include "../src/Crypto/crypto.h"
+#include <openssl/crypto.h>
 #include "../src/Serialization/serialization.h"
 #include "../src/CRDT/crdt_merge.h"
 #include "test_helpers.h"
@@ -303,6 +304,51 @@ TEST(TestDataModel, StateSetNodeKeyOverwrite) {
 
   crypto_ecdsa_keypair_destroy(key1);
   crypto_ecdsa_keypair_destroy(key2);
+  state_destroy(state);
+}
+
+// Snapshot v20: a rejected _ex install (wrong size for the scheme, unknown
+// scheme, invalid key bytes) leaves the PRIOR identity intact — validate
+// first, mutate last.
+TEST(TestDataModel, StateSetNodeKeyExRejectionKeepsPriorIdentity) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  ecdsa_keypair_t* key = crypto_ecdsa_generate();
+  ASSERT_NE(key, nullptr);
+  ASSERT_EQ(state_set_node_key(state, key->private_key, key->public_key),
+            CRABS_SUCCESS);
+
+  // Wrong secret-key size for the scheme.
+  uint8_t p384_private_key[CRABS_P384_SK_SIZE];
+  uint8_t p384_public_key[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_public_key, p384_private_key),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_set_node_key_ex(state, ECDSA_P384,
+                                  p384_private_key, CRABS_P384_SK_SIZE - 1,
+                                  p384_public_key, CRABS_P384_PK_SIZE),
+            CRABS_ERR_INVALID_PARAM);
+  // Unknown scheme (registry resolves to zero-size properties).
+  EXPECT_EQ(state_set_node_key_ex(state, SCHEME_UNSPECIFIED,
+                                  p384_private_key, CRABS_P384_SK_SIZE,
+                                  p384_public_key, CRABS_P384_PK_SIZE),
+            CRABS_ERR_INVALID_PARAM);
+  // Off-curve key bytes for the right scheme.
+  uint8_t bogus_public_key[CRABS_P384_PK_SIZE];
+  memset(bogus_public_key, 0x99, sizeof(bogus_public_key));
+  bogus_public_key[0] = 0x02;
+  EXPECT_EQ(state_set_node_key_ex(state, ECDSA_P384,
+                                  p384_private_key, CRABS_P384_SK_SIZE,
+                                  bogus_public_key, CRABS_P384_PK_SIZE),
+            CRABS_ERR_INVALID_PARAM);
+
+  // The identity is still the ORIGINAL secp256k1 pair, still valid.
+  EXPECT_TRUE(state_node_key_is_scheme(state, ECDSA_SECP256K1));
+  EXPECT_FALSE(state_node_key_is_scheme(state, ECDSA_P384));
+  EXPECT_EQ(memcmp(state_node_public_key(state, nullptr), key->public_key,
+                   33), 0);
+
+  crypto_ecdsa_keypair_destroy(key);
+  OPENSSL_cleanse(p384_private_key, sizeof(p384_private_key));
   state_destroy(state);
 }
 

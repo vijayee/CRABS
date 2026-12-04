@@ -5424,10 +5424,11 @@ TEST(TestSerialization, V20IdentityRegionTruncationSweep) {
   ASSERT_NE(intact, nullptr);
   state_destroy(intact);
 
-  // Payload length (everything before the trailing checksum): the identity
-  // regions (pin tag+key, both chain entry keys) sit inside this window.
-  const size_t payload_len = good_bytes.size() - CRABS_HASH_SIZE;
-  // Sweep cuts of 1 up to (pin 38 + two entries 2*46) + margin bytes.
+  // Sweep cuts of 1 up to the size of the whole v20 identity window
+  // (pin tag+key 38 + two tagged chain entries 2*46) plus a margin: every
+  // such truncation lands inside or after the identity regions and must
+  // refuse (the full-consumption gate). The checksum never travels with the
+  // blob's tail, so the loader cannot be talked into a partial parse.
   const size_t max_identity_region_bytes = (size_t)(5 + 33) + 2 * (8 + 5 + 33);
   for (size_t cut = 1; cut <= max_identity_region_bytes + 4; cut++) {
     std::vector<uint8_t> truncated(good_bytes.begin(),

@@ -462,9 +462,9 @@ typedef struct {
 // bytes; v19 encodes legacy fixed 33-byte secp256k1 public keys (read as the
 // ECDSA_SECP256K1 identity).
 typedef struct node_identity_t {
-  uint8_t* private_key;      // scheme-raw secret key (32 secp256k1 | 48 P-384)
+  uint8_t* private_key;      // scheme-raw secret key (32 secp256k1 | 48 P-384 | 4032 ML-DSA-65)
   uint32_t private_key_len;
-  uint8_t* public_key;       // scheme-raw public key (33 | 49)
+  uint8_t* public_key;       // scheme-raw public key (33 | 49 | 1952)
   uint32_t public_key_len;
   uint8_t  sig_scheme;       // signature_scheme_e id
 } node_identity_t;
