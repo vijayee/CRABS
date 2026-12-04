@@ -3214,14 +3214,6 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
                                             refresh_key_response_t* response) {
   if (state == NULL || op == NULL) return CRABS_ERR_INVALID_PARAM;
   if (state->attr_machine == NULL) return CRABS_ERR_UNAUTHORIZED;
-  // The key-envelope wire (§11.3) is the fixed secp256k1 v3 constructor — the
-  // envelope creator signs with the node's 32-byte secp256k1 secret. A
-  // v20 scheme-tagged identity of any other scheme refuses fail-closed until
-  // the envelope wire grows its own scheme tag (config-driven identity
-  // signing is the follow-up plan task).
-  if (!state_node_key_is_scheme(state, ECDSA_SECP256K1)) {
-    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
-  }
 
   // Find the requesting user
   user_t* user = attribute_machine_find_user(state->attr_machine, op->signer_id);
@@ -3234,11 +3226,6 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
                                               : CRABS_ERR_USER_NOT_FOUND;
   }
 
-  // Compute attributes hash for current attribute set
-  uint8_t attr_hash[CRABS_HASH_SIZE];
-  crabs_error_e rc = crypto_compute_attributes_hash(user, attr_hash);
-  if (rc != CRABS_SUCCESS) return rc;
-
   // Use the persistent ABE master key bound to this state (M-6: previously
   // a throwaway master key was generated per refresh, producing envelopes
   // whose ABE key was unrelated to the node's domain).
@@ -3249,15 +3236,61 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
   if (!state_get_time_ms(state, &now_ms)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
+
+  // Sign with the NODE IDENTITY scheme (phase 3b Task 4: the PQ rekey mint).
+  // The mint issuer is the node, so the envelope's scheme tag is the
+  // identity's scheme regardless of the config's write-side default —
+  // state_set_node_key[_ex] already pins crypto_config.sig_write_scheme to
+  // the identity, and create_ex refuses a signing key whose length does not
+  // match the config's scheme, so any identity/config drift fails closed.
   uint32_t envelope_signing_key_len = 0;
   const uint8_t* envelope_signing_key =
       state_node_private_key(state, &envelope_signing_key_len);
-  if (envelope_signing_key == NULL || envelope_signing_key_len != 32) {
-    // Defensive complement to the secp256k1 gate above.
+  signature_scheme_e node_scheme =
+      (signature_scheme_e)state_node_sig_scheme(state);
+  if (envelope_signing_key == NULL ||
+      !state_node_key_is_scheme(state, node_scheme)) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;   // no live identity to sign with
+  }
+
+  // Recipient (phase 3b Task 4): the user's registered classical key drives
+  // the seal alg — RECIPIENT CAPABILITY > config write default. A PQ-signed
+  // mint still serves a secp-only recipient (v4 enc_alg 0x00) or a P-384
+  // registration (enc_alg 0x01). No resolvable classical recipient (e.g. a
+  // defaulted PQ key) refuses fail-closed; minting to a PQ-recipient KEM
+  // key is follow-on scope.
+  crypto_mint_recipient_t mint_recipient;
+  if (!crypto_mint_recipient_for_user(user, &mint_recipient)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  key_envelope_t* envelope = crypto_key_envelope_create(
-      (abe_master_key_t*)state->abe_mk, envelope_signing_key, user,
+
+  // Mint selection override (see crypto.h create_ex): alg from the
+  // recipient, sig scheme from the node identity. Refresh ALWAYS emits the
+  // v4 wire in phase 3b — the v3 constructor is no longer a mint path.
+  crypto_config_t mint_config = *state_get_crypto_config(state);
+  mint_config.envelope_write = mint_recipient.mint_alg;
+  mint_config.sig_write_scheme = node_scheme;
+
+  // The attribute string the sealed key is minted for: the user's CURRENT
+  // attribute set (temporary attributes unexpired at the issuance clock),
+  // the exact convention the signed attributes_hash describes.
+  char attribute_string[CRABS_ATTR_STRING_MAX];
+  crabs_error_e rc = crypto_user_attrs_string(user, now_ms, attribute_string,
+                                              sizeof(attribute_string));
+  if (rc != CRABS_SUCCESS) return rc;
+
+  // User-registered PQ-KEM keys do not exist yet (follow-on scope), so the
+  // hybrid write alg is unreachable through this resolution — the struct
+  // is complete as-is.
+  crypto_recipient_pub_t recipient;
+  memset(&recipient, 0, sizeof(recipient));
+  recipient.classical_pub = mint_recipient.classical_pub;
+  recipient.classical_pub_len = mint_recipient.classical_pub_len;
+
+  key_envelope_t* envelope = crypto_key_envelope_create_ex(
+      &mint_config, (abe_master_key_t*)state->abe_mk,
+      envelope_signing_key, envelope_signing_key_len, &recipient,
+      mint_recipient.recipient_key_id, user->user_id, attribute_string,
       state->version, now_ms, 0);
 
   if (envelope == NULL) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
@@ -3271,9 +3304,11 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
   }
   state->last_refresh_envelope = envelope;
 
-  // Serialize the envelope into the response buffer (flat transport form).
+  // Serialize the envelope into the response buffer (the v4 unified wire —
+  // the mint wire changed from v3 to v4 in phase 3b; v3 read paths on this
+  // wire were a follow-up break accepted by the plan).
   if (response != NULL) {
-    size_t n = crypto_key_envelope_serialize(envelope,
+    size_t n = crypto_key_envelope_serialize_v4(envelope,
         response->envelope_data, sizeof(response->envelope_data));
     // Audit M-I: fail the op if the envelope does not fit (previously the
     // op returned SUCCESS with envelope_data_len = 0, delivering an

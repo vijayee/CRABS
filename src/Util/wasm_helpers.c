@@ -3116,15 +3116,21 @@ abe_user_key_t* crabs_wasm_abe_key_deserialize(attribute_machine_t* am,
 }
 
 // Mint a key envelope for a REGISTERED user (parity-fill P4 — the refresh_key
-// materialization shape, state_machine.c:2797, without the protocol
-// bookkeeping): the machine's own authority + node private key sign a
-// real CP-ABE key for the user's CURRENT attributes, and the key travels
-// ECIES-wrapped to the user's registered public key (never in cleartext).
-// Fail-closed gates mirrored from the refresh path: ACTIVE users only
-// (suspension refuses user_suspended), a live node key, and a live
-// authority. Mutates NOTHING (no key_version bump — this is the transport
-// primitive, not the refresh protocol op). On refusal *out_rc carries the
-// typed crabs_error_e and NULL is returned.
+// materialization shape, state_machine.c, without the protocol
+// bookkeeping): the machine's own authority + node identity sign a real
+// CP-ABE key for the user's CURRENT attributes, and the key travels
+// ECIES-wrapped to the recipient's registered classical key (never in
+// cleartext). Phase 3b Task 4: the mint ALWAYS emits the unified v4 wire —
+// signed with the node identity's scheme (PQ rekey machines mint through
+// the same seam) and sealed per the recipient capability
+// (crypto_mint_recipient_for_user: secp 33 B → v4 enc_alg 0x00, P-384 49 B
+// → enc_alg 0x01). Fail-closed gates mirrored from the refresh path:
+// ACTIVE users only (suspension refuses user_suspended), a live node key,
+// a live authority, and a resolvable classical recipient (a defaulted PQ
+// key refuses — PQ-recipient minting is follow-on scope). Mutates NOTHING
+// (no key_version bump — this is the transport primitive, not the refresh
+// protocol op). On refusal *out_rc carries the typed crabs_error_e and NULL
+// is returned.
 EMSCRIPTEN_KEEPALIVE
 serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
                                                   const char* user_id,
@@ -3140,11 +3146,7 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
 
   if (!am || !user_id || !out_rc) goto stage_fail;
   *out_rc = (int32_t)CRABS_ERR_INTERNAL;
-  // The key-envelope wire is the fixed secp256k1 v3 constructor (same gate
-  // as state_machine_op_refresh_key) — a v20 identity of any other scheme
-  // refuses fail-closed.
-  if (!am->base_state.abe_mk ||
-      !state_node_key_is_scheme(&am->base_state, ECDSA_SECP256K1)) {
+  if (!am->base_state.abe_mk) {
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
@@ -3164,15 +3166,54 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
-  envelope = crypto_key_envelope_create(
-      (abe_master_key_t*)am->base_state.abe_mk,
-      state_node_private_key(&am->base_state, NULL),
-      user, am->base_state.version, now_ms, expires_at);
+  // Same mint selection as state_machine_op_refresh_key: sign with the NODE
+  // IDENTITY scheme and seal per the recipient capability (recipient
+  // capability > config write default; refresh/mint always emits v4).
+  uint32_t envelope_signing_key_len = 0;
+  const uint8_t* envelope_signing_key =
+      state_node_private_key(&am->base_state, &envelope_signing_key_len);
+  signature_scheme_e node_scheme =
+      (signature_scheme_e)state_node_sig_scheme(&am->base_state);
+  crypto_mint_recipient_t mint_recipient;
+  if (envelope_signing_key == NULL ||
+      !state_node_key_is_scheme(&am->base_state, node_scheme) ||
+      !crypto_mint_recipient_for_user(user, &mint_recipient)) {
+    rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    goto stage_fail;
+  }
+  crypto_config_t mint_config;
+  {
+    const crypto_config_t* live_config =
+        state_get_crypto_config(&am->base_state);
+    if (!live_config) {
+      rc = CRABS_ERR_INTERNAL;
+      goto stage_fail;
+    }
+    mint_config = *live_config;
+  }
+  mint_config.envelope_write = mint_recipient.mint_alg;
+  mint_config.sig_write_scheme = node_scheme;
+
+  char attribute_string[CRABS_ATTR_STRING_MAX];
+  if (crypto_user_attrs_string(user, now_ms, attribute_string,
+                               sizeof(attribute_string)) != CRABS_SUCCESS) {
+    rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    goto stage_fail;
+  }
+  crypto_recipient_pub_t recipient;
+  memset(&recipient, 0, sizeof(recipient));
+  recipient.classical_pub = mint_recipient.classical_pub;
+  recipient.classical_pub_len = mint_recipient.classical_pub_len;
+  envelope = crypto_key_envelope_create_ex(
+      &mint_config, (abe_master_key_t*)am->base_state.abe_mk,
+      envelope_signing_key, envelope_signing_key_len, &recipient,
+      mint_recipient.recipient_key_id, user->user_id, attribute_string,
+      am->base_state.version, now_ms, expires_at);
   if (!envelope) {
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
-  wire_len = crypto_key_envelope_serialize(envelope, wire, sizeof(wire));
+  wire_len = crypto_key_envelope_serialize_v4(envelope, wire, sizeof(wire));
   crypto_key_envelope_destroy(envelope);   // cleanses the embedded ECIES copy
   envelope = NULL;
   if (wire_len == 0) {
@@ -3234,13 +3275,54 @@ int32_t crabs_wasm_key_envelope_import(attribute_machine_t* am,
   }
 
   rc = CRABS_ERR_INTERNAL;
-  envelope = crypto_key_envelope_deserialize(
-      (abe_master_key_t*)am->base_state.abe_mk, wire, (size_t)wire_len);
+  // Phase 3b Task 4: the mint wire is now the unified v4 form. Route on the
+  // self-describing format_version byte — v3 keeps the frozen legacy flow,
+  // v4 goes through the scheme-tagged _ex family (sig scheme from the
+  // envelope's own byte, config gate = THIS machine's live accept mask,
+  // seal dispatch per enc_alg).
+  bool v4_wire = (wire_len >= 1 && wire[0] == KEY_ENVELOPE_FORMAT_V4);
+  if (v4_wire) {
+    envelope = crypto_key_envelope_deserialize_v4(wire, (size_t)wire_len);
+  } else {
+    envelope = crypto_key_envelope_deserialize(
+        (abe_master_key_t*)am->base_state.abe_mk, wire, (size_t)wire_len);
+  }
   if (!envelope) {
     rc = CRABS_ERR_INVALID_PARAM;   // malformed envelope wire
   } else if (!state_get_time_ms(&am->base_state, &now_ms)) {
     // No usable clock: expiry cannot be checked — fail closed.
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  } else if (v4_wire) {
+    // v4 verify: the explicit issuer key (when given) is the 33-byte secp
+    // shape — verify_ex length-gates it against the envelope's scheme, so a
+    // PQ-signed envelope refuses under a secp-shaped key without ever
+    // reading past the buffer.
+    uint32_t verify_pub_len = 33;
+    if (node_public_key == NULL) {
+      verify_pub = state_node_public_key(&am->base_state, &verify_pub_len);
+    }
+    const crypto_config_t* live_config =
+        state_get_crypto_config(&am->base_state);
+    if (verify_pub == NULL || live_config == NULL) {
+      rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    } else if (!crypto_key_envelope_verify_ex(
+                   live_config, verify_pub, verify_pub_len,
+                   (signature_scheme_e)envelope->signature_scheme,
+                   envelope, now_ms)) {
+      rc = CRABS_ERR_UNAUTHORIZED;  // wrong issuer key, expired, or tampered
+    } else if (crypto_key_envelope_decrypt_sk_ex(
+                   live_config, envelope, user_private_key, 32, NULL, 0,
+                   plain, sizeof(plain), &plain_len) != CRABS_SUCCESS) {
+      // The recipient scalars registered through this JS seam are the
+      // secp256k1 shape; a v4 envelope sealed to a P-384 recipient fails
+      // its length gate inside decrypt_sk_ex (wrong-key indistinguishable
+      // by design).
+      rc = CRABS_ERR_UNAUTHORIZED;  // tag mismatch: wrong recipient or tamper
+    } else {
+      sk = crypto_abe_user_key_deserialize(
+          (abe_master_key_t*)am->base_state.abe_mk, plain, plain_len);
+      rc = (sk != NULL) ? CRABS_SUCCESS : CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    }
   } else if (!crypto_key_envelope_verify(verify_pub, envelope, now_ms)) {
     rc = CRABS_ERR_UNAUTHORIZED;    // wrong issuer key, expired, or tampered
   } else if (crypto_key_envelope_decrypt_sk(envelope, user_private_key, plain,

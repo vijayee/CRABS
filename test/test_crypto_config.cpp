@@ -170,3 +170,25 @@ TEST(CryptoConfig, UnpackRefusesWrongLengthAndNull) {
   EXPECT_EQ(CRABS_ERR_INVALID_PARAM, crypto_config_unpack(NULL, CRABS_CRYPTO_CONFIG_PACKED_SIZE, &config));
   EXPECT_EQ(CRABS_ERR_INVALID_PARAM, crypto_config_unpack(packed, CRABS_CRYPTO_CONFIG_PACKED_SIZE, NULL));
 }
+
+// Phase 3b Task 4: the V4-secp write alg (id 3) is a DISTINCT value from the
+// frozen V3 alg, packs/unpacks byte-exact through the 15-byte image (both
+// bindings carry it), and its READ-side mapping stays the EXISTING
+// V4_SECP256K1 accept bit — id 3 is a write selector only.
+TEST(CryptoConfig, V4SecpWriteAlgIdPacksAndMapsToExistingReadBit) {
+  ASSERT_EQ(3, (int)CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4);
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+  uint8_t packed[CRABS_CRYPTO_CONFIG_PACKED_SIZE];
+  crypto_config_pack(&config, packed);
+  ASSERT_EQ((uint8_t)3, packed[0]);
+  crypto_config_t unpacked;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_config_unpack(packed, sizeof(packed), &unpacked));
+  ASSERT_EQ(CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4, unpacked.envelope_write);
+  // Read mapping: v4 + enc_alg 0x00 rides the existing bit (v3 still maps
+  // to its own).
+  crypto_config_t only_v4_secp = crypto_config_default();
+  only_v4_secp.envelope_accept_mask = 1u << CRABS_ACCEPT_BIT_ENVELOPE_V4_SECP256K1;
+  ASSERT_TRUE(crypto_config_envelope_accepts(&only_v4_secp, 0x04, 0x00));
+  ASSERT_FALSE(crypto_config_envelope_accepts(&only_v4_secp, 0x03, 0x00));
+}

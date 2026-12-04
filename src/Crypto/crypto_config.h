@@ -17,10 +17,23 @@
 // breaks when crypto_config.h itself is included first. Consumers of this
 // header that need the crypto.h declarations must include crypto.h directly.
 
+// Write-side envelope algs. The enum CONFLATES format version + seal alg by
+// design (each value names one wire shape): V3 is the frozen legacy 0x03
+// form; every other value is a 0x04 enc_alg byte (0x00 / 0x01 / 0x02).
 typedef enum {
-  CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3 = 0,
-  CRABS_ENVELOPE_ALG_ECIES_P384         = 1,
-  CRABS_ENVELOPE_ALG_HYBRID_MLKEM       = 2,
+  CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3 = 0,   // frozen legacy 0x03 wire
+  CRABS_ENVELOPE_ALG_ECIES_P384         = 1,   // 0x04 enc_alg 0x01
+  CRABS_ENVELOPE_ALG_HYBRID_MLKEM       = 2,   // 0x04 enc_alg 0x02
+  // 0x04 enc_alg 0x00 — the legacy-style secp256k1 ECIES blob layout
+  // (eph_pub(33) + iv(12) + ct + tag) carried INSIDE the 0x04 frame.
+  // Phase 3b Task 4: this write is what a PQ-signed mint serves a secp-only
+  // recipient — the recipient credential drives the alg, not the config's
+  // envelope_write default (read-side accept masks still gate per config).
+  // Distinct from ..._V3 so the frozen legacy constructor stays the ONLY
+  // producer of 0x03 wires. Accept-mask mapping is unaffected: v4 +
+  // enc_alg 0x00 reads through the EXISTING CRABS_ACCEPT_BIT_ENVELOPE_
+  // V4_SECP256K1 bit.
+  CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4 = 3,
 } crabs_envelope_alg_e;
 
 typedef enum {

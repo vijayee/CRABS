@@ -2447,17 +2447,20 @@ key_envelope_t* crypto_key_envelope_create_ex(
   }
   // The legacy constructor (crypto_key_envelope_create) owns the v3 wire
   // form; create_ex only produces 0x04 envelopes whose mode byte comes from
-  // the config's write alg. A silent downgrade to the legacy alg is refused.
-  // classic_only()'s envelope_write (v3 alg) is therefore inert here — the
-  // frozen legacy constructor is its only producer, so a classic-pinned
-  // deployment writes envelopes via the legacy API path.
+  // the config's write alg. A silent downgrade to the legacy V3 alg is
+  // refused — classic_only()'s envelope_write (v3 alg) stays inert here.
+  // Phase 3b Task 4: the V4 SECP256K1 alg (v4 enc_alg 0x00) is a VALID v4
+  // write — a PQ-signed envelope can serve a secp-only recipient.
   if (config->envelope_write != CRABS_ENVELOPE_ALG_ECIES_P384 &&
-      config->envelope_write != CRABS_ENVELOPE_ALG_HYBRID_MLKEM) {
+      config->envelope_write != CRABS_ENVELOPE_ALG_HYBRID_MLKEM &&
+      config->envelope_write != CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4) {
     return NULL;
   }
   uint8_t enc_alg = (config->envelope_write == CRABS_ENVELOPE_ALG_ECIES_P384)
                         ? CRABS_ENVELOPE_ENC_P384_ECIES
-                        : CRABS_ENVELOPE_ENC_HYBRID_MLKEM;
+                        : (config->envelope_write == CRABS_ENVELOPE_ALG_HYBRID_MLKEM)
+                              ? CRABS_ENVELOPE_ENC_HYBRID_MLKEM
+                              : CRABS_ENVELOPE_ENC_SECP256K1_ECIES;
 
   // Signature scheme: only the three implemented schemes may write envelopes.
   signature_scheme_e sig_scheme = config->sig_write_scheme;
@@ -2471,12 +2474,18 @@ key_envelope_t* crypto_key_envelope_create_ex(
   }
   if (signing_sk_len != expected_sk_len) return NULL;
 
-  // Recipient classical key: both v4 algs seal to a P-384 public key (the
-  // hybrid folds its ECDH leg with the ML-KEM leg). Validation rides the
-  // ECDH call itself (crypto_p384_ecdh decodes + on-curve checks, N-3
-  // discipline) so a malformed key cannot reach the fold.
+  // Recipient classical key: the SHAPE the alg fixes — v4 secp ECIES
+  // (enc_alg 0x00) seals to a 33-byte secp256k1 key, the P-384 ECIES and
+  // the hybrid fold to a 49-byte P-384 key. Validation rides the seal call
+  // itself (the secp helper validates on-curve per R5-6; crypto_p384_ecdh
+  // decodes + on-curve checks, N-3 discipline) so a malformed key cannot
+  // reach the ECDH.
+  size_t recipient_classical_len =
+      (enc_alg == CRABS_ENVELOPE_ENC_SECP256K1_ECIES)
+          ? CRABS_SECP256K1_PK_SIZE
+          : CRABS_P384_PK_SIZE;
   if (!recipient->classical_pub ||
-      recipient->classical_pub_len != CRABS_P384_PK_SIZE) {
+      recipient->classical_pub_len != recipient_classical_len) {
     return NULL;
   }
   // Hybrid mode with a missing KEM key would silently downgrade to classical
@@ -2538,7 +2547,26 @@ key_envelope_t* crypto_key_envelope_create_ex(
   crypto_abe_user_key_destroy(abe_sk);
 
   crabs_error_e rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
-  if (enc_alg == CRABS_ENVELOPE_ENC_P384_ECIES) {
+  if (enc_alg == CRABS_ENVELOPE_ENC_SECP256K1_ECIES) {
+    // v4 secp ECIES seal (phase 3b Task 4): the legacy v3 blob layout
+    // (eph_pub(33) + iv(12) + ct + tag, SHA-256-folded AES key) carried
+    // INSIDE the 0x04 frame — byte-compatible with the v3 decrypt path, so
+    // crypto_key_envelope_decrypt_sk_ex can serve both formats through the
+    // same secp logic. The helper validates the recipient key on-curve
+    // (R5-6) and returns 0 on refusal or failure.
+    size_t seal_cap = CRABS_SECP256K1_ECIES_OVERHEAD + plain_sk_len;
+    env->sk_abe = get_clear_memory(seal_cap);
+    if (!env->sk_abe) goto fail;
+    size_t seal_len = _ecies_encrypt_to_pub(recipient->classical_pub, plain_sk,
+                                            plain_sk_len, env->sk_abe, seal_cap);
+    if (seal_len == 0) {
+      OPENSSL_cleanse(env->sk_abe, seal_cap);
+      free(env->sk_abe);
+      env->sk_abe = NULL;
+      goto fail;
+    }
+    env->sk_abe_len = (uint32_t)seal_len;
+  } else if (enc_alg == CRABS_ENVELOPE_ENC_P384_ECIES) {
     // Classical P-384 ECIES seal — the Task 7 transport helper. Its inner
     // ECDH validates the recipient key and derives the AES key.
     size_t seal_cap = CRABS_ECIES_P384_OVERHEAD + plain_sk_len;
@@ -2727,6 +2755,77 @@ void crypto_key_envelope_destroy(key_envelope_t* envelope) {
     }
     free(envelope);
   }
+}
+
+// ============================================================
+// Mint-recipient resolution (phase 3b Task 4 — see crypto.h for the
+// documented deterministic rule and the write-side precedence it encodes)
+// ============================================================
+
+bool crypto_mint_recipient_for_user(const user_t* user,
+                                    crypto_mint_recipient_t* out) {
+  if (!user || !out) return false;
+  memset(out, 0, sizeof(*out));
+
+  // 1. The user's DEFAULT keyring key drives the recipient when it is an
+  //    ACTIVE classical key. A defaulted PQ key leaves this user with NO
+  //    classical recipient: refuse (fail closed) rather than silently
+  //    falling back to a possibly-stale legacy slot.
+  if (user->default_key_id[0] != '\0') {
+    user_key_t* default_key = user_key_find((user_t*)user, user->default_key_id);
+    if (default_key != NULL && default_key->status == KEY_ACTIVE) {
+      if (default_key->scheme == ECDSA_SECP256K1 &&
+          default_key->public_key_len == CRABS_SECP256K1_PK_SIZE &&
+          crypto_ecdsa_validate_public_key(default_key->public_key)) {
+        out->classical_pub = default_key->public_key;
+        out->classical_pub_len = default_key->public_key_len;
+        out->mint_alg = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+        // Recipient id = the keyring key id, NUL-padded (32-byte field).
+        strncpy((char*)out->recipient_key_id, default_key->key_id,
+                CRABS_ENVELOPE_RECIPIENT_ID_SIZE - 1);
+        return true;
+      }
+      if (default_key->scheme == ECDSA_P384 &&
+          default_key->public_key_len == CRABS_P384_PK_SIZE &&
+          crypto_p384_validate_public_key(default_key->public_key)) {
+        out->classical_pub = default_key->public_key;
+        out->classical_pub_len = default_key->public_key_len;
+        out->mint_alg = CRABS_ENVELOPE_ALG_ECIES_P384;
+        strncpy((char*)out->recipient_key_id, default_key->key_id,
+                CRABS_ENVELOPE_RECIPIENT_ID_SIZE - 1);
+        return true;
+      }
+      // Default exists but is PQ / malformed / inactive → no classical
+      // recipient. PQ-recipient minting (KEM key registration) is
+      // follow-on scope.
+      return false;
+    }
+  }
+
+  // 2. Legacy fallback for register_user users (EMPTY keyring): the fixed
+  //    33-byte legacy slot, validated on-curve. The recipient id stays
+  //    all-zero — no registered key id exists on that path.
+  if (user->keys == NULL && crypto_ecdsa_validate_public_key(user->public_key)) {
+    out->classical_pub = user->public_key;
+    out->classical_pub_len = CRABS_SECP256K1_PK_SIZE;
+    out->mint_alg = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+    return true;
+  }
+
+  // 3. No resolvable classical recipient.
+  return false;
+}
+
+// Promoted public attr-string builder: the EXACT convention the v3
+// constructor (and crypto_compute_attributes_hash) use, so a refresh/mint
+// feeding crypto_key_envelope_create_ex signs and mints one string.
+crabs_error_e crypto_user_attrs_string(const user_t* user, uint64_t now_ms,
+                                       char* buf, size_t buf_len) {
+  if (!user || !buf || buf_len < CRABS_ATTR_STRING_MAX) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  _build_attr_string(user, buf, buf_len, now_ms);
+  return CRABS_SUCCESS;
 }
 
 // Flat envelope layout (network/transport form):

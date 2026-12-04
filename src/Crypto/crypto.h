@@ -12,6 +12,12 @@
 #include "pqc.h"   // CRABS_MLKEM768_CT_SIZE for the v4 hybrid kem_ct field
 #include "crypto_config.h"   // crypto_config_t for the v4 envelope APIs
 
+// Compressed secp256k1 public key (the legacy ECIES recipient shape; the
+// P-384 twin lives in pqc.h as CRABS_P384_PK_SIZE).
+#define CRABS_SECP256K1_PK_SIZE 33
+// v3-style secp256k1 ECIES sealing overhead: eph_pub(33) + iv(12) + tag(16).
+#define CRABS_SECP256K1_ECIES_OVERHEAD (CRABS_SECP256K1_PK_SIZE + 12 + 16)
+
 // ============================================================
 // ECDSA Key Pair (§10.2)
 // ============================================================
@@ -387,7 +393,8 @@ crabs_error_e crypto_key_envelope_decrypt_sk(const key_envelope_t* env,
 // ---------------------------------------------------------------
 
 // Recipient credentials for v4 envelope creation. enc_alg
-// CRABS_ENVELOPE_ALG_ECIES_P384 requires classical_pub (49 B);
+// CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4 requires classical_pub (33 B
+// secp256k1); CRABS_ENVELOPE_ALG_ECIES_P384 requires classical_pub (49 B);
 // CRABS_ENVELOPE_ALG_HYBRID_MLKEM requires classical_pub (49 B) + kem_pub
 // (CRABS_MLKEM768_PK_SIZE). The legacy v3 constructor keeps its own user_t
 // path and is untouched.
@@ -397,11 +404,67 @@ typedef struct crypto_recipient_pub_t {
   const uint8_t* kem_pub;          // CRABS_MLKEM768_PK_SIZE or NULL
 } crypto_recipient_pub_t;
 
-// Create a v4 envelope (alg from config->envelope_write). mk generates the
-// ABE user key for attribute_string; signature uses sig_scheme from
-// config->sig_write_scheme. Returns NULL on failure including: legacy alg
-// (use the v3 constructor), hybrid mode with recipient->kem_pub == NULL,
-// malformed recipient keys.
+// ---------------------------------------------------------------
+// Mint-recipient resolution (phase 3b Task 4): what classical
+// recipient key a refresh/mint seals an envelope to, and the v4
+// write alg that capability drives.
+// ---------------------------------------------------------------
+
+// The mint-recipient decision a mint site (state_machine refresh_key, the
+// wasm/node mintKeyEnvelope seams) applies to a user record. The classical_pub
+// pointer BORROWS from the user record (keyring entry or the legacy slot) —
+// it lives as long as the user does and nothing here copies or owns it.
+typedef struct crypto_mint_recipient_t {
+  const uint8_t* classical_pub;    // borrowed; 33 (secp) or 49 (P-384) compressed
+  uint32_t       classical_pub_len;
+  // The v4 write alg this recipient drives — NOT the mint site's config
+  // default. Write-side precedence is RECIPIENT CAPABILITY > config
+  // envelope_write: a PQ-signed mint still serves a secp-only recipient
+  // (v4-secp ECIES) and a P-384-registered user (ECIES-P-384). Read-side
+  // accept masks still gate every decrypt per config.
+  crabs_envelope_alg_e mint_alg;
+  // Recipient key id stamped into the v4 wire: the keyring key id string
+  // (NUL-padded) for a keyring recipient, all-zero for the legacy-slot
+  // fallback (no registered key id exists on that path).
+  uint8_t recipient_key_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE];
+} crypto_mint_recipient_t;
+
+// Resolve the classical mint recipient for a user record (deterministic):
+//   1. The user's DEFAULT keyring key, when it is ACTIVE and classical —
+//      secp256k1 (33 B) → mint_alg ECIES_SECP256K1_V4, P-384 (49 B) →
+//      ECIES_P384. A defaulted PQ key (no classical recipient for this user)
+//      or a malformed default REFUSES (fail closed) — minting to a PQ
+//      recipient KEM key is follow-on scope.
+//   2. Otherwise, when the keyring is EMPTY, the legacy user_t.public_key[33]
+//      slot holds a valid secp256k1 key → mint_alg ECIES_SECP256K1_V4 with an
+//      all-zero recipient id (the register_user shape).
+//   3. Otherwise (no resolvable classical recipient, or a non-empty keyring
+//      with no classical default) returns false — the mint site refuses.
+bool crypto_mint_recipient_for_user(const user_t* user,
+                                    crypto_mint_recipient_t* out);
+
+// The CURRENT-attribute token string a refresh/mint seals an envelope key
+// for (the exact _build_attr_string convention the v3 constructor used:
+// base attributes + temporary attributes unexpired at `now_ms`, empty-string
+// convention preserved). Promoted public so every mint site feeds
+// crypto_key_envelope_create_ex the SAME attribute string the signed
+// attributes_hash describes. Returns CRABS_ERR_INVALID_PARAM on a NULL user
+// or undersized buffer; use CRABS_ATTR_STRING_MAX.
+crabs_error_e crypto_user_attrs_string(const user_t* user, uint64_t now_ms,
+                                       char* buf, size_t buf_len);
+
+// Create a v4 envelope (alg from config->envelope_write, INCLUSIVE of
+// CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4 = v4 enc_alg 0x00 for a secp
+// recipient). mk generates the ABE user key for attribute_string;
+// signature uses sig_scheme from config->sig_write_scheme. Returns NULL on
+// failure including: the legacy V3 alg (the frozen v3 constructor is its
+// only producer), hybrid mode with recipient->kem_pub == NULL, recipient
+// classical keys of the wrong shape for the alg, malformed recipient keys.
+// NOTE on write-side precedence: the mint FLOWS (refresh_key /
+// mintKeyEnvelope) do not pass their machine's live config here — they
+// compose the alg from the recipient (crypto_mint_recipient_for_user) and
+// the sig scheme from the node identity; a direct create_ex caller chooses
+// its own selection.
 key_envelope_t* crypto_key_envelope_create_ex(
     const crypto_config_t* config,
     const abe_master_key_t* mk,

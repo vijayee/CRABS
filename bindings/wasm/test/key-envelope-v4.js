@@ -250,21 +250,57 @@ async function main() {
     (refusal) => refusal instanceof Error && /invalid_param/.test(refusal.message),
     'a garbage v4-length blob refuses invalid_param (length gates, not corruption)');
 
-  // v3 byte-compat pin: the frozen legacy envelope (node.mintKeyEnvelope)
-  // stays a separate form — the strict v4 parser REFUSES it, and the legacy
-  // mint/open flow still works unchanged (byte-compat extended, not broken;
-  // the full legacy battery stays in test/key-transport.js).
+  // Phase 3b Task 4: the mint wire is ALWAYS the unified v4 form now — the
+  // strict v4 parser ACCEPTS mintKeyEnvelope's output and the open flow
+  // decrypts it (the legacy 0x03 wire's lone producer is the frozen C v3
+  // constructor; the full legacy battery stays in test/key-transport.js).
   const carolKey = await KeyPair.generate();
   node.registerUser('carol', carolKey.publicKeyHex(), 'adult');
-  const legacyWire = node.mintKeyEnvelope('carol');
-  assert.ok(legacyWire instanceof Uint8Array && legacyWire.length > 0,
-    'the legacy v3 mint still produces its wire');
-  await assert.rejects(() => KeyEnvelope.deserialize(legacyWire),
-    (refusal) => refusal instanceof Error && /invalid_param/.test(refusal.message),
-    'the v4 parser refuses a legacy v3 wire (separate frozen forms)');
-  const legacyOpen = node.decryptKeyEnvelope(
-      legacyWire, { privateKeyHex: carolKey.privateKeyHex() });
-  legacyOpen.destroy();
+  const mintWire = node.mintKeyEnvelope('carol');
+  assert.ok(mintWire instanceof Uint8Array && mintWire.length > 0,
+    'the secp-identity mint produces its wire');
+  assert.strictEqual(mintWire[0], 0x04,
+    'the mint wire carries the 0x04 unified format byte');
+  assert.strictEqual(mintWire[1], 0x00,
+    'the secp recipient drives the v4 enc_alg 0x00 write');
+  const mintParsed = await KeyEnvelope.deserialize(mintWire);
+  mintParsed.destroy();
+  const mintOpen = node.decryptKeyEnvelope(
+      mintWire, { privateKeyHex: carolKey.privateKeyHex() });
+  mintOpen.destroy();
+
+  // PQ-rekey machine mints through the SAME seam now (phase 3b Task 4 —
+  // previously a PQ identity refused outright): a FRESH machine re-keyed
+  // to ML-DSA-65 (wasm's getNodeKey exposes NO identity material by
+  // design, so the shared `node` cannot be re-keyed back — the PQ mint
+  // runs on its own machine) mints a v4-secp envelope for a registered
+  // secp recipient; open it on the recipient side and pin the
+  // scheme-tagged cross-issuer refusal.
+  const pqNode = await Node.create('pq-minter', { ordering: 'hlc' });
+  pqNode.registerUser('carol2', carolKey.publicKeyHex(), 'adult');
+  const pqIssuer = await KeyEnvelope.generateSigningKeypair('mldsa65');
+  pqNode.setNodeKey('mldsa65', pqIssuer.secretKeyHex, pqIssuer.publicKeyHex);
+  const pqMintWire = pqNode.mintKeyEnvelope('carol2');
+  assert.ok(pqMintWire instanceof Uint8Array && pqMintWire.length > 0,
+    'the PQ-identity mint produces its wire');
+  assert.strictEqual(pqMintWire[0], 0x04,
+    'the PQ mint wire carries the 0x04 unified format byte');
+  assert.strictEqual(pqMintWire[1], 0x00,
+    'the secp recipient drives the v4 enc_alg 0x00 write on the PQ mint too');
+  const RECIPIENT_ID_OFFSET = 1 + 1 + 64 + 8 + 32 + 8 + 8;
+  assert.ok(pqMintWire.slice(RECIPIENT_ID_OFFSET,
+                             RECIPIENT_ID_OFFSET + 32).every((byte) => byte === 0),
+    'the legacy-slot mint carries the all-zero recipient id');
+  const pqMintOpen = pqNode.decryptKeyEnvelope(
+      pqMintWire, { privateKeyHex: carolKey.privateKeyHex() });
+  pqMintOpen.destroy();
+  assert.throws(
+    () => pqNode.decryptKeyEnvelope(pqMintWire,
+      { privateKeyHex: carolKey.privateKeyHex(),
+        nodePublicKeyHex: carolKey.publicKeyHex() }),
+    (refusal) => /unauthorized/.test(refusal.message),
+    'a secp-shaped issuer key refuses the PQ-signed mint (scheme-tagged verify)');
+  pqNode.destroy();
 
   await assert.rejects(
     () => KeyEnvelope.create(node, {

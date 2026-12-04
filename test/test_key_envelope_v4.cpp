@@ -741,3 +741,246 @@ TEST(EnvelopeV4, DecryptConfigDisabledBeforeCryptoWork) {
   crypto_key_envelope_destroy(env);
   crypto_abe_master_key_destroy(mk);
 }
+
+// ============================================================
+// Phase 3b Task 4: v4 secp-ECIES writes (ENVELOPE_ALG_ECIES_SECP256K1_V4 →
+// enc_alg 0x00). A PQ-signed mint can serve a secp-only recipient.
+// ============================================================
+
+TEST(EnvelopeV4, SecpEciesV4PqSignerRoundTrip) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  // Recipient: a 33-byte secp256k1 key (the shape a legacy-registered user
+  // carries).
+  ecdsa_keypair_t* recipient = crypto_ecdsa_generate();
+  ASSERT_NE(nullptr, recipient);
+  // Signer: ML-DSA-65 (the PQ identity a v20 machine carries).
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t wrap = {};
+  wrap.classical_pub = recipient->public_key;
+  wrap.classical_pub_len = CRABS_SECP256K1_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {7, 7};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &wrap, recipient_id,
+      "secp-reader", "role:admin", 12, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  EXPECT_EQ(KEY_ENVELOPE_FORMAT_V4, env->format_version);
+  EXPECT_EQ(CRABS_ENVELOPE_ENC_SECP256K1_ECIES, env->enc_alg);
+  EXPECT_EQ((uint8_t)DILITHIUM_3, env->signature_scheme);
+  EXPECT_EQ(CRABS_MLDSA65_SIG_SIZE, env->signature_len);
+  EXPECT_EQ(nullptr, env->kem_ct);
+  EXPECT_EQ(0u, env->kem_ct_len);
+  // The sealed blob carries the legacy secp ECIES shape (eph_pub(33) +
+  // iv(12) + ct + tag).
+  ASSERT_GT(env->sk_abe_len, (uint32_t)CRABS_SECP256K1_ECIES_OVERHEAD);
+
+  uint8_t buf[CRABS_KEY_ENVELOPE_MAX_SIZE];
+  size_t wire = crypto_key_envelope_serialize_v4(env, buf, sizeof(buf));
+  ASSERT_GT(wire, 0U);
+  crypto_key_envelope_destroy(env);
+  key_envelope_t* loaded = crypto_key_envelope_deserialize_v4(buf, wire);
+  ASSERT_NE(nullptr, loaded);
+  EXPECT_EQ(CRABS_ENVELOPE_ENC_SECP256K1_ECIES, loaded->enc_alg);
+  EXPECT_STREQ("secp-reader", loaded->user_id);
+
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(&accept_all_config, mldsa_pk,
+                                            sizeof(mldsa_pk), DILITHIUM_3,
+                                            loaded, 0));
+  // The envelope scheme byte must EQUAL the expectation.
+  EXPECT_FALSE(crypto_key_envelope_verify_ex(&accept_all_config, mldsa_pk,
+                                             sizeof(mldsa_pk), ECDSA_SECP256K1,
+                                             loaded, 0));
+
+  uint8_t plain_sk[4096];
+  size_t plain_sk_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, loaded, recipient->private_key, 32,
+      NULL, 0, plain_sk, sizeof(plain_sk),
+      &plain_sk_len));
+  ASSERT_GT(plain_sk_len, 0U);
+  abe_user_key_t* recovered =
+      crypto_abe_user_key_deserialize(mk, plain_sk, plain_sk_len);
+  ASSERT_NE(nullptr, recovered);
+  crypto_abe_user_key_destroy(recovered);
+  memset(plain_sk, 0, sizeof(plain_sk));
+
+  // A wrong (non-recipient) secp key fails the AEAD tag — UNAUTHORIZED.
+  ecdsa_keypair_t* stranger = crypto_ecdsa_generate();
+  ASSERT_NE(nullptr, stranger);
+  size_t stranger_plain_len = 0;
+  EXPECT_EQ(CRABS_ERR_UNAUTHORIZED, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all_config, loaded, stranger->private_key, 32, NULL, 0,
+      plain_sk, sizeof(plain_sk), &stranger_plain_len));
+  crypto_ecdsa_keypair_destroy(stranger);
+
+  crypto_key_envelope_destroy(loaded);
+  crypto_ecdsa_keypair_destroy(recipient);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, MldsaSignerP384RecipientRoundTrip) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  uint8_t classical_sk[CRABS_P384_SK_SIZE], classical_pk[CRABS_P384_PK_SIZE];
+  fill_p384_keypair(classical_pk, classical_sk);
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t wrap = {};
+  wrap.classical_pub = classical_pk;
+  wrap.classical_pub_len = CRABS_P384_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {3};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &wrap, recipient_id,
+      "p384-reader", "role:admin", 4, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  EXPECT_EQ(CRABS_ENVELOPE_ENC_P384_ECIES, env->enc_alg);
+  crypto_key_envelope_destroy(env);
+  crypto_abe_master_key_destroy(mk);
+}
+
+TEST(EnvelopeV4, SecpV4RecipientShapeGates) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  ecdsa_keypair_t* secp = crypto_ecdsa_generate();
+  ASSERT_NE(nullptr, secp);
+  uint8_t p384_pk[CRABS_P384_PK_SIZE], p384_sk[CRABS_P384_SK_SIZE];
+  fill_p384_keypair(p384_pk, p384_sk);
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {0};
+
+  // The v4 secp alg REFUSES a P-384-shaped recipient key (wrong shape for
+  // enc_alg 0x00).
+  crypto_config_t v4_secp_config = crypto_config_default();
+  v4_secp_config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+  crypto_recipient_pub_t p384_recipient = {};
+  p384_recipient.classical_pub = p384_pk;
+  p384_recipient.classical_pub_len = CRABS_P384_PK_SIZE;
+  EXPECT_EQ(nullptr, crypto_key_envelope_create_ex(
+      &v4_secp_config, mk, secp->private_key, 32, &p384_recipient,
+      recipient_id, "alice", "role:admin", 1, 1000, 0));
+
+  // The P-384 alg REFUSES a secp-shaped recipient key (wrong shape for
+  // enc_alg 0x01).
+  crypto_config_t p384_config = crypto_config_default();
+  p384_config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
+  crypto_recipient_pub_t secp_recipient = {};
+  secp_recipient.classical_pub = secp->public_key;
+  secp_recipient.classical_pub_len = CRABS_SECP256K1_PK_SIZE;
+  EXPECT_EQ(nullptr, crypto_key_envelope_create_ex(
+      &p384_config, mk, p384_sk, sizeof(p384_sk), &secp_recipient,
+      recipient_id, "alice", "role:admin", 1, 1000, 0));
+
+  crypto_ecdsa_keypair_destroy(secp);
+  crypto_abe_master_key_destroy(mk);
+}
+
+// Truncation/oversized-blob refusals for the new v4+0x00 writes: every
+// proper prefix of a valid secp-ECIES v4 wire is refused, the canonical
+// length parses, and trailing slack is refused (unauthenticated tail rule).
+TEST(EnvelopeV4, SecpV4WireTruncationAndSlackRefusals) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  ecdsa_keypair_t* recipient = crypto_ecdsa_generate();
+  ASSERT_NE(nullptr, recipient);
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t wrap = {};
+  wrap.classical_pub = recipient->public_key;
+  wrap.classical_pub_len = CRABS_SECP256K1_PK_SIZE;
+  const uint8_t recipient_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {1};
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &wrap, recipient_id,
+      "alice", "role:admin", 9, 1000, 0);
+  ASSERT_NE(nullptr, env);
+  std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE);
+  size_t wire_len = crypto_key_envelope_serialize_v4(env, wire.data(), wire.size());
+  ASSERT_GT(wire_len, 0U);
+  crypto_key_envelope_destroy(env);
+
+  key_envelope_t* loaded =
+      crypto_key_envelope_deserialize_v4(wire.data(), wire_len);
+  ASSERT_NE(nullptr, loaded);
+  ASSERT_EQ(CRABS_ENVELOPE_ENC_SECP256K1_ECIES, loaded->enc_alg);
+  crypto_key_envelope_destroy(loaded);
+
+  for (size_t short_len = 0; short_len < wire_len; short_len++) {
+    ASSERT_EQ(nullptr,
+              crypto_key_envelope_deserialize_v4(wire.data(), short_len))
+        << "accepted v4 secp wire truncated to length " << short_len;
+  }
+  std::vector<uint8_t> slack(wire.begin(), wire.begin() + wire_len + 8);
+  ASSERT_EQ(nullptr, crypto_key_envelope_deserialize_v4(slack.data(), slack.size()));
+  crypto_abe_master_key_destroy(mk);
+}
+
+// Accept-mask gating on the new format pair: a config that clears the
+// V4_SECP256K1 bit refuses the v4+0x00 decrypt with ALG_DISABLED (before
+// key material is touched), a config that clears the ML-DSA sig bit refuses
+// verification FALSE (scheme-tagged refusal, no downgrade), and a
+// classic-accept-only config still ADMITS a v4+0x00 envelope (its mask
+// keeps the V4_SECP256K1 bit — classic_only pins what it READS, not what
+// the mint writes).
+TEST(EnvelopeV4, SecpV4ConfigMaskGates) {
+  abe_master_key_t* mk = make_authority();
+  ASSERT_NE(nullptr, mk);
+  ecdsa_keypair_t* recipient = crypto_ecdsa_generate();
+  ASSERT_NE(nullptr, recipient);
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+  const uint8_t zero_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {0};
+  crypto_config_t config = crypto_config_default();
+  config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
+  config.sig_write_scheme = DILITHIUM_3;
+  crypto_recipient_pub_t wrap = {};
+  wrap.classical_pub = recipient->public_key;
+  wrap.classical_pub_len = CRABS_SECP256K1_PK_SIZE;
+  key_envelope_t* env = crypto_key_envelope_create_ex(
+      &config, mk, mldsa_sk, sizeof(mldsa_sk), &wrap, zero_id,
+      "alice", "role:admin", 2, 1000, 0);
+  ASSERT_NE(nullptr, env);
+
+  crypto_config_t no_v4_secp = crypto_config_default();
+  no_v4_secp.envelope_accept_mask &=
+      ~(1u << CRABS_ACCEPT_BIT_ENVELOPE_V4_SECP256K1);
+  uint8_t plain_sk[4096];
+  size_t plain_len = 0;
+  EXPECT_EQ(CRABS_ERR_ALG_DISABLED, crypto_key_envelope_decrypt_sk_ex(
+      &no_v4_secp, env, recipient->private_key, 32, NULL, 0,
+      plain_sk, sizeof(plain_sk), &plain_len));
+  EXPECT_EQ(0u, plain_len);
+
+  // Cross-scheme refusal: the ML-DSA-signed envelope is rejected when the
+  // verifier's sig mask excludes ML-DSA (the verify answer is FALSE).
+  crypto_config_t no_mldsa = crypto_config_default();
+  no_mldsa.sig_accept_mask &= ~(1u << CRABS_SIG_ACCEPT_BIT_MLDSA65);
+  EXPECT_FALSE(crypto_key_envelope_verify_ex(&no_mldsa, mldsa_pk,
+                                             sizeof(mldsa_pk), DILITHIUM_3,
+                                             env, 0));
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(&accept_all_config, mldsa_pk,
+                                            sizeof(mldsa_pk), DILITHIUM_3,
+                                            env, 0));
+
+  // classic_only() still ADMITS a v4+0x00 read (mask keeps the V4_SECP256K1
+  // bit) — write gating is per-call-site, read gating rides the mask.
+  crypto_config_t classic = crypto_config_classic_only();
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &classic, env, recipient->private_key, 32, NULL, 0,
+      plain_sk, sizeof(plain_sk), &plain_len));
+  ASSERT_GT(plain_len, 0U);
+  memset(plain_sk, 0, sizeof(plain_sk));
+
+  crypto_key_envelope_destroy(env);
+  crypto_ecdsa_keypair_destroy(recipient);
+  crypto_abe_master_key_destroy(mk);
+}

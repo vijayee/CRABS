@@ -1932,20 +1932,25 @@ public:
                 crypto_option_config.envelope_write = CRABS_ENVELOPE_ALG_ECIES_P384;
               } else if (word == "hybrid-mlkem") {
                 crypto_option_config.envelope_write = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+              } else if (word == "ecies-secp256k1-v4") {
+                // Phase 3b Task 4: v4 enc_alg 0x00 — a PQ-signed mint serving
+                // a secp-only recipient.
+                crypto_option_config.envelope_write =
+                    CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4;
               } else {
                 throw Napi::TypeError::New(env,
-                    "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)");
+                    "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem'|'ecies-secp256k1-v4' (or the enum id 0|1|2|3)");
               }
             } else if (envelope_write.IsNumber()) {
               double alg = envelope_write.As<Napi::Number>().DoubleValue();
-              if (alg != std::floor(alg) || alg < 0 || alg > 2) {
+              if (alg != std::floor(alg) || alg < 0 || alg > 3) {
                 throw Napi::TypeError::New(env,
-                    "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)");
+                    "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem'|'ecies-secp256k1-v4' (or the enum id 0|1|2|3)");
               }
               crypto_option_config.envelope_write = (crabs_envelope_alg_e)(int)alg;
             } else {
               throw Napi::TypeError::New(env,
-                  "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)");
+                  "Node: crypto.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem'|'ecies-secp256k1-v4' (or the enum id 0|1|2|3)");
             }
           }
           if (crypto.Has("envelopeAcceptMask")) {
@@ -5914,17 +5919,20 @@ private:
   }
 
   // mintKeyEnvelope(userId, options?) — the refresh_key materialization
-  // shape (state_machine.c:2797) without the protocol bookkeeping: the
-  // machine's own authority + node private key issue a real CP-ABE key for
-  // the user's CURRENT attribute set, node-ECDSA-signed, with the key
-  // ECIES-wrapped to the user's REGISTERED public key (never cleartext).
-  // Gates mirrored from the refresh path (fail-closed): ACTIVE users only, a
-  // live node key and authority required. Mutates NOTHING (no key_version
+  // shape (state_machine.c) without the protocol bookkeeping: the
+  // machine's own authority + node identity issue a real CP-ABE key for
+  // the user's CURRENT attribute set, signed with the identity's scheme
+  // (PQ rekey machines mint through this same seam — phase 3b Task 4),
+  // with the key ECIES-wrapped to the recipient's registered classical
+  // public key (never cleartext). Gates mirrored from the refresh path
+  // (fail-closed): ACTIVE users only, a live node key, a live authority,
+  // and a resolvable classical recipient. Mutates NOTHING (no key_version
   // bump — the transport primitive, not the refresh protocol op).
   // options.expiresAt stamps an epoch-ms expiry into the envelope (default 0
   // = no expiry, what refresh issues; expiry enforcement is integrator-side
-  // in C). Returns the envelope wire (crypto_key_envelope_serialize flat
-  // form). The envelope staging buffer holds only an ECIES-wrapped key + a
+  // in C). Returns the envelope wire (crypto_key_envelope_serialize_v4 — the
+  // unified 0x04 form; the legacy 0x03 mint wire retired in phase 3b).
+  // The envelope staging buffer holds only an ECIES-wrapped key + a
   // signature — cleansed anyway before anything crosses to JS.
   Napi::Value MintKeyEnvelope(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -5968,13 +5976,6 @@ private:
     // and only ACTIVE users receive envelopes.
     if (am_->base_state.abe_mk == nullptr || !am_->base_state.node_key_valid)
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
-    // The key-envelope wire (§11.3) is the fixed secp256k1 v3 constructor —
-    // the envelope creator signs with the node's 32-byte secp256k1 secret. A
-    // v20 scheme-tagged identity of any other scheme refuses fail-closed
-    // until the envelope wire grows its own scheme tag (the exact
-    // state_machine_op_refresh_key gate).
-    if (!state_node_key_is_scheme(&am_->base_state, ECDSA_SECP256K1))
-      throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
     user_t* user = attribute_machine_find_user(am_, user_id.c_str());
     if (!user)
       throw crabs_error(env, CRABS_ERR_USER_NOT_FOUND, "mintKeyEnvelope");
@@ -5987,17 +5988,48 @@ private:
     if (!state_get_time_ms(&am_->base_state, &now_ms))
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
 
-    // Snapshot v20: the node identity is scheme-tagged heap material — the
-    // envelope wire is the fixed secp256k1 v3 constructor, so the signing
-    // secret borrows from the identity through the accessor.
-    key_envelope_t* envelope = crypto_key_envelope_create(
-        (const abe_master_key_t*)am_->base_state.abe_mk,
-        state_node_private_key(&am_->base_state, nullptr), user,
+    // Phase 3b Task 4: the mint ALWAYS emits the unified v4 wire — signed
+    // with the node identity's scheme (PQ rekey machines mint through the
+    // same seam) and sealed per the recipient capability
+    // (crypto_mint_recipient_for_user; the exact selection
+    // state_machine_op_refresh_key applies). No resolvable classical
+    // recipient refuses fail-closed.
+    uint32_t envelope_signing_key_len = 0;
+    const uint8_t* envelope_signing_key =
+        state_node_private_key(&am_->base_state, &envelope_signing_key_len);
+    signature_scheme_e node_scheme =
+        (signature_scheme_e)state_node_sig_scheme(&am_->base_state);
+    crypto_mint_recipient_t mint_recipient;
+    if (envelope_signing_key == nullptr ||
+        !state_node_key_is_scheme(&am_->base_state, node_scheme) ||
+        !crypto_mint_recipient_for_user(user, &mint_recipient))
+      throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
+    const crypto_config_t* live_config =
+        state_get_crypto_config(&am_->base_state);
+    if (live_config == nullptr)
+      throw crabs_error(env, CRABS_ERR_INTERNAL, "mintKeyEnvelope");
+    crypto_config_t mint_config = *live_config;
+    mint_config.envelope_write = mint_recipient.mint_alg;
+    mint_config.sig_write_scheme = node_scheme;
+
+    char attribute_string[CRABS_ATTR_STRING_MAX];
+    if (crypto_user_attrs_string(user, now_ms, attribute_string,
+                                 sizeof(attribute_string)) != CRABS_SUCCESS)
+      throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
+    crypto_recipient_pub_t recipient;
+    memset(&recipient, 0, sizeof(recipient));
+    recipient.classical_pub = mint_recipient.classical_pub;
+    recipient.classical_pub_len = mint_recipient.classical_pub_len;
+    key_envelope_t* envelope = crypto_key_envelope_create_ex(
+        &mint_config, (const abe_master_key_t*)am_->base_state.abe_mk,
+        envelope_signing_key, envelope_signing_key_len, &recipient,
+        mint_recipient.recipient_key_id, user->user_id, attribute_string,
         am_->base_state.version, now_ms, expires_at);
     if (!envelope)
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
     uint8_t wire[CRABS_KEY_ENVELOPE_MAX_SIZE];
-    size_t wire_len = crypto_key_envelope_serialize(envelope, wire, sizeof(wire));
+    size_t wire_len =
+        crypto_key_envelope_serialize_v4(envelope, wire, sizeof(wire));
     crypto_key_envelope_destroy(envelope);   // cleanses the embedded ECIES copy
     if (wire_len == 0)
       throw crabs_error(env, CRABS_ERR_INTERNAL, "mintKeyEnvelope");
@@ -6008,9 +6040,12 @@ private:
 
   // decryptKeyEnvelope(envelope, options) opens a mintKeyEnvelope wire on
   // the recipient side and returns the restored AbeKey — the C KeyEnvelope
-  // battery's flow (test_crypto.cpp:963-1032): parse (against THIS machine's
-  // authority — the envelope carries no public params), verify the ISSUER's
-  // ECDSA signature over the canonical envelope, then open the ECIES blob
+  // battery's flow: parse (against THIS machine's authority — the envelope
+  // carries no public params), verify the ISSUER's signature over the
+  // canonical envelope (v3 wires keep the frozen secp256k1 verify; v4 wires
+  // — the phase 3b mint form — go through verify_ex with the envelope's own
+  // scheme tag against THIS machine's live accept mask), then open the
+  // ECIES blob
   // with the recipient's private key and import the recovered reader key
   // against this authority. Both tamper paths fail closed with the typed
   // 'unauthorized' — a tampered wire breaks the signature, a wrong recipient
@@ -6081,9 +6116,20 @@ private:
     uint8_t plain[4096];
     size_t plain_len = 0;
     crabs_error_e rc = CRABS_ERR_INTERNAL;
-    key_envelope_t* envelope = crypto_key_envelope_deserialize(
-        (const abe_master_key_t*)am_->base_state.abe_mk,
-        wire.Data(), wire.Length());
+    // Phase 3b Task 4: the mint wire is the unified v4 form. Route on the
+    // self-describing format_version byte — v3 keeps the frozen legacy
+    // flow, v4 goes through the scheme-tagged _ex family (sig scheme from
+    // the envelope's own byte, accept gate = THIS machine's live config,
+    // seal dispatch per enc_alg).
+    bool v4_wire =
+        (wire.Length() >= 1 &&
+         wire.Data()[0] == KEY_ENVELOPE_FORMAT_V4);
+    key_envelope_t* envelope =
+        v4_wire
+            ? crypto_key_envelope_deserialize_v4(wire.Data(), wire.Length())
+            : crypto_key_envelope_deserialize(
+                  (const abe_master_key_t*)am_->base_state.abe_mk,
+                  wire.Data(), wire.Length());
     if (!envelope) {
       rc = CRABS_ERR_INVALID_PARAM;   // malformed envelope wire
     } else {
@@ -6091,6 +6137,42 @@ private:
       uint64_t now_ms = 0;
       if (!state_get_time_ms(&am_->base_state, &now_ms)) {
         rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+      } else if (v4_wire) {
+        // v4 verify: the explicit issuer key was decoded into the fixed
+        // 33-byte secp buffer; the machine's own issuer key is its full
+        // identity shape. verify_ex length-gates the key against the
+        // envelope's scheme, so a PQ-signed envelope refuses under a
+        // secp-shaped key without reading past the buffer.
+        uint32_t verify_pub_len = 33u;
+        if (!explicit_issuer) {
+          verify_pub = am_->base_state.node_key_valid
+                           ? state_node_public_key(&am_->base_state,
+                                                   &verify_pub_len)
+                           : nullptr;
+        }
+        const crypto_config_t* live_config =
+            state_get_crypto_config(&am_->base_state);
+        if (verify_pub == nullptr || live_config == nullptr) {
+          rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+        } else if (!crypto_key_envelope_verify_ex(
+                       live_config, verify_pub, verify_pub_len,
+                       (signature_scheme_e)envelope->signature_scheme,
+                       envelope, now_ms)) {
+          rc = CRABS_ERR_UNAUTHORIZED;  // wrong issuer key or tampered header
+        } else if (crypto_key_envelope_decrypt_sk_ex(
+                       live_config, envelope, user_private_key, 32, NULL, 0,
+                       plain, sizeof(plain), &plain_len) != CRABS_SUCCESS) {
+          // The recipient scalars this API accepts are the secp256k1
+          // shape; a v4 envelope sealed to a P-384 recipient fails its
+          // length gate inside decrypt_sk_ex (wrong-key indistinguishable
+          // by design).
+          rc = CRABS_ERR_UNAUTHORIZED;  // tag mismatch: wrong recipient or tamper
+        } else {
+          sk = crypto_abe_user_key_deserialize(
+              (const abe_master_key_t*)am_->base_state.abe_mk, plain,
+              plain_len);
+          rc = (sk != nullptr) ? CRABS_SUCCESS : CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+        }
       } else if (!crypto_key_envelope_verify(verify_pub, envelope, now_ms)) {
         rc = CRABS_ERR_UNAUTHORIZED;  // wrong issuer key or tampered header/blob
       } else if (crypto_key_envelope_decrypt_sk(
@@ -7468,6 +7550,13 @@ public:
     }
     const bool wants_hybrid =
         config->envelope_write == CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+    // Recipient shape the alg fixes: the v4 secp ECIES mode (write id 3,
+    // enc_alg 0x00) seals to a 33-byte secp256k1 key; the P-384 ECIES and
+    // hybrid modes seal to the 49-byte P-384 key (phase 3b Task 4).
+    const uint32_t recipient_pk_size =
+        config->envelope_write == CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4
+            ? CRABS_SECP256K1_PK_SIZE
+            : CRABS_P384_PK_SIZE;
 
     if (!options.Has("userId") || !options.Get("userId").IsString() ||
         options.Get("userId").As<Napi::String>().Utf8Value().empty()) {
@@ -7484,11 +7573,13 @@ public:
                                              : env.Undefined(), ctx,
         "recipientPublicKeyHex");
     std::vector<uint8_t> recipient_pk =
-        hex_decode_exact(recipient_pk_hex, CRABS_P384_PK_SIZE);
+        hex_decode_exact(recipient_pk_hex, recipient_pk_size);
     if (recipient_pk.empty()) {
       throw Napi::TypeError::New(env,
-          std::string(ctx) +
-          ": recipientPublicKeyHex must be 98 hex characters (49-byte compressed P-384 public key)");
+          std::string(ctx) + ": recipientPublicKeyHex must be " +
+          std::to_string(recipient_pk_size * 2) + " hex characters (" +
+          std::to_string(recipient_pk_size) +
+          "-byte compressed public key for this write alg)");
     }
     std::vector<uint8_t> kem_pk;
     if (options.Has("recipientKemPublicKeyHex") &&

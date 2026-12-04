@@ -100,10 +100,11 @@ export interface PqKeyMaterial {
 
 /**
  * A v4 key envelope handle — the scheme-parameterized TRANSPORT PRIMITIVE
- * beneath the frozen legacy envelope flow (Node.mintKeyEnvelope /
+ * beneath the refresh/mint flow (Node.mintKeyEnvelope /
  * Node.decryptKeyEnvelope). The caller names the ISSUER'S signing key, the
- * RECIPIENT's compressed P-384 (+ optional ML-KEM-768) public material, the
- * 32-byte recipient id, the identity, and the config selection — C mints
+ * RECIPIENT's compressed classical public key (P-384, or secp256k1 with the
+ * v4-secp write alg [+ optional ML-KEM-768]), the 32-byte recipient id, the
+ * identity, and the config selection — C mints
  * the CP-ABE key from the machine's authority (the same abe_mk the legacy
  * flow uses), seals it per the config's envelope_write alg, and signs it
  * per the config's sig_write_scheme. JS owns the handle (destroy():
@@ -143,9 +144,13 @@ export namespace KeyEnvelope {
    *   signingSecretKeyHex    — the ISSUER's signing key; length pinned by
    *                            the config's sig_write_scheme (secp256k1 64
    *                            hex | p384 96 | mldsa65 8064);
-   *   recipientPublicKeyHex  — the recipient's COMPRESSED P-384 public key
-   *                            (98 hex / 49 bytes — both v4 algs seal to
-   *                            it);
+   *   recipientPublicKeyHex  — the recipient's compressed classical public
+   *                            key, fixed by the write alg: P-384 (98 hex /
+   *                            49 bytes) for 'ecies-p384'/'hybrid-mlkem',
+   *                            secp256k1 (66 hex / 33 bytes) for the
+   *                            'ecies-secp256k1-v4' alg (v4 enc_alg 0x00 —
+   *                            a PQ-signed mint serving a secp-only
+   *                            recipient, phase 3b Task 4);
    *   recipientKemPublicKeyHex — hybrid-mlkem ONLY: the ML-KEM-768 public
    *                            key (2368 hex / 1184 bytes) — hybrid without
    *                            it refuses (no silent downgrade);
@@ -160,9 +165,9 @@ export namespace KeyEnvelope {
    *                            (getCryptoConfig shape, optionally
    *                            modified). DEFAULT: the machine's CURRENT
    *                            config. envelope_write picks the seal alg
-   *                            (the legacy v3 alg refuses — create_ex
-   *                            never downgrades); sig_write_scheme picks
-   *                            the signer.
+   *                            (the legacy v3 ALG refuses — the frozen C
+   *                            v3 constructor is its only producer);
+   *                            sig_write_scheme picks the signer.
    */
   function create(node: Node, options: {
     signingSecretKeyHex: string;
@@ -178,9 +183,9 @@ export namespace KeyEnvelope {
   }): Promise<KeyEnvelope>;
   /**
    * Strict v4 parse of a serialize() wire (crypto_key_envelope_deserialize_
-   * v4). Malformed/truncated/non-0x04 input — a legacy v3 wire refuses the
-   * same way (the v3 form is mintKeyEnvelope's) — is the typed
-   * 'invalid_param'.
+   * v4). Malformed/truncated/non-0x04 input — a legacy 0x03 wire refuses
+   * the same way (the frozen C v3 constructor is that form's only
+   * producer) — is the typed 'invalid_param'.
    */
   function deserialize(wire: Uint8Array): Promise<KeyEnvelope>;
   /**
@@ -771,8 +776,11 @@ export interface DefineOperationTypeOptions {
  */
 export interface CryptoConfigOption {
   /** What NEW key envelopes use: 'ecies-secp256k1-v3' | 'ecies-p384' |
-   *  'hybrid-mlkem' (crabs_envelope_alg_e ids 0|1|2). */
-  envelopeWrite?: 'ecies-secp256k1-v3' | 'ecies-p384' | 'hybrid-mlkem';
+   *  'hybrid-mlkem' | 'ecies-secp256k1-v4' (crabs_envelope_alg_e ids 0|1|2|
+   *  3 — the v4 variant is enc_alg 0x00, the legacy-style secp ECIES blob
+   *  inside the 0x04 frame; phase 3b Task 4). */
+  envelopeWrite?: 'ecies-secp256k1-v3' | 'ecies-p384' | 'hybrid-mlkem' |
+      'ecies-secp256k1-v4';
   /** u32 accept mask (crabs_envelope_accept_bit_e): bit 0 = v3-secp256k1,
    *  bit 1 = v4-secp256k1, bit 2 = p384, bit 3 = hybrid-mlkem. Reads of a
    *  cleared envelope format refuse. */
@@ -1532,26 +1540,35 @@ export interface Node {
   abeKeyFromWire(wire: Uint8Array): AbeKey;
   /**
    * Mint a key envelope for a REGISTERED user — the refresh_key
-   * materialization shape (state_machine.c:2797) without the protocol
-   * bookkeeping: the machine's authority + node key issue a real CP-ABE key
-   * for the user's CURRENT attribute set (one value per attribute NAME, the
-   * token map applies), node-ECDSA-signed, with the key ECIES-wrapped to the
-   * user's REGISTERED public key (never cleartext — audit H-A). Fail-closed
-   * gates mirrored from the refresh path: ACTIVE users only (suspended →
-   * user_suspended, unknown → user_not_found), a live node key and
-   * authority required. Mutates NOTHING. options.expiresAt — epoch-ms expiry
-   * stamped into the envelope (default 0 = no expiry, what refresh issues;
-   * expiry enforcement is integrator-side in C). Returns the envelope wire
-   * (crypto_key_envelope_serialize flat form: format_version + user_id +
-   * state_version + attributes_hash + issued_at + expires_at + key blob +
-   * signature).
+   * materialization shape without the protocol bookkeeping: the machine's
+   * authority + node IDENTITY issue a real CP-ABE key for the user's
+   * CURRENT attribute set (one value per attribute NAME, the token map
+   * applies), with the key ECIES-wrapped to the recipient's registered
+   * CLASSICAL key (never cleartext — audit H-A). Phase 3b Task 4: the wire
+   * is ALWAYS the unified v4 form and the signature rides the identity's
+   * SCHEME TAG — a PQ-identity machine (ML-DSA / P-384) mints through this
+   * same seam (it previously refused outright), sealed per the recipient
+   * capability (33-byte secp → v4 enc_alg 0x00, 49-byte P-384 → 0x01).
+   * Fail-closed gates mirrored from the refresh path: ACTIVE users only
+   * (suspended → user_suspended, unknown → user_not_found), a live node
+   * key, authority, and classical recipient required (a defaulted PQ key
+   * refuses — PQ-recipient minting is follow-on). Mutates NOTHING.
+   * options.expiresAt — epoch-ms expiry stamped into the envelope (default
+   * 0 = no expiry, what refresh issues; expiry enforcement is
+   * integrator-side in C). Returns the envelope wire
+   * (crypto_key_envelope_serialize_v4: 0x04 format_version | enc_alg |
+   * user_id | state_version | attributes_hash | issued_at | expires_at |
+   * recipient_key_id | kem_ct | sealed key blob | sig_scheme | sig).
    */
   mintKeyEnvelope(userId: string, options?: { expiresAt?: number | bigint }): Uint8Array;
   /**
    * Open a mintKeyEnvelope wire on the recipient side and return the
    * restored AbeKey — the C KeyEnvelope battery's flow: parse (against THIS
-   * machine's authority), verify the ISSUER's ECDSA signature, open the
-   * ECIES blob with the recipient's private key, import the recovered key.
+   * machine's authority), verify the ISSUER's scheme-tagged signature (v3
+   * wires keep the frozen secp256k1 verify; v4 wires verify through _ex
+   * with the envelope's own scheme byte under THIS machine's live accept
+   * mask), open the ECIES blob with the recipient's private key, import the
+   * recovered key.
    * Both tamper paths fail closed with the typed 'unauthorized' (wrong
    * recipient key or tampered blob → GCM tag; tampered wire → signature).
    * options.privateKeyHex — the recipient's 64-hex private key (the KeyPair

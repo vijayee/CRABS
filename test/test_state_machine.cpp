@@ -952,15 +952,146 @@ TEST_F(TestStateMachine, TestRefreshKey) {
   // Alice's key_version should be updated to match state version
   EXPECT_NE(alice->key_version, old_version);
 
-  // Envelope should be stored in state for caller retrieval
+  // Phase 3b Task 4: refresh ALWAYS emits the unified v4 wire — for a secp
+  // identity that is the v4 secp-ECIES mode (enc_alg 0x00), signed with the
+  // node identity's scheme tag.
   EXPECT_NE(state->last_refresh_envelope, nullptr);
   key_envelope_t* env = (key_envelope_t*)state->last_refresh_envelope;
-  EXPECT_EQ(env->format_version, KEY_ENVELOPE_FORMAT_V1);
+  EXPECT_EQ(env->format_version, KEY_ENVELOPE_FORMAT_V4);
+  EXPECT_EQ(env->enc_alg, CRABS_ENVELOPE_ENC_SECP256K1_ECIES);
+  EXPECT_EQ(env->signature_scheme, (uint8_t)ECDSA_SECP256K1);
   EXPECT_STREQ(env->user_id, "alice");
 
-  // Envelope should be verifiable with node's public key
-  EXPECT_TRUE(crypto_key_envelope_verify(
-      state_node_public_key(state, nullptr), env, 5000));
+  // Envelope should be verifiable with node's public key under its scheme
+  // tag (the v3-only verify refuses a v4 wire by format).
+  crypto_config_t accept_all = crypto_config_default();
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(
+      &accept_all, state_node_public_key(state, nullptr), 33,
+      ECDSA_SECP256K1, env, 5000));
+
+  // The recipient (alice, legacy-slot register_user shape) decrypts the
+  // sealed ABE key with her secp scalar.
+  uint8_t plain[4096];
+  size_t plain_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all, env, alice_key->private_key, 32, NULL, 0,
+      plain, sizeof(plain), &plain_len));
+  abe_user_key_t* restored = crypto_abe_user_key_deserialize(
+      (abe_master_key_t*)state->abe_mk, plain, plain_len);
+  EXPECT_NE(restored, nullptr);
+  crypto_abe_user_key_destroy(restored);
+  memset(plain, 0, sizeof(plain));
+
+  operation_destroy(op);
+}
+
+// Phase 3b Task 4 e2e: a PQ-identity machine refreshes an ex-registered
+// P-384 user — the mint signs with the ML-DSA identity scheme, seals to the
+// recipient's keyring default key (enc_alg 0x01), and the user decrypts.
+TEST_F(TestStateMachine, RefreshKeyPqIdentityRekeysP384User) {
+  // Re-key the fixture's node identity to ML-DSA-65 (state_set_node_key_ex
+  // re-pins sig_write_scheme to the identity automatically).
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+  ASSERT_EQ(CRABS_SUCCESS, state_set_node_key_ex(
+      state, DILITHIUM_3, mldsa_sk, sizeof(mldsa_sk),
+      mldsa_pk, sizeof(mldsa_pk)));
+
+  // A register_user_ex P-384 user: the keyring bootstrap default key IS the
+  // recipient (the legacy [33] slot stays zero-filled).
+  uint8_t dana_pk[CRABS_P384_PK_SIZE], dana_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(dana_pk, dana_sk));
+  ASSERT_EQ(CRABS_SUCCESS, attribute_machine_register_user_ex(
+      am, "dana", ECDSA_P384, dana_pk, sizeof(dana_pk), "dept:eng"));
+  user_t* dana = attribute_machine_find_user(am, "dana");
+  ASSERT_NE(dana, nullptr);
+
+  operation_t* op = operation_create(CRABS_OP_REFRESH_KEY);
+  memcpy(op->uuid, test_uuid, CRABS_UUID_SIZE);
+  op->resource_count = 0;
+  strncpy(op->signer_id, "dana", CRABS_MAX_USER_ID - 1);
+  op->signer_key_version = dana->key_version;
+
+  refresh_key_response_t response;
+  memset(&response, 0, sizeof(response));
+  ASSERT_EQ(CRABS_SUCCESS, state_machine_op_refresh_key(state, op, &response));
+
+  key_envelope_t* env = (key_envelope_t*)state->last_refresh_envelope;
+  ASSERT_NE(env, nullptr);
+  EXPECT_EQ(env->format_version, KEY_ENVELOPE_FORMAT_V4);
+  EXPECT_EQ(env->enc_alg, CRABS_ENVELOPE_ENC_P384_ECIES);
+  EXPECT_EQ(env->signature_scheme, (uint8_t)DILITHIUM_3);
+  // The recipient id stamps the keyring key id the mint resolved.
+  EXPECT_EQ(0, memcmp(env->recipient_key_id, CRABS_USER_BOOTSTRAP_KEY_ID,
+                      strlen(CRABS_USER_BOOTSTRAP_KEY_ID)));
+  // The response wire is the same v4 form, canonical-fit parseable.
+  key_envelope_t* parsed = crypto_key_envelope_deserialize_v4(
+      response.envelope_data, response.envelope_data_len);
+  ASSERT_NE(parsed, nullptr);
+  crypto_key_envelope_destroy(parsed);
+
+  crypto_config_t accept_all = crypto_config_default();
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(
+      &accept_all, mldsa_pk, sizeof(mldsa_pk), DILITHIUM_3, env, 5000));
+
+  // Dana decrypts with her P-384 scalar and imports the key.
+  uint8_t plain[4096];
+  size_t plain_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all, env, dana_sk, sizeof(dana_sk), NULL, 0,
+      plain, sizeof(plain), &plain_len));
+  abe_user_key_t* restored = crypto_abe_user_key_deserialize(
+      (abe_master_key_t*)state->abe_mk, plain, plain_len);
+  EXPECT_NE(restored, nullptr);
+  crypto_abe_user_key_destroy(restored);
+  memset(plain, 0, sizeof(plain));
+
+  // The key-version stamp mirrors the state version the mint ran against.
+  EXPECT_EQ(dana->key_version, state->version);
+  operation_destroy(op);
+}
+
+// Phase 3b Task 4 e2e: the same PQ-identity machine refreshing the legacy
+// register_user shape (alice) serves her 33-byte secp slot through the v4
+// secp-ECIES write (enc_alg 0x00) — a PQ-signed envelope for a secp-only
+// recipient, the whole point of the V4 write alg.
+TEST_F(TestStateMachine, RefreshKeyPqIdentityServesSecpRecipient) {
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE], mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(mldsa_pk, mldsa_sk));
+  ASSERT_EQ(CRABS_SUCCESS, state_set_node_key_ex(
+      state, DILITHIUM_3, mldsa_sk, sizeof(mldsa_sk),
+      mldsa_pk, sizeof(mldsa_pk)));
+
+  operation_t* op = operation_create(CRABS_OP_REFRESH_KEY);
+  memcpy(op->uuid, test_uuid, CRABS_UUID_SIZE);
+  op->resource_count = 0;
+  strncpy(op->signer_id, "alice", CRABS_MAX_USER_ID - 1);
+
+  ASSERT_EQ(CRABS_SUCCESS, state_machine_op_refresh_key(state, op, NULL));
+
+  key_envelope_t* env = (key_envelope_t*)state->last_refresh_envelope;
+  ASSERT_NE(env, nullptr);
+  EXPECT_EQ(env->format_version, KEY_ENVELOPE_FORMAT_V4);
+  EXPECT_EQ(env->enc_alg, CRABS_ENVELOPE_ENC_SECP256K1_ECIES);
+  EXPECT_EQ(env->signature_scheme, (uint8_t)DILITHIUM_3);
+  // Legacy-slot recipient: no registered key id exists, so the field is
+  // all-zero.
+  uint8_t zero_id[CRABS_ENVELOPE_RECIPIENT_ID_SIZE] = {0};
+  EXPECT_EQ(0, memcmp(env->recipient_key_id, zero_id, sizeof(zero_id)));
+
+  crypto_config_t accept_all = crypto_config_default();
+  EXPECT_TRUE(crypto_key_envelope_verify_ex(
+      &accept_all, mldsa_pk, sizeof(mldsa_pk), DILITHIUM_3, env, 5000));
+  uint8_t plain[4096];
+  size_t plain_len = 0;
+  ASSERT_EQ(CRABS_SUCCESS, crypto_key_envelope_decrypt_sk_ex(
+      &accept_all, env, alice_key->private_key, 32, NULL, 0,
+      plain, sizeof(plain), &plain_len));
+  abe_user_key_t* restored = crypto_abe_user_key_deserialize(
+      (abe_master_key_t*)state->abe_mk, plain, plain_len);
+  EXPECT_NE(restored, nullptr);
+  crypto_abe_user_key_destroy(restored);
+  memset(plain, 0, sizeof(plain));
 
   operation_destroy(op);
 }

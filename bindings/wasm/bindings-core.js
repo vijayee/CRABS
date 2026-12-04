@@ -516,8 +516,12 @@ function parseSkewOptions(options) {
 const CRYPTO_PACKED_SIZE = 15;
 
 // Write-alg words (crabs_envelope_alg_e / crabs_content_alg_e ids).
+// 'ecies-secp256k1-v4' (phase 3b Task 4) is v4 enc_alg 0x00 — the legacy-style
+// secp ECIES blob inside the 0x04 frame, what a PQ-signed mint serves a
+// secp-only recipient.
 const CRYPTO_ENVELOPE_WRITE_IDS = Object.assign(Object.create(null), {
   'ecies-secp256k1-v3': 0, 'ecies-p384': 1, 'hybrid-mlkem': 2,
+  'ecies-secp256k1-v4': 3,
 });
 const CRYPTO_CONTENT_WRITE_IDS = Object.assign(Object.create(null), {
   'abe-only': 0, 'dual-split-sealed': 1,
@@ -548,11 +552,11 @@ function parseCryptoConfigOption(options, ctx) {
     const value = cryptoInput.envelopeWrite;
     if (typeof value === 'string' && Object.hasOwn(CRYPTO_ENVELOPE_WRITE_IDS, value)) {
       crypto.envelopeWrite = CRYPTO_ENVELOPE_WRITE_IDS[value];
-    } else if (Number.isSafeInteger(value) && value >= 0 && value <= 2) {
+    } else if (Number.isSafeInteger(value) && value >= 0 && value <= 3) {
       crypto.envelopeWrite = value;
     } else {
       throw new TypeError(
-          `${ctx}.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem' (or the enum id 0|1|2)`);
+          `${ctx}.envelopeWrite must be one of 'ecies-secp256k1-v3'|'ecies-p384'|'hybrid-mlkem'|'ecies-secp256k1-v4' (or the enum id 0|1|2|3)`);
     }
   }
   if (cryptoInput.envelopeAcceptMask !== undefined) {
@@ -941,8 +945,11 @@ class KeyEnvelope {
   // minting from (the authority stays inside it); `options`:
   //   signingSecretKeyHex — the ISSUER's signing key, length pinned by the
   //     config's sig_write_scheme (secp256k1 64 hex | p384 96 | mldsa65 8064);
-  //   recipientPublicKeyHex — the recipient's COMPRESSED P-384 public key
-  //     (98 hex / 49 bytes — both v4 algs seal to it);
+  //   recipientPublicKeyHex — the recipient's compressed classical public
+  //     key, shape fixed by the write alg: P-384 (98 hex / 49 bytes) for the
+  //     'ecies-p384' and 'hybrid-mlkem' algs, secp256k1 (66 hex / 33 bytes)
+  //     for the 'ecies-secp256k1-v4' alg (v4 enc_alg 0x00 — a PQ-signed mint
+  //     serving a secp-only recipient, phase 3b Task 4);
   //   recipientKemPublicKeyHex — hybrid-mlkem ONLY: the ML-KEM-768 public
   //     key (2368 hex / 1184 bytes); hybrid without it refuses (no silent
   //     downgrade);
@@ -955,8 +962,8 @@ class KeyEnvelope {
   //   config — the packed 15-byte crypto config (getCryptoConfig shape,
   //     optionally modified); DEFAULT: the machine's current config. The
   //     config's envelope_write picks the seal alg (the legacy v3 alg
-  //     refuses — create_ex never downgrades) and sig_write_scheme picks
-  //     the signing scheme.
+  //     refuses — the frozen v3 constructor is its only producer) and
+  //     sig_write_scheme picks the signing scheme.
   // Failures throw the typed refusal of the C seam (create signals failure
   // by NULL only, so the wrapper reports invalid_param — the length/mode
   // gates are documented in crypto.h create_ex).
@@ -992,7 +999,7 @@ class KeyEnvelope {
 
     if (envelopeWriteAlg === 0) {   // CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3
       throw new TypeError(
-          `${ctx}: config.envelopeWrite is the legacy v3 alg — create_ex writes only the v4 algs ('ecies-p384'|'hybrid-mlkem'); the frozen v3 envelope is mintKeyEnvelope's form`);
+          `${ctx}: config.envelopeWrite is the legacy v3 alg — create_ex writes only the v4 algs ('ecies-p384'|'hybrid-mlkem'|'ecies-secp256k1-v4'); the frozen v3 envelope's lone producer is the C v3 constructor`);
     }
     const sigShape = Object.values(KEY_ENVELOPE_SCHEME_SHAPES)
         .find(shape => shape.id === sigWriteSchemeId);
@@ -1001,12 +1008,16 @@ class KeyEnvelope {
           `${ctx}: config.sigWrite must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65' (wire id ${sigWriteSchemeId} is not an implemented envelope signer)`);
     }
 
-    // Recipient shape gates (fail BEFORE any secret is staged).
+    // Recipient shape gates (fail BEFORE any secret is staged). The alg
+    // fixes the classical shape: the v4 secp ECIES mode (write id 3,
+    // enc_alg 0x00) seals to a 33-byte secp256k1 key; the P-384 ECIES and
+    // hybrid modes seal to the 49-byte P-384 key (phase 3b Task 4).
+    const recipientPkBytes = envelopeWriteAlg === 3 ? 33 : 49;
     const recipientKeyHex = options.recipientPublicKeyHex;
     if (typeof recipientKeyHex !== 'string' ||
-        !/^[0-9a-fA-F]{98}$/.test(recipientKeyHex)) {
+        !new RegExp(`^[0-9a-fA-F]{${recipientPkBytes * 2}}$`).test(recipientKeyHex)) {
       throw new TypeError(
-          `${ctx}: recipientPublicKeyHex must be 98 hex characters (49-byte compressed P-384 public key)`);
+          `${ctx}: recipientPublicKeyHex must be ${recipientPkBytes * 2} hex characters (${recipientPkBytes}-byte compressed public key for this write alg)`);
     }
     const wantsHybrid = envelopeWriteAlg === 2;   // CRABS_ENVELOPE_ALG_HYBRID_MLKEM
     const recipientKemHex = options.recipientKemPublicKeyHex;
@@ -1070,7 +1081,7 @@ class KeyEnvelope {
       rcPtr = M._malloc(4);
       const envPtr = M._crabs_wasm_key_envelope_create_ex(
           node._am, configPtr, configBytes.byteLength, skPtr, sigShape.skBytes,
-          classicalPtr, 49, kemPtr, kemLen,
+          classicalPtr, recipientPkBytes, kemPtr, kemLen,
           keyIdPtr, KEY_ENVELOPE_RECIPIENT_ID_BYTES, userIdPtr, attrsPtr,
           stateVersion, issuedAt, expiresAt, rcPtr);
       if (!envPtr) throw crabsError(M.getValue(rcPtr, 'i32'), ctx);
