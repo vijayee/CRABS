@@ -1650,6 +1650,11 @@ public:
       // Scheme-aware identity + op signing (phase-3a Task 5)
       InstanceMethod("getUserIdentity", &Node::GetUserIdentity),
       InstanceMethod("signEx", &Node::SignOpEx),
+      // v20 node identity surfaces (phase-3a Task 6)
+      InstanceMethod("nodeKeyValid", &Node::NodeKeyValid),
+      InstanceMethod("nodeScheme", &Node::NodeScheme),
+      InstanceMethod("nodePublicKey", &Node::NodePublicKey),
+      InstanceMethod("setNodeKey", &Node::SetNodeKey),
       // Admin demotion + user suspension (parity-fill P3, admin-gated)
       InstanceMethod("revokeRole", &Node::RevokeRole),
       InstanceMethod("suspendUser", &Node::SuspendUser),
@@ -2650,6 +2655,117 @@ private:
             Napi::String::New(env, identity_pk
                 ? hex_encode(identity_pk, identity_pk_len) : ""));
     return obj;
+  }
+
+  // --- v20 node identity surfaces (phase-3a Task 6) ---
+  //
+  // The machine's OWN identity block (what this machine signs with: node
+  // ops, snapshot trailers, attestations). Custody rules, in force here:
+  //   - the SECRET half never leaves the C state through these accessors —
+  //     no nodeSecretKey(); the export-at-creation path is the legacy
+  //     getNodeKey()'s wrapper-minted secp256k1 pair, and PQ material is
+  //     minted host-side (Dispatch.keygen) and injected via setNodeKey;
+  //   - identity bytes NEVER travel on the snapshot wire (v20 rule) —
+  //     deserialize re-applies only the wrapper's own in-process identity
+  //     (continuity), and the {dropNodeKey} option drops even that, leaving
+  //     a custody host keyless (nodeKeyValid() false) until setNodeKey
+  //     re-injects.
+  //
+  // Reads are FAIL-OPEN (null readbacks on a keyless machine); the
+  // fail-closed behavior lives on the signing surfaces —
+  // serialize({signed: true}) refuses, the identity-gated C seams refuse.
+
+  // Whether the machine carries a usable identity (installed AND both
+  // registry-exact halves readable through the state_node_* accessors).
+  Napi::Value NodeKeyValid(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    bool key_valid = am_ != nullptr && am_->base_state.node_key_valid;
+    if (key_valid) {
+      key_valid = state_node_public_key(&am_->base_state, nullptr) != nullptr;
+    }
+    return Napi::Boolean::New(env, key_valid);
+  }
+
+  // The identity's scheme: the served registry NAME ('ecdsa-secp256k1'|
+  // 'ecdsa-p384'|'mldsa65') or the raw signature_scheme_e id for unserved
+  // ids (the name-or-id convention, getUserIdentity's mapping). null when
+  // the machine carries no identity.
+  Napi::Value NodeScheme(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (am_ == nullptr || !am_->base_state.node_key_valid) return env.Null();
+    signature_scheme_e identity_scheme =
+        static_cast<signature_scheme_e>(state_node_sig_scheme(&am_->base_state));
+    const char* scheme_name = _node_scheme_name_by_id(identity_scheme);
+    if (scheme_name != nullptr)
+      return Napi::String::New(env, scheme_name);
+    return Napi::Number::New(env, (double)identity_scheme);
+  }
+
+  // The identity's PUBLIC key, variable-length hex. null when keyless. The
+  // secret half has no accessor — key custody stays host-side.
+  Napi::Value NodePublicKey(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (am_ == nullptr) return env.Null();
+    uint32_t public_key_len = 0;
+    const uint8_t* public_key =
+        state_node_public_key(&am_->base_state, &public_key_len);
+    if (public_key == nullptr || public_key_len == 0) return env.Null();
+    return Napi::String::New(env, hex_encode(public_key, public_key_len));
+  }
+
+  // Install / replace the machine's identity (state_set_node_key_ex).
+  // setNodeKey(scheme, secretKeyHex, publicKeyHex) — BOTH hex blobs are
+  // required (the native validator checks the pair; a pk derivable from the
+  // sk stays the caller's prerogative and never weakens the validation).
+  // `scheme` follows the DispatchScheme name-or-id convention; exact
+  // registry lengths are pre-gated here (instructive refusal BEFORE
+  // staging), every deeper check (scheme served, dispatch validator on the
+  // public half, deep-copy install with cleanse-swap) is the C surface's
+  // own. Success re-pins the config's sig write scheme to the installed
+  // identity's scheme (the identity-derived contract). Decoded secret bytes
+  // and their hex source are cleansed on every path (SecretBytesGuard).
+  Napi::Value SetNodeKey(const Napi::CallbackInfo& info) {
+    static const char ctx[] = "setNodeKey";
+    Napi::Env env = info.Env();
+    if (info.Length() < 3)
+      throw Napi::TypeError::New(env,
+          "Expected (scheme, secretKeyHex, publicKeyHex)");
+    uint32_t scheme_id = _node_resolve_scheme_id(env, info[0], ctx);
+    signature_scheme_e scheme = static_cast<signature_scheme_e>(scheme_id);
+    uint32_t secret_key_size = crypto_dispatch_secret_key_size(scheme);
+    uint32_t public_key_size = crypto_dispatch_public_key_size(scheme);
+    if (secret_key_size == 0 || public_key_size == 0)
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+
+    std::string secret_key_hex = require_js_string(info[1], ctx,
+                                                   "secretKeyHex");
+    std::vector<uint8_t> secret_key = hex_decode_exact(secret_key_hex,
+                                                       secret_key_size);
+    if (secret_key.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": secretKeyHex must be " +
+          std::to_string(secret_key_size * 2) + " hex characters (" +
+          std::to_string(secret_key_size) + "-byte scheme secret key)");
+    }
+    std::string public_key_hex = require_js_string(info[2], ctx,
+                                                   "publicKeyHex");
+    std::vector<uint8_t> public_key = hex_decode_exact(public_key_hex,
+                                                       public_key_size);
+    if (public_key.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": publicKeyHex must be " +
+          std::to_string(public_key_size * 2) + " hex characters (" +
+          std::to_string(public_key_size) + "-byte scheme public key)");
+    }
+    SecretBytesGuard secret_guard{&secret_key, &secret_key_hex};
+
+    crabs_error_e rc = state_set_node_key_ex(&am_->base_state, scheme,
+                                             secret_key.data(),
+                                             secret_key_size,
+                                             public_key.data(),
+                                             public_key_size);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return env.Undefined();
   }
 
   // --- Admin demotion + user suspension (parity-fill P3) ---
@@ -6168,15 +6284,21 @@ private:
   //   mskSectionPresent  — the blob carried the authority section at all.
   //
   // options: { sealKey: '64-hex' } restores a sealed snapshot's master key;
-  // { verify: 'node-key' } verifies a SIGNED snapshot's ECDSA trailer with
-  // THIS machine's node public key BEFORE any parse — a plain load of a
-  // signed blob is refused rather than silently accepted unauthenticated.
-  // Both combine ({sealKey, verify: 'node-key'}) for sealed+SIGNED blobs.
+  // { verify: 'node-key' } verifies a SIGNED snapshot's scheme-tagged
+  // trailer with THIS machine's node public key BEFORE any parse — a plain
+  // load of a signed blob is refused rather than silently accepted
+  // unauthenticated. { dropNodeKey: true } is the v20 CUSTODY-RESTART mode
+  // (phase-3a Task 6): the identity continuity is skipped — the restored
+  // machine carries NO node key (nodeKeyValid() false, nodeScheme()/
+  // nodePublicKey() null, serialize({signed: true}) refuses) and the host
+  // re-injects via setNodeKey. All three combine where they make sense.
   //
-  // Continuity: the wrapper's node key, change hook, attached time source
-  // and raft module ride over from the previous machine, as do the
-  // wrapper-owned ordering config and the HLC clock state (the restored
-  // machine's clock CONTINUES the previous machine's HLC).
+  // Continuity: the machine's node identity (skipped under {dropNodeKey}),
+  // change hook, attached time source and raft module ride over from the
+  // previous machine, as do the wrapper-owned ordering config and the HLC
+  // clock state (the restored machine's clock CONTINUES the previous
+  // machine's HLC). The snapshot wire NEVER carries identity material
+  // (v20 rule) — only the wrapper's own in-process identity rides over.
   //
   // TRUST MODEL (serialization.h:70-75): "The bare SHA-256 is only a
   // corruption check — an attacker who can write the state file can recompute
@@ -6197,10 +6319,11 @@ private:
     std::string seal_key_hex;
     bool with_seal = false;
     bool with_signature_check = false;
+    bool drop_node_key = false;
     if (info.Length() > 1) {
       if (!info[1].IsObject())
         throw Napi::TypeError::New(env,
-            "deserialize: options must be an object {sealKey?, verify?}");
+            "deserialize: options must be an object {sealKey?, verify?, dropNodeKey?}");
       Napi::Object opts = info[1].As<Napi::Object>();
       if (opts.Has("sealKey")) {
         seal_key_hex = require_js_string(opts.Get("sealKey"),
@@ -6214,6 +6337,13 @@ private:
           throw Napi::TypeError::New(env,
               "deserialize: verify must be the literal 'node-key'");
         with_signature_check = true;
+      }
+      if (opts.Has("dropNodeKey")) {
+        Napi::Value drop_value = opts.Get("dropNodeKey");
+        if (!drop_value.IsBoolean())
+          throw Napi::TypeError::New(env,
+              "deserialize: dropNodeKey must be a boolean");
+        drop_node_key = drop_value.As<Napi::Boolean>().Value();
       }
     }
 
@@ -6306,12 +6436,39 @@ private:
     bool previous_owned = !adopted_;
 
     // Continuity rewiring — the wrapper keeps its identity across the
-    // restore. The wire serializes no secrets: re-apply the wrapper's own
-    // node key (a borrowed wrapper owns no keypair, so a restored borrowed
-    // machine carries NO node key and its signing surfaces fail closed).
-    if (node_key_ != nullptr)
-      state_set_node_key(&restored_machine->base_state,
-                         node_key_->private_key, node_key_->public_key);
+    // restore. The wire serializes no secrets: re-apply the DESTINATION
+    // machine's own identity, read through the state_node_* accessors (the
+    // v20 scheme-tagged identity — for a created wrapper this is the same
+    // bytes state_set_node_key installed at mint time, and a PQ identity
+    // re-keyed via setNodeKey now survives the restore instead of silently
+    // flipping back to the secp256k1 mint). {dropNodeKey: true} is the v20
+    // CUSTODY-RESTART mode (phase-3a Task 6): the identity continuity is
+    // skipped entirely — the restored machine carries NO node key and its
+    // identity-gated signing surfaces fail closed until setNodeKey
+    // re-injects (a borrowed wrapper re-applies whatever its borrowed
+    // machine carries — typically nothing, since spawn mints no key).
+    attribute_machine_t* previous_key_source = am_;
+    if (drop_node_key) {
+      state_node_identity_cleanse(&restored_machine->base_state.node_identity);
+      restored_machine->base_state.node_key_valid = false;
+    } else if (previous_key_source->base_state.node_key_valid) {
+      uint32_t previous_secret_len = 0;
+      uint32_t previous_public_len = 0;
+      const uint8_t* previous_secret =
+          state_node_private_key(&previous_key_source->base_state,
+                                 &previous_secret_len);
+      const uint8_t* previous_public =
+          state_node_public_key(&previous_key_source->base_state,
+                                &previous_public_len);
+      if (previous_secret != nullptr && previous_public != nullptr) {
+        state_set_node_key_ex(&restored_machine->base_state,
+                              static_cast<signature_scheme_e>(
+                                  state_node_sig_scheme(
+                                      &previous_key_source->base_state)),
+                              previous_secret, previous_secret_len,
+                              previous_public, previous_public_len);
+      }
+    }
     // Ordering config + HLC continuity. Ordering config is wrapper-created
     // (ordering_config_ member) and NEVER serialized — the restored state
     // carries none, so the wrapper's machine-owned instance is re-applied

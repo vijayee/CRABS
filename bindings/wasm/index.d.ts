@@ -1008,6 +1008,50 @@ export interface Node {
    * return undefined (the getUser convention).
    */
   getUserIdentity(userId: string): UserIdentity | undefined;
+  // ============================================================
+  // v20 node identity surfaces (phase-3a Task 6) — the machine's OWN
+  // identity block (what it signs with: node ops, snapshot trailers,
+  // attestations). Custody rules:
+  //   - the SECRET half never leaves the C state (no nodeSecretKey():
+  //     hosts mint material with Dispatch.keygen, hold the sk out-of-band,
+  //     and inject via setNodeKey);
+  //   - identity bytes NEVER travel on the snapshot wire (v20 rule) —
+  //     reload keeps only the in-process continuity identity, and
+  //     deserialize's {dropNodeKey} drops even that (see deserialize).
+  // Reads are FAIL-OPEN (null on a keyless machine); the fail-closed
+  // behavior lives on the signing surfaces (serialize({signed: true}),
+  // the node-key op path).
+  // ============================================================
+  /**
+   * Whether the machine carries a usable identity: installed AND both
+   * registry-exact halves readable (the state_node_* accessors' gate).
+   */
+  nodeKeyValid(): boolean;
+  /**
+   * The identity's scheme: the served registry NAME
+   * ('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65') or the raw
+   * signature_scheme_e id for unserved ids (the DispatchScheme name-or-id
+   * convention). null when the machine carries no identity.
+   */
+  nodeScheme(): DispatchScheme | null;
+  /** The identity's PUBLIC key, variable-length hex. null when keyless. */
+  nodePublicKey(): string | null;
+  /**
+   * Install / replace the machine's identity (state_set_node_key_ex).
+   * BOTH hex blobs are required — the native validator checks the PAIR
+   * (a pk derivable from the sk stays the caller's prerogative and never
+   * weakens the validation); `scheme` follows the name-or-id convention,
+   * and the exact registry key lengths are pre-gated here BEFORE staging
+   * (the staged secret bytes are zeroized on every path). Every deeper
+   * check (scheme served, dispatch validator on the public half, deep-copy
+   * install) is the C surface's own. Success re-pins the crypto config's
+   * sig write scheme to the installed identity (the identity-derived
+   * contract). Replaces an existing identity cleanly (cleanse + swap).
+   * Note: a node identity key cannot double as an ordinary user keyring
+   * key (C's Audit H-1 exclusivity) — register users with their OWN keys.
+   */
+  setNodeKey(scheme: DispatchScheme, secretKeyHex: string,
+             publicKeyHex: string): void;
   /** Subscribe to state-change events ('change' only). Returns an
    *  unsubscribe function that removes the listener again. */
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;
@@ -1531,21 +1575,29 @@ export interface Node {
    *   mskSectionPresent  — the blob carried the authority section at all.
    *
    * options: { sealKey?: '64-hex' } restores a sealed snapshot's master key;
-   * { verify: 'node-key' } verifies a SIGNED snapshot's ECDSA trailer with
-   * THIS machine's node public key BEFORE any parse (R7-03 — a machine
-   * without a node key cannot verify; the signed blob is refused rather
-   * than silently accepted unauthenticated). Both combine:
-   * { sealKey, verify: 'node-key' } for sealed+SIGNED blobs. Continuity:
-   * the node key, change hook, attached (module-shared) time source, a live
-   * raft module (re-pointed to the restored machine — RaftHost.raftPump
-   * keeps driving it), the wrapper's ordering config and the HLC clock
-   * state (the restored machine's clock CONTINUES the previous machine's
-   * HLC, so inbound-op skew validation stays at the previous watermark)
-   * ride over from the previous machine; the tx manager is runtime-only —
-   * attachTxManager again after a restore.
+   * { verify: 'node-key' } verifies a SIGNED snapshot's scheme-tagged
+   * trailer with THIS machine's node identity BEFORE any parse (R7-03 — a
+   * machine without a node key cannot verify; the signed blob is refused
+   * rather than silently accepted unauthenticated). { dropNodeKey: true }
+   * is the v20 CUSTODY-RESTART mode (phase-3a Task 6): the restore skips
+   * the in-process identity continuity — the restored machine comes up
+   * KEYLESS (nodeKeyValid() false, nodeScheme()/nodePublicKey() null, every
+   * identity-gated signing surface fails closed) and the host re-injects
+   * via setNodeKey. The snapshot wire NEVER carries identity material
+   * (v20 rule); without the option the restore re-applies the WRAPPER's own
+   * in-process identity (continuity). All three combine where they make
+   * sense. Continuity (unless {dropNodeKey}): the node key, change hook,
+   * attached (module-shared) time source, a live raft module (re-pointed to
+   * the restored machine — RaftHost.raftPump keeps driving it), the
+   * wrapper's ordering config and the HLC clock state (the restored
+   * machine's clock CONTINUES the previous machine's HLC, so inbound-op
+   * skew validation stays at the previous watermark) ride over from the
+   * previous machine; the tx manager is runtime-only — attachTxManager
+   * again after a restore.
    */
   deserialize(wire: Uint8Array,
-              options?: { sealKey?: string; verify?: 'node-key' }):
+              options?: { sealKey?: string; verify?: 'node-key';
+                          dropNodeKey?: boolean }):
       { authorityRestored: boolean; mskSectionPresent: boolean };
   /**
    * Merge a foreign snapshot INTO this machine via crdt_merge_state — the

@@ -630,6 +630,97 @@ crabs_error_e crabs_wasm_sign_with_node_key(attribute_machine_t* am, operation_t
 }
 
 // ============================================================
+// v20 node identity surfaces (phase-3a Task 6)
+//
+// Machine-scoped accessors + install over the state's scheme-tagged
+// identity block. Reads go through the data_model.c state_node_* accessors
+// (never a struct-field reach-in); writes go through state_set_node_key_ex.
+// The SECRET half is readable only inside the C state — no export hands it
+// to JS. Custody: node identity material NEVER rides the snapshot wire, and
+// crabs_wasm_deserialize_state only ever RE-APPLIES the previous in-process
+// machine's identity (continuity); the {dropNodeKey} JS option drives
+// crabs_wasm_node_identity_drop below so a custody-restart host ends up
+// keyless and re-injects via the setNodeKey seam.
+// ============================================================
+
+// Whether the machine carries a USEABLE identity (installed AND accessors
+// resolve both registry-exact halves). An explicit flag beside the scheme
+// readback: SCHEME_UNSPECIFIED (0) could mean "invalid" or "an identity
+// whose scheme id really is 0", and the flag keeps the JS surface from
+// overloading the sentinel.
+EMSCRIPTEN_KEEPALIVE
+bool crabs_wasm_node_identity_valid(attribute_machine_t* am) {
+  if (!am || !am->base_state.node_key_valid) return false;
+  uint32_t public_key_len = 0;
+  return state_node_public_key(&am->base_state, &public_key_len) != NULL &&
+         public_key_len != 0;
+}
+
+// The identity's signature scheme (signature_scheme_e id, int32). A keyless
+// machine reads back SCHEME_UNSPECIFIED (0). The JS wrapper maps served
+// scheme ids to their registry NAMES (the name-or-id convention).
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_node_identity_scheme(attribute_machine_t* am) {
+  if (!am) return (int32_t)SCHEME_UNSPECIFIED;
+  return (int32_t)state_node_sig_scheme(&am->base_state);
+}
+
+// The identity's PUBLIC half, copied into out (capacity cap). Returns the
+// copied byte count; 0 = no valid identity or a too-small buffer (callers
+// stage CRABS_MAX_PUBLIC_KEY like the user identity seams do). The private
+// half has no readback anywhere in the binding — key custody stays C-side.
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_node_identity_public_key(attribute_machine_t* am,
+                                            uint8_t* out, uint32_t cap) {
+  if (!am || !out) return 0;
+  uint32_t public_key_len = 0;
+  const uint8_t* public_key = state_node_public_key(&am->base_state,
+                                                    &public_key_len);
+  if (public_key == NULL || public_key_len == 0 || public_key_len > cap) {
+    return 0;
+  }
+  memcpy(out, public_key, public_key_len);
+  return (int32_t)public_key_len;
+}
+
+// Install / replace the machine's identity (state_set_node_key_ex): both
+// buffers must be the EXACT registry sizes for the scheme and the public
+// half must pass the dispatch validator — the C surface owns every check.
+// The config's sig write scheme re-pins to the installed identity (the C
+// setter's identity-derived contract). `sig_scheme` is range-checked like
+// the other scheme seams.
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_set_node_key_ex(attribute_machine_t* am,
+                                         int32_t sig_scheme,
+                                         const uint8_t* private_key,
+                                         uint32_t private_key_len,
+                                         const uint8_t* public_key,
+                                         uint32_t public_key_len) {
+  if (!am || !private_key || !public_key) return CRABS_ERR_INVALID_PARAM;
+  if (sig_scheme < SCHEME_UNSPECIFIED || sig_scheme > SCHEME_CUSTOM) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  return state_set_node_key_ex(&am->base_state,
+                               (signature_scheme_e)sig_scheme,
+                               private_key, private_key_len,
+                               public_key, public_key_len);
+}
+
+// Custody-restart drop: cleanse the machine's identity heap material and
+// mark the identity invalid, so the machine reads back keyless and every
+// identity-gated signing surface fails closed until the host re-injects.
+// The deserialize JS option {dropNodeKey: true} drives this AFTER the C
+// restore ran (the restore's continuity re-apply is in-process identity
+// migration, not a wire restore — the wire never carried the key). NULL-
+// tolerant; mirrors _wasm_cleanse_abandoned_machine's identity teardown.
+EMSCRIPTEN_KEEPALIVE
+void crabs_wasm_node_identity_drop(attribute_machine_t* am) {
+  if (!am) return;
+  state_node_identity_cleanse(&am->base_state.node_identity);
+  am->base_state.node_key_valid = false;
+}
+
+// ============================================================
 // Execution
 // ============================================================
 

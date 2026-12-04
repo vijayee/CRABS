@@ -2650,6 +2650,117 @@ class Node {
     };
   }
 
+  // --- v20 node identity surfaces (phase-3a Task 6) ---
+  //
+  // The machine's OWN identity block: what this machine signs with (ops it
+  // mints as the node, snapshot trailers, attestations). Custody rules:
+  //   - the SECRET half never leaves the C state (no nodeSecretKey() —
+  //     hosts mint key material with Dispatch.keygen and inject via
+  //     setNodeKey);
+  //   - node identity bytes NEVER travel on the snapshot wire (v20 rule) —
+  //     a reload re-applies only the in-process continuity identity (see
+  //     deserialize), and {dropNodeKey: true} drops even that so a custody
+  //     host starts keyless (nodeKeyValid() false, every identity-gated
+  //     signing surface fails closed) until setNodeKey re-injects.
+
+  // Whether the machine carries a usable identity (installed, both halves
+  // registry-exact). Reads are fail-open (null readbacks); the fail-closed
+  // behavior lives on the SIGNING surfaces — unsigned snapshots refuse
+  // serialize({signed: true}), the node-key op path refuses, etc.
+  nodeKeyValid() {
+    if (this._am === null) {
+      throw new Error('nodeKeyValid: a destroyed node refuses');
+    }
+    return this._M._crabs_wasm_node_identity_valid(this._am) !== 0;
+  }
+
+  // The identity's scheme: the served registry NAME ('ecdsa-secp256k1'|
+  // 'ecdsa-p384'|'mldsa65') or the raw signature_scheme_e id for unserved
+  // ids (the name-or-id convention; getUserIdentity maps the same way).
+  // null when the machine carries no identity.
+  nodeScheme() {
+    if (this._am === null) {
+      throw new Error('nodeScheme: a destroyed node refuses');
+    }
+    if (this._M._crabs_wasm_node_identity_valid(this._am) === 0) return null;
+    const schemeId =
+        this._M._crabs_wasm_node_identity_scheme(this._am) | 0;
+    const namedScheme = Object.keys(KEY_ENVELOPE_SCHEME_SHAPES)
+        .find(name => KEY_ENVELOPE_SCHEME_SHAPES[name].id === schemeId);
+    return namedScheme !== undefined ? namedScheme : schemeId;
+  }
+
+  // The identity's PUBLIC key, variable-length hex. null when keyless.
+  nodePublicKey() {
+    if (this._am === null) {
+      throw new Error('nodePublicKey: a destroyed node refuses');
+    }
+    const M = this._M;
+    const pkPtr = M._malloc(CRABS_MAX_PUBLIC_KEY_BYTES);
+    try {
+      const pkLen = M._crabs_wasm_node_identity_public_key(
+          this._am, pkPtr, CRABS_MAX_PUBLIC_KEY_BYTES);
+      if (pkLen === 0) return null;
+      return hexEncode(M.HEAPU8.subarray(pkPtr, pkPtr + pkLen), pkLen);
+    } finally {
+      M._free(pkPtr);
+    }
+  }
+
+  // Install / replace the machine's identity (state_set_node_key_ex).
+  // setNodeKey(scheme, secretKeyHex, publicKeyHex) — BOTH hex blobs are
+  // required (the native validator checks the pair; a pk derivable from the
+  // sk stays the caller's prerogative and never weakens the validation).
+  // `scheme` follows the name-or-id convention; exact registry lengths are
+  // pre-gated here (instructive refusal BEFORE staging), and every deeper
+  // check (scheme served, validator on the public half, deep-copy install)
+  // is the C surface's own. Success re-pins the config's sig write scheme to
+  // the installed identity's scheme (the identity-derived contract). Secret
+  // staging is zeroized on every path.
+  setNodeKey(scheme, secretKeyHex, publicKeyHex) {
+    const label = 'setNodeKey';
+    if (this._am === null) {
+      throw new Error('setNodeKey: a destroyed node refuses');
+    }
+    const M = this._M;
+    const schemeId = Dispatch._resolveSchemeId(scheme, label);
+    const skBytes = M._crabs_wasm_dispatch_secret_key_size(schemeId);
+    const pkBytes = M._crabs_wasm_dispatch_public_key_size(schemeId);
+    if (skBytes === 0 || pkBytes === 0) {
+      throw crabsError(0x5003, label);   // invalid_param — unserved scheme id
+    }
+    if (typeof secretKeyHex !== 'string' ||
+        !new RegExp(`^[0-9a-fA-F]{${skBytes * 2}}$`).test(secretKeyHex)) {
+      throw new TypeError(
+          `${label}: secretKeyHex must be ${skBytes * 2} hex characters ` +
+          `(${skBytes}-byte scheme secret key)`);
+    }
+    if (typeof publicKeyHex !== 'string' ||
+        !new RegExp(`^[0-9a-fA-F]{${pkBytes * 2}}$`).test(publicKeyHex)) {
+      throw new TypeError(
+          `${label}: publicKeyHex must be ${pkBytes * 2} hex characters ` +
+          `(${pkBytes}-byte scheme public key)`);
+    }
+    // ALL staging inside the try: an OOM throw must still zeroize the
+    // secret. The public staging is zeroized too (publishable, but the
+    // shared stageSecretHex idiom costs nothing).
+    let secretKey = 0;
+    let publicKey = 0;
+    try {
+      secretKey = stageSecretHex(M, secretKeyHex, skBytes, label,
+                                 'secretKeyHex');
+      publicKey = stageSecretHex(M, publicKeyHex, pkBytes, label,
+                                 'publicKeyHex');
+      const rc = M._crabs_wasm_set_node_key_ex(
+          this._am, schemeId, secretKey, skBytes, publicKey, pkBytes);
+      wrapRc(rc, label);
+    } finally {
+      if (secretKey) M.HEAPU8.fill(0, secretKey, secretKey + skBytes);
+      if (publicKey) M.HEAPU8.fill(0, publicKey, publicKey + pkBytes);
+      freeAll(M, secretKey, publicKey);
+    }
+  }
+
   // --- Admin demotion + user suspension (parity-fill P3) ---
   //
   // All three drive the C machine calls (attribute_machine_revoke_role /
@@ -4353,16 +4464,24 @@ class Node {
   //   mskSectionPresent  — the blob carried the authority section at all.
   //
   // options: { sealKey: '64-hex' } restores a sealed snapshot's master key;
-  // { verify: 'node-key' } verifies a SIGNED snapshot's ECDSA trailer with
-  // THIS machine's node public key BEFORE any parse — a plain load of a
+  // { verify: 'node-key' } verifies a SIGNED snapshot's trailer with
+  // THIS machine's node identity BEFORE any parse — a plain load of a
   // signed blob is refused rather than silently accepted unauthenticated.
-  // Both combine ({sealKey, verify:'node-key'}) for sealed+SIGNED blobs.
+  // { dropNodeKey: true } is the v20 CUSTODY-RESTART mode (phase-3a Task 6):
+  // the restore skips the in-process identity continuity — the restored
+  // machine carries NO node key (nodeKeyValid() false, nodeScheme()/
+  // nodePublicKey() null, every identity-gated signing surface fails closed)
+  // and the host re-injects via setNodeKey. The snapshot wire NEVER carries
+  // identity material (v20 rule); without the option the restore re-applies
+  // the WRAPPER's own in-process identity (continuity — the default secp
+  // machine keeps signing across a self-restore exactly as before).
+  // All three combine where they make sense.
   //
-  // Continuity: the node key, change hook, module-shared time source, live
-  // raft module (re-pointed to the restored machine so raftPump keeps
-  // driving it), the wrapper's ordering config, and the HLC clock state
-  // (the restored machine's clock CONTINUES the previous machine's HLC)
-  // ride over from the previous machine.
+  // Continuity: the node key (unless {dropNodeKey}), change hook,
+  // module-shared time source, live raft module (re-pointed to the restored
+  // machine so raftPump keeps driving it), the wrapper's ordering config,
+  // and the HLC clock state (the restored machine's clock CONTINUES the
+  // previous machine's HLC) ride over from the previous machine.
   //
   // TRUST MODEL: the blob's embedded SHA-256 is an INTEGRITY check, not
   // authentication — an attacker who can write the blob can recompute it
@@ -4375,10 +4494,14 @@ class Node {
     requireWireBytes(wire, 'deserialize');
     if (options !== undefined && (typeof options !== 'object' ||
                                   Array.isArray(options))) {
-      throw new TypeError('deserialize: options must be an object {sealKey?, verify?}');
+      throw new TypeError('deserialize: options must be an object {sealKey?, verify?, dropNodeKey?}');
     }
     if (options?.verify !== undefined && options.verify !== 'node-key') {
       throw new TypeError("deserialize: verify must be the literal 'node-key'");
+    }
+    if (options?.dropNodeKey !== undefined &&
+        typeof options.dropNodeKey !== 'boolean') {
+      throw new TypeError('deserialize: dropNodeKey must be a boolean');
     }
     const withSeal = options?.sealKey !== undefined && options?.sealKey !== null;
     const verifySigned = options?.verify === 'node-key';
@@ -4415,6 +4538,14 @@ class Node {
       // (the C side re-attaches it); the host's machine pointer must follow
       // or raftPump would drive the stale machine.
       if (this._raftHost) this._raftHost._am = restoredPointer;
+      // v20 custody-restart ({dropNodeKey: true}): the C restore already
+      // re-applied the previous machine's in-process identity (continuity);
+      // the custody mode cleanses it off the restored machine, leaving it
+      // keyless until setNodeKey re-injects. The wire itself never carried
+      // identity material — this only discards the continuity copy.
+      if (options?.dropNodeKey === true) {
+        M._crabs_wasm_node_identity_drop(this._am);
+      }
       return { authorityRestored, mskSectionPresent };
     } finally {
       if (sealPtr !== 0) {
