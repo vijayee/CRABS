@@ -7931,12 +7931,16 @@ public:
   Content(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Content>(info) {}
 
   // Content.seal(node, policy, sealPublicKeyHex, plaintext, options?) →
-  // Buffer container. Byte-view acceptance mirrors setRegisterBytes: a
-  // Buffer passes through zero-copy, any other typed array view stages into
-  // a Buffer. Seal-side pre-gates name every shape BEFORE the C call: the
-  // policy bytes (the C cap refuses a policy it would truncate;
-  // 1..CRABS_MAX_POLICY_EXPR-1 bytes), the 1184-byte ML-KEM seal public
-  // key, and the INT_MAX EVP gate on the plaintext.
+  // Buffer container. Plaintext acceptance mirrors the wasm seam exactly: a
+  // string is UTF-8 encoded text — a valid plaintext — and is copied into a
+  // Buffer via the same UTF-8 bytes the wasm wrapper's encodeText produces
+  // (Buffer.byteLength == the wasm wire count); a Buffer passes through
+  // zero-copy; any other typed array view stages into a Buffer. Seal-side
+  // pre-gates name every shape BEFORE the C call: the policy bytes (the C
+  // cap refuses a policy it would truncate; 1..CRABS_MAX_POLICY_EXPR-1
+  // bytes), the 1184-byte ML-KEM seal public key, and the INT_MAX EVP gate
+  // on the plaintext. (Content.open keeps byte views only — a string's
+  // container is binary data, not safely expressible as text.)
   static Napi::Value Seal(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     static const char ctx[] = "Content.seal";
@@ -7945,15 +7949,25 @@ public:
         !info[2].IsString())
       throw Napi::TypeError::New(env,
           "Expected (node, policy, sealPublicKeyHex, plaintext, options?)");
-    if (!info[3].IsBuffer() && !info[3].IsTypedArray()) {
+    if (!info[3].IsString() && !info[3].IsBuffer() && !info[3].IsTypedArray()) {
       throw Napi::TypeError::New(env,
-          std::string(ctx) + ": plaintext must be a Buffer or Uint8Array");
+          std::string(ctx) +
+          ": plaintext must be a string, Buffer, or Uint8Array");
     }
-    Napi::Buffer<uint8_t> plaintext = info[3].IsBuffer()
-        ? info[3].As<Napi::Buffer<uint8_t>>()
-        : Napi::Buffer<uint8_t>::Copy(env,
-              info[3].As<Napi::Uint8Array>().Data(),
-              info[3].As<Napi::Uint8Array>().ByteLength());
+    Napi::Buffer<uint8_t> plaintext;
+    if (info[3].IsString()) {
+      // The same UTF-8 bytes the wasm wrapper's encodeText produces.
+      std::string plain_utf8 = info[3].As<Napi::String>().Utf8Value();
+      plaintext = Napi::Buffer<uint8_t>::Copy(
+          env, reinterpret_cast<const uint8_t*>(plain_utf8.data()),
+          static_cast<size_t>(plain_utf8.size()));
+    } else if (info[3].IsBuffer()) {
+      plaintext = info[3].As<Napi::Buffer<uint8_t>>();
+    } else {
+      plaintext = Napi::Buffer<uint8_t>::Copy(env,
+          info[3].As<Napi::Uint8Array>().Data(),
+          info[3].As<Napi::Uint8Array>().ByteLength());
+    }
     auto* node = UnwrapChecked<Node>(env, info[0], inst->node_ctor,
                                      "a Node (the sealing machine)");
     std::string policy =

@@ -3,7 +3,8 @@
 // Dual-split content container seams (phase-3a Task 3, crabs-node): the C
 // battery pins the wire layout (test_crypto.cpp TestContentContainer); this
 // battery mirrors the wasm binding's (bindings/wasm/test/content-container.js)
-// with Buffer-shaped arguments. Content.seal/open over crypto_content_seal/
+// with string / Buffer-shaped arguments (seal accepts a string plaintext,
+// UTF-8 encoded exactly as the wasm seam encodes it). Content.seal/open over crypto_content_seal/
 // open — the at-rest/transit envelope whose CEK halves survive EITHER a
 // classical pairing break OR an ML-KEM break.
 //
@@ -68,6 +69,25 @@ const binaryContainer = Content.seal(node, 'role_member', kem.publicKeyHex,
 const binaryOpened = Content.open(defaultConfig, readerKey, binaryContainer,
                                   { sealSecretKeyHex: kem.secretKeyHex });
 assert.ok(binaryOpened.equals(binary), 'a binary plaintext round trips byte-exact');
+
+// A string plaintext is UTF-8 encoded — the SAME encoding the wasm seam
+// applies (bindings-core.js Content.seal's encodeText) — so sealing the
+// string and its Buffer.from(..., 'utf8') bytes opens to the IDENTICAL
+// plaintext (the containers themselves differ only in their random CEK
+// framing, so byte-equality across the two seal calls is not pinned).
+const stringPayload = 'string plaintext — utf8 ✓ multi-byte';
+const stringContainer = Content.seal(node, 'role_member', kem.publicKeyHex,
+                                     stringPayload, { config: dualWriteConfig });
+const stringOpened = Content.open(defaultConfig, readerKey, stringContainer,
+                                  { sealSecretKeyHex: kem.secretKeyHex });
+assert.ok(stringOpened.equals(Buffer.from(stringPayload, 'utf8')),
+  'a string plaintext round trips via its UTF-8 bytes');
+const stringBytesContainer = Content.seal(node, 'role_member', kem.publicKeyHex,
+    Buffer.from(stringPayload, 'utf8'), { config: dualWriteConfig });
+const stringBytesOpened = Content.open(defaultConfig, readerKey,
+    stringBytesContainer, { sealSecretKeyHex: kem.secretKeyHex });
+assert.ok(stringOpened.equals(stringBytesOpened),
+  'sealing a string opens to the same plaintext as sealing its UTF-8 bytes (wasm parity)');
 readerKey.destroy();
 
 // ------------------------------------------------------------------
@@ -156,8 +176,9 @@ assert.throws(
 
 // ------------------------------------------------------------------
 // 7. Shape refusals at the binding boundary (typed, before any staging):
-//    empty / overlong policy, wrong seal-pk shape, a non-Buffer plaintext,
-//    wrong config image shapes, a destroyed reader key.
+//    empty / overlong policy, wrong seal-pk shape, a plaintext that is
+//    neither string nor byte view, wrong config image shapes, a destroyed
+//    reader key.
 // ------------------------------------------------------------------
 assert.throws(
   () => Content.seal(node, '', kem.publicKeyHex, payload,
@@ -175,10 +196,10 @@ assert.throws(
   /sealPublicKeyHex must be 2368 hex characters/,
   'a wrong-shaped seal public key refuses with the shape refusal');
 assert.throws(
-  () => Content.seal(node, 'role_member', kem.publicKeyHex, 'a utf8 string',
+  () => Content.seal(node, 'role_member', kem.publicKeyHex, { notBytes: true },
                      { config: dualWriteConfig }),
-  /plaintext must be a Buffer or Uint8Array/,
-  'a non-byte-view plaintext refuses at the binding boundary');
+  /plaintext must be a string, Buffer, or Uint8Array/,
+  'a plaintext that is neither string nor byte view refuses at the binding boundary');
 assert.throws(
   () => Content.seal(node, 'role_member', kem.publicKeyHex, payload,
                      { config: Buffer.alloc(9) }),

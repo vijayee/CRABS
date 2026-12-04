@@ -222,15 +222,19 @@ export interface KeyEnvelopeStatic {
  */
 export interface ContentStatic {
   /**
-   * Seal `plaintext` (Buffer or a typed array view) under `policy` for the
+   * Seal `plaintext` (a string = UTF-8 encoded — the same encoding the wasm
+   * seam applies — Buffer, or a typed array view) under `policy` for the
    * reader whose ML-KEM-768 seal key is `sealPublicKeyHex` (2368 hex /
-   * 1184 bytes, from KeyEnvelope.generateMlkem768Keypair). options.config —
-   * the packed 15-byte crypto config image; DEFAULT the machine's CURRENT
-   * config. Its contentWrite gate applies: a config whose content_write is
-   * not the dual-split alg refuses with 'alg_disabled'.
+   * 1184 bytes, from KeyEnvelope.generateMlkem768Keypair). open() takes
+   * byte views only: the container is binary data, not safely expressible
+   * as text. options.config — the packed 15-byte crypto config image;
+   * DEFAULT the machine's CURRENT config. Its contentWrite gate applies: a
+   * config whose content_write is not the dual-split alg refuses with
+   * 'alg_disabled'.
    */
   seal(node: Node, policy: string, sealPublicKeyHex: string,
-       plaintext: Buffer | Uint8Array, options?: { config?: Buffer }): Buffer;
+       plaintext: string | Buffer | Uint8Array,
+       options?: { config?: Buffer }): Buffer;
   /**
    * Open a container: config — the packed 15-byte image (REQUIRED; its
    * content accept mask gates BEFORE the container is touched),

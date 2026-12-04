@@ -136,7 +136,7 @@ The API mirrors `crabs-node` (the N-API bindings). See `../node/index.d.ts` for 
 
 ## Post-quantum surfaces (Phase 3a)
 
-Phase 3a exposes the PQ crypto core (spec: `docs/superpowers/specs/2026-12-03-post-quantum-crypto-design.md`) through every binding seam — exports only, no new C capability. The established conventions across all of these: scheme names are registry names (`'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'`), accept masks are `u32` numbers with bit positions pinned in `index.d.ts`, and the C seam's error codes surface verbatim (`alg_disabled`, `unauthorized`, `invalid_param` — no scheme-enumeration oracles).
+Phase 3a exposes the PQ crypto core (spec: `docs/superpowers/specs/2026-12-03-post-quantum-crypto-design.md`) through every binding seam — exports only, no new C capability. The established conventions across all of these: scheme names are registry names (`'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'`), accept masks are `u32` numbers with bit positions pinned in `index.d.ts`, and the C seam's error codes surface verbatim (`alg_disabled`, `unauthorized`, `invalid_param` — no scheme-enumeration oracles). Bearer-secret caveat: every dispatch/KeyEnvelope-generated `secretKeyHex` IS THE KEY — a bearer instrument, mirroring the `index.d.ts` warning — so keep it out of logs and generic at-rest storage.
 
 - **Crypto config** — machine creation accepts a `crypto` option
   (`{ envelopeWrite, envelopeAcceptMask, contentWrite, contentAcceptMask,

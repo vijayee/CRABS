@@ -76,6 +76,23 @@ async function main() {
   const emptyOpened = await Content.open(defaultConfig, readerKey,
       emptyContainer, { sealSecretKeyHex: kem.secretKeyHex });
   assert.strictEqual(emptyOpened.length, 0, 'the empty payload round trips');
+
+  // String-vs-bytes parity: a string seals as its UTF-8 bytes (node mirrors
+  // this exact encoding post-parity), so sealing the string and its
+  // Buffer.from(..., 'utf8') bytes opens to the IDENTICAL plaintext (the
+  // containers differ only in their random CEK framing).
+  const utf8Payload = 'utf8 parity — multi-byte ✓';
+  const utf8StringOpened = await Content.open(defaultConfig, readerKey,
+      await Content.seal(node, 'role_member', kem.publicKeyHex, utf8Payload,
+                         { config: dualWriteConfig }),
+      { sealSecretKeyHex: kem.secretKeyHex });
+  const utf8BytesOpened = await Content.open(defaultConfig, readerKey,
+      await Content.seal(node, 'role_member', kem.publicKeyHex,
+                         Buffer.from(utf8Payload, 'utf8'),
+                         { config: dualWriteConfig }),
+      { sealSecretKeyHex: kem.secretKeyHex });
+  assert.ok(Buffer.from(utf8StringOpened).equals(Buffer.from(utf8BytesOpened)),
+    'a string plaintext seals as its UTF-8 bytes (cross-binding parity)');
   readerKey.destroy();
 
   // ------------------------------------------------------------------

@@ -273,7 +273,9 @@ registry names (`'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'`; the
 name-or-id convention applies), accept masks are `u32` numbers (bit
 positions pinned in `index.d.ts`), and C seam error codes surface verbatim
 (`alg_disabled`, `unauthorized`, `invalid_param` — no scheme-enumeration
-oracles).
+oracles). Bearer-secret caveat: every dispatch/KeyEnvelope-generated
+`secretKeyHex` IS THE KEY — a bearer instrument, mirroring the `index.d.ts`
+warning — so keep it out of logs and generic at-rest storage.
 
 - **Crypto config** — `new Node(id, { crypto: {...} })` / `Node.create`
   option (`CryptoConfigOption`), plus `node.getCryptoConfig()` → the packed
