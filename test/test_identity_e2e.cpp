@@ -510,3 +510,241 @@ TEST_F(TestIdentityE2E, OpVerifyRefusedByClassicOnlyMask) {
   EXPECT_NE(state_find_policy(state, "mask_restore_policy"), nullptr);
   operation_destroy(admitted_again);
 }
+
+
+// ============================================================
+// Phase 3b Task 5b: attribute_machine_admin_track_node_identity — the
+// identity-install completion both bindings' setNodeKey seams call. The
+// bootstrap admin's registered capability IS the node identity by design
+// (the register_user H-1 exception), so a re-key re-keys the registration:
+//   * keyring-less secp admin: the fixed 33-byte slot rewrites; NO keyring
+//     is created (legacy unstamped ops keep working — the pre-3b shape);
+//   * anything else: the identity installs as/into the admin's 'bootstrap'
+//     keyring key, the legacy slot is zeroed for non-secp (the
+//     register_user_ex convention), and — the R7-04 consequence — the
+//     admin can no longer authorize UNSTAMPED legacy ops.
+// ============================================================
+
+// Legacy-mint env: attribute_machine_create + state_set_node_key (the shape
+// every pre-scheme-aware machine and both wrappers mint with).
+static bool _legacy_machine_create(const char* admin_id,
+                                   ecdsa_keypair_t* keypair,
+                                   identity_machine_env_t* env) {
+  memset(env, 0, sizeof(*env));
+  env->machine = attribute_machine_create(admin_id, keypair->public_key);
+  if (env->machine == NULL) return false;
+  env->machine->base_state.attr_machine = env->machine;
+  return state_set_node_key(&env->machine->base_state, keypair->private_key,
+                            keypair->public_key) == CRABS_SUCCESS;
+}
+
+TEST_F(TestIdentityE2E, AdminTrackKeyringlessSecpRekeyRewritesSlot) {
+  ecdsa_keypair_t* mint = crypto_ecdsa_generate();
+  ASSERT_NE(mint, nullptr);
+  ASSERT_TRUE(_legacy_machine_create("admin", mint, &machine_env));
+  user_t* admin = attribute_machine_find_user(machine_env.machine, "admin");
+  ASSERT_NE(admin, nullptr);
+  EXPECT_EQ(admin->keys, nullptr);
+
+  // A "re-key" to a DIFFERENT secp pair (both wrappers' setNodeKey shape):
+  // install via state_set_node_key_ex, then complete the registration.
+  ecdsa_keypair_t* replacement = crypto_ecdsa_generate();
+  ASSERT_NE(replacement, nullptr);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_SECP256K1, replacement->private_key,
+                                  32, replacement->public_key, 33),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  // The fixed slot IS the registration: rewritten to the installed half.
+  EXPECT_EQ(memcmp(admin->public_key, replacement->public_key, 33), 0);
+  // NO keyring created: legacy unstamped ops keep verifying (the pre-3b
+  // behavior).
+  EXPECT_EQ(admin->keys, nullptr);
+  EXPECT_STREQ(admin->default_key_id, "");
+
+  // Idempotent: a second tracking with the same identity is a no-op (the
+  // state version does not churn).
+  const uint64_t version_before = machine_env.machine->base_state.version;
+  EXPECT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  EXPECT_EQ(machine_env.machine->base_state.version, version_before);
+  EXPECT_EQ(memcmp(admin->public_key, replacement->public_key, 33), 0);
+
+  // The re-keyed machine's unstamped admin op STILL executes (legacy
+  // continuity on the keyring-less path).
+  state_machine_seed_admin_builtin_policies(&machine_env.machine->base_state);
+  operation_t* legacy_op = _add_policy_op(&machine_env.machine->base_state,
+                                          "rekey_slot_policy");
+  ASSERT_NE(legacy_op, nullptr);
+  {
+    user_t* signer = attribute_machine_find_user(machine_env.machine,
+                                                 legacy_op->signer_id);
+    ASSERT_NE(signer, nullptr);
+    // The key_version stamp rides INSIDE the signing canonical form.
+    legacy_op->signer_key_version = signer->key_version;
+  }
+  serialized_buffer_t* signing_bytes =
+      crabs_serialize_for_signing(legacy_op);
+  ASSERT_NE(signing_bytes, nullptr);
+  uint8_t signature[CRABS_SIG_SIZE];
+  ASSERT_EQ(crypto_ecdsa_sign(replacement->private_key, signing_bytes->data,
+                              signing_bytes->len, signature),
+            CRABS_SUCCESS);
+  ASSERT_EQ(operation_signature_set(legacy_op, signature, CRABS_SIG_SIZE),
+            CRABS_SUCCESS);
+  OPENSSL_cleanse(signature, sizeof(signature));
+  serialized_buffer_destroy(signing_bytes);
+  EXPECT_EQ(state_machine_execute(&machine_env.machine->base_state,
+                                  legacy_op),
+            CRABS_SUCCESS);
+  operation_destroy(legacy_op);
+
+  crypto_ecdsa_keypair_destroy(replacement);
+  crypto_ecdsa_keypair_destroy(mint);
+}
+
+TEST_F(TestIdentityE2E, AdminTrackPqRekeyInstallsKeyringKeyAndLiftsLegacyRefusals) {
+  ecdsa_keypair_t* mint = crypto_ecdsa_generate();
+  ASSERT_NE(mint, nullptr);
+  ASSERT_TRUE(_legacy_machine_create("admin", mint, &machine_env));
+  state_machine_seed_admin_builtin_policies(&machine_env.machine->base_state);
+
+  // PRE-rekey: the legacy unstamped op path works (this is the shape every
+  // pre-Phase-3b machine relied on).
+  operation_t* legacy_op = _add_policy_op(&machine_env.machine->base_state,
+                                          "pre_rekey_policy");
+  ASSERT_NE(legacy_op, nullptr);
+  user_t* admin = attribute_machine_find_user(machine_env.machine, "admin");
+  ASSERT_NE(admin, nullptr);
+  legacy_op->signer_key_version = admin->key_version;
+  {
+    serialized_buffer_t* signing_bytes = crabs_serialize_for_signing(legacy_op);
+    ASSERT_NE(signing_bytes, nullptr);
+    uint8_t signature[CRABS_SIG_SIZE];
+    ASSERT_EQ(crypto_ecdsa_sign(mint->private_key, signing_bytes->data,
+                                signing_bytes->len, signature),
+              CRABS_SUCCESS);
+    ASSERT_EQ(operation_signature_set(legacy_op, signature, CRABS_SIG_SIZE),
+              CRABS_SUCCESS);
+    OPENSSL_cleanse(signature, sizeof(signature));
+    serialized_buffer_destroy(signing_bytes);
+  }
+  EXPECT_EQ(state_machine_execute(&machine_env.machine->base_state,
+                                  legacy_op),
+            CRABS_SUCCESS);
+  operation_destroy(legacy_op);
+
+  // Re-key the machine to ML-DSA-65 and complete the registration.
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE];
+  uint8_t mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  ASSERT_EQ(crypto_mldsa65_keypair(mldsa_pk, mldsa_sk), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  DILITHIUM_3, mldsa_sk,
+                                  CRABS_MLDSA65_SK_SIZE, mldsa_pk,
+                                  CRABS_MLDSA65_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+
+  // The identity installed as the admin's 'bootstrap' keyring key...
+  ASSERT_NE(admin->keys, nullptr);
+  user_key_t* bootstrap = user_key_find(admin, "bootstrap");
+  ASSERT_NE(bootstrap, nullptr);
+  EXPECT_EQ(bootstrap->scheme, DILITHIUM_3);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_MLDSA65_PK_SIZE);
+  EXPECT_EQ(memcmp(bootstrap->public_key, mldsa_pk, CRABS_MLDSA65_PK_SIZE), 0);
+  EXPECT_STREQ(admin->default_key_id, "bootstrap");
+  EXPECT_EQ(admin->key_count, 1u);
+  // ...and the legacy slot zeroed (the register_user_ex convention — the
+  // v20 identity readback resolves through the keyring, not stale mint
+  // bytes).
+  {
+    const uint8_t zero33[33] = {0};
+    EXPECT_EQ(memcmp(admin->public_key, zero33, 33), 0);
+  }
+
+  // R7-04 consequence: the SAME unstamped legacy shape (a fresh op, signed
+  // with the stale mint key) is now REFUSED — the admin holds a keyring, so
+  // the fixed-slot path can never authorize again.
+  operation_t* refused_op = _add_policy_op(&machine_env.machine->base_state,
+                                           "post_rekey_policy");
+  ASSERT_NE(refused_op, nullptr);
+  refused_op->signer_key_version = admin->key_version;
+  {
+    serialized_buffer_t* signing_bytes = crabs_serialize_for_signing(refused_op);
+    ASSERT_NE(signing_bytes, nullptr);
+    uint8_t signature[CRABS_SIG_SIZE];
+    ASSERT_EQ(crypto_ecdsa_sign(mint->private_key, signing_bytes->data,
+                                signing_bytes->len, signature),
+              CRABS_SUCCESS);
+    ASSERT_EQ(operation_signature_set(refused_op, signature, CRABS_SIG_SIZE),
+              CRABS_SUCCESS);
+    OPENSSL_cleanse(signature, sizeof(signature));
+    serialized_buffer_destroy(signing_bytes);
+  }
+  EXPECT_EQ(state_machine_execute(&machine_env.machine->base_state,
+                                  refused_op),
+            CRABS_ERR_UNAUTHORIZED);
+  operation_destroy(refused_op);
+
+  // The stamped ML-DSA op from the installed identity DOES execute.
+  operation_t* mldsa_op = _add_policy_op(&machine_env.machine->base_state,
+                                         "post_rekey_pq_policy");
+  ASSERT_NE(mldsa_op, nullptr);
+  ASSERT_EQ(_identity_sign_and_set(machine_env.machine, mldsa_op),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(&machine_env.machine->base_state, mldsa_op),
+            CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(&machine_env.machine->base_state,
+                              "post_rekey_pq_policy"), nullptr);
+  operation_destroy(mldsa_op);
+
+  OPENSSL_cleanse(mldsa_sk, sizeof(mldsa_sk));
+  crypto_ecdsa_keypair_destroy(mint);
+}
+
+TEST_F(TestIdentityE2E, AdminTrackRekeyUpdatesKeyringInPlace) {
+  ecdsa_keypair_t* mint = crypto_ecdsa_generate();
+  ASSERT_NE(mint, nullptr);
+  ASSERT_TRUE(_legacy_machine_create("admin", mint, &machine_env));
+  user_t* admin = attribute_machine_find_user(machine_env.machine, "admin");
+  ASSERT_NE(admin, nullptr);
+
+  // First PQ install creates the keyring entry.
+  uint8_t p384_sk_a[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_a[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_a, p384_sk_a), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_a, CRABS_P384_SK_SIZE,
+                                  p384_pk_a, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  EXPECT_EQ(admin->key_count, 1u);
+  user_key_t* bootstrap = user_key_find(admin, "bootstrap");
+  ASSERT_NE(bootstrap, nullptr);
+  ASSERT_EQ(bootstrap->scheme, ECDSA_P384);
+
+  // A SECOND PQ re-key updates the SAME entry in place (a duplicate-id
+  // register would refuse; the in-place update also keeps key_count stable
+  // against the CRABS_MAX_KEYS_PER_USER cap across repeated re-keys).
+  uint8_t p384_sk_b[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_b[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_b, p384_sk_b), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_b, CRABS_P384_SK_SIZE,
+                                  p384_pk_b, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  EXPECT_EQ(admin->key_count, 1u);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk_b, CRABS_P384_PK_SIZE), 0);
+  // Stays the default.
+  EXPECT_STREQ(admin->default_key_id, "bootstrap");
+
+  OPENSSL_cleanse(p384_sk_a, sizeof(p384_sk_a));
+  OPENSSL_cleanse(p384_sk_b, sizeof(p384_sk_b));
+  crypto_ecdsa_keypair_destroy(mint);
+}

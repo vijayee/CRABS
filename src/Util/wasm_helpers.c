@@ -619,14 +619,44 @@ crabs_error_e crabs_wasm_sign_operation_ex(attribute_machine_t* am,
 EMSCRIPTEN_KEEPALIVE
 crabs_error_e crabs_wasm_sign_with_node_key(attribute_machine_t* am, operation_t* op) {
   if (!am || !op) return CRABS_ERR_INVALID_PARAM;
-  // The op-signature wire signs with the secp256k1 32-byte secret (same fixed
-  // surface as the envelope path); other-scheme v20 identities refuse
-  // fail-closed rather than mis-signing with a wrong-size secret.
-  if (!state_node_key_is_scheme(&am->base_state, ECDSA_SECP256K1)) {
+  // Phase 3b Task 5b: sign with the machine's INSTALLED identity (the
+  // state_node_* accessors) through the dispatch layer, whatever its
+  // scheme. The former secp-only gate is gone: a PQ re-key (setNodeKeyEx)
+  // no longer fail-closes these seams — the scheme tag travels on the op
+  // (op-wire v7) and the v2 scheme-aware verify resolves it.
+  if (!am->base_state.node_key_valid) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  return crabs_wasm_sign_operation(
-      am, op, state_node_private_key(&am->base_state, NULL));
+  signature_scheme_e identity_scheme =
+      (signature_scheme_e)state_node_sig_scheme(&am->base_state);
+  uint32_t secret_len = 0;
+  const uint8_t* secret = state_node_private_key(&am->base_state, &secret_len);
+  if (secret == NULL || secret_len == 0) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (identity_scheme == ECDSA_SECP256K1) {
+    // Legacy continuity: on a keyring-less admin (the default wasm mint —
+    // attribute_machine_create registers the bootstrap admin in the fixed
+    // slot with NO keyring) the legacy unstamped secp path is byte-identical
+    // to the pre-Phase-3b seam, so route through it unchanged. Once the
+    // admin carries a keyring (attribute_machine_admin_track_node_identity
+    // installs the setNodeKey identity there), the legacy path is refused
+    // under R7-04 and the op stamps sig_scheme instead.
+    const user_t* admin = attribute_machine_find_user(am, op->signer_id);
+    if (admin != NULL && admin->keys == NULL) {
+      return crabs_wasm_sign_operation(am, op, secret);
+    }
+  }
+  // Stamp decision shared with the node binding: stamp when the identity is
+  // not secp, or when the signer admin carries a keyring (the fixed-slot
+  // legacy verify would refuse the unstamped op anyway).
+  bool stamp_sig_fields = identity_scheme != ECDSA_SECP256K1;
+  if (!stamp_sig_fields) {
+    const user_t* admin = attribute_machine_find_user(am, op->signer_id);
+    stamp_sig_fields = admin != NULL && admin->keys != NULL;
+  }
+  return _crabs_wasm_sign_op_body(am, op, identity_scheme, NULL, secret,
+                                  secret_len, false, stamp_sig_fields);
 }
 
 // ============================================================
@@ -700,10 +730,19 @@ crabs_error_e crabs_wasm_set_node_key_ex(attribute_machine_t* am,
   if (sig_scheme < SCHEME_UNSPECIFIED || sig_scheme > SCHEME_CUSTOM) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  return state_set_node_key_ex(&am->base_state,
-                               (signature_scheme_e)sig_scheme,
-                               private_key, private_key_len,
-                               public_key, public_key_len);
+  const crabs_error_e install_result =
+      state_set_node_key_ex(&am->base_state, (signature_scheme_e)sig_scheme,
+                            private_key, private_key_len,
+                            public_key, public_key_len);
+  if (install_result != CRABS_SUCCESS) return install_result;
+  // Phase 3b Task 5b: the bootstrap admin's registered capability IS the
+  // node identity by design (the register_user H-1 exception), so the
+  // install re-keys that registration too — the createTrigger-idiom seams
+  // sign under the admin id and must verify against the installed identity.
+  // Keyring-less secp admin: the fixed 33-byte slot re-keys (no keyring —
+  // legacy unstamped ops still verify); any other shape installs the
+  // identity as the admin's 'bootstrap' keyring key.
+  return attribute_machine_admin_track_node_identity(am);
 }
 
 // Custody-restart drop: cleanse the machine's identity heap material and

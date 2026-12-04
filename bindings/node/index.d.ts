@@ -360,6 +360,13 @@ export interface AbeKey {
  * image, ready for Operation.addAttestation. Signature carries the parent's
  * ECDSA over the body; the chain-TIP version stamp rides in
  * parentKeyVersion.
+ *
+ * Phase 3b wire note: the attestation wire may now carry v3 scheme-tagged
+ * signatures (P-384/ML-DSA parent identities alongside the classic
+ * secp256k1 form). These wrapper surfaces remain secp-exact — attach
+ * (Operation.addAttestation) still refuses signature_len != 64 with the
+ * typed error — so a scheme-tagged attestation parses but will not attach
+ * here; PQ attestation attach is a follow-on (Phase 3b bindings work).
  */
 export interface AttestationFields {
   parentId: string;
@@ -435,6 +442,10 @@ export interface Operation {
    * ride the op WIRE (format v5+) but are NOT part of the canonical signing
    * form. Set BEFORE signing. Chainable.
    */
+  // Phase 3b wire note: the wire may now carry v3 scheme-tagged
+  // attestations (P-384/ML-DSA signatures), but attach stays secp-exact —
+  // a signature_len != 64 refuses with the typed error. PQ attestation
+  // attach is a follow-on (Phase 3b bindings work).
   addAttestation(attestation: AttestationFields): this;
   /** Wire bytes of the op as currently staged (sign first, then serialize). */
   serialize(): Buffer;
@@ -545,6 +556,15 @@ export interface UserIdentity {
   publicKeyHex: string;
 }
 
+/**
+ * The LEGACY mint export (Phase 3b): the wrapper's own mint-time secp256k1
+ * pair — created once at Node construction, unchanged by setNodeKey re-keys.
+ * NOTHING signs with it anymore (the identity-gated seams sign the
+ * machine's INSTALLED identity, phase-3b Task 5b); it remains the adopted-
+ * child seam gate (a borrowed wrapper has none and refuses) and the legacy
+ * export shape. After a PQ re-key the exported pair no longer matches the
+ * live identity.
+ */
 export interface NodeKey {
   publicKeyHex: string;
   privateKeyHex: string;
@@ -904,26 +924,38 @@ export interface Node {
    * cleansed on every path). Every deeper check (scheme served, dispatch
    * validator on the public half, deep-copy install) is the C surface's
    * own. Success re-pins the crypto config's sig write scheme to the
-   * installed identity (the identity-derived contract). Replaces an
-   * existing identity cleanly (cleanse + swap). Note: a node identity key
-   * cannot double as an ordinary user keyring key (C's Audit H-1
-   * exclusivity) — register users with their OWN keys.
+   * installed identity (the identity-derived contract), and — Phase 3b
+   * Task 5b — RE-KEYS the bootstrap admin's registered capability to the
+   * installed identity (the register_user H-1 bootstrap-admin exception:
+   * for the admin those are the same key by design). A keyring-less secp
+   * admin keeps the fixed-slot registration (no keyring, legacy unstamped
+   * ops still verify); any other install puts the identity in the admin's
+   * 'bootstrap' keyring key (created or updated in place). Note: a node
+   * identity key still cannot double as an ORDINARY user keyring key (C's
+   * Audit H-1 exclusivity) — register users with their OWN keys.
    */
   setNodeKey(scheme: DispatchScheme, secretKeyHex: string,
              publicKeyHex: string): void;
-  // LEGACY-SEAM caveat after a PQ re-key: the legacy wrapper seams —
-  // createTrigger, the OT appliers (otInsertText/otDeleteRange/otApplyStyle/
-  // otMergeSpans/otSplitSpan and the ordered-set sugar, all through the
-  // internal OtOpExecute path) and reportEquivocation (defineOperationType
-  // shares the idiom) — still sign with the wrapper's own minted secp256k1
-  // pair (getNodeKey()'s ECDSA material), NOT with the machine's
-  // scheme-tagged identity. After setNodeKey re-keys the machine to
-  // 'ecdsa-p384' or 'mldsa65', ops these seams mint still carry a 64-byte
-  // ECDSA signature that the machine — and every peer under scheme-gated
-  // verify (crypto_verify_operation_auth_v2) — REFUSES: fail-closed by
-  // construction, never accepted unauthenticated. Until Phase 3b
-  // scheme-tags the legacy seams, sign through signEx (key_id + scheme)
-  // or re-key back to 'ecdsa-secp256k1' before using them.
+  // IDENTITY-GATED SEAMS (Phase 3b): createTrigger, the OT appliers
+  // (otInsertText/otDeleteRange/otApplyStyle/otMergeSpans/otSplitSpan and
+  // the ordered-set sugar, all through the internal OtOpExecute path),
+  // reportEquivocation and defineOperationType sign with the machine's
+  // INSTALLED node identity (scheme-tagged ops via crypto_dispatch_sign op
+  // wire v7) — NOT with the wrapper's minted secp pair. The old PQ-rekey
+  // fail-closed limitation is GONE: after setNodeKey re-keys the machine to
+  // 'ecdsa-p384' or 'mldsa65', these seams sign AND execute (the executor's
+  // scheme-gated verify accepts the stamped op). Byte-compat: on a
+  // keyring-less secp256k1 mint the seams keep the pre-v7 legacy shape
+  // (unstamped sig_scheme + 64-byte r||s block) — byte-identical signing
+  // serialization to the pre-Phase-3b seams. setNodeKey completes the
+  // re-key by re-keying the bootstrap admin's registered capability (the
+  // register_user H-1 exception: for the bootstrap admin those are the same
+  // key by design), so the admin id's registry always verifies these ops.
+  // Note: on a machine whose admin now carries a keyring (any PQ re-key,
+  // or an explicit keyring registration), the seams scheme-stamp ops and
+  // the admin can no longer authorize UNSTAMPED legacy ops (the C R7-04
+  // rule). Borrowed (spawned) child wrappers still refuse: no minted key,
+  // no signing seams.
   /** Subscribe to state-change events ('change' only). Returns an off() function. */
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;
   getUser(userId: string): UserInfo | undefined;
@@ -1673,6 +1705,11 @@ export interface Node {
    * SIGNATURE-tampered image parses; only malformed STRUCTURE refuses with
    * a loud 'malformed' error, never a partial parse). Stamps ride as
    * numbers (JS safe-integer range).
+   *
+   * Phase 3b wire note: a v3 scheme-tagged attestation (P-384/ML-DSA
+   * signature) parses fine but will NOT attach — addAttestation stays
+   * secp-exact (signature_len != 64 refuses, typed error); PQ attestation
+   * attach is a follow-on (Phase 3b bindings work).
    */
   attestationFromWire(wire: Buffer): AttestationFields;
 

@@ -2150,6 +2150,13 @@ public:
   }
 
 private:
+  // LEGACY-MINT COMPAT (Phase 3b Task 5b): the wrapper's own mint-time
+  // secp256k1 pair. Signing surfaces now use the machine's INSTALLED
+  // identity (state_node_* accessors through the dispatch layer); node_key_
+  // remains only as (a) the adopted-child seam gate (a borrowed wrapper
+  // carries no own key and still refuses) and (b) the getNodeKey legacy
+  // export shape. After a non-secp setNodeKey re-key it no longer matches
+  // the live identity — nothing signs with it.
   ecdsa_keypair_t* node_key_;
   attribute_machine_t* am_;
   std::string admin_id_;
@@ -2746,6 +2753,18 @@ private:
                                              public_key.data(),
                                              public_key_size);
     if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    // Phase 3b Task 5b: the bootstrap admin's registered capability IS the
+    // node identity by design (the register_user H-1 exception), so the
+    // install re-keys that registration too — otherwise the identity-gated
+    // wrapper seams (createTrigger/reportEquivocation/OT appliers/
+    // defineOperationType) would sign ops the machine's own verifier
+    // refuses. On a keyring-less secp admin this rewrites the fixed 33-byte
+    // slot (no keyring, legacy unstamped ops still verify — the pre-3b
+    // behavior); any other shape installs the identity as the admin's
+    // 'bootstrap' keyring key (created or updated in place), which switches
+    // the wrapper seams to scheme-stamped ops under R7-04.
+    rc = attribute_machine_admin_track_node_identity(am_);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
     return env.Undefined();
   }
 
@@ -3055,7 +3074,11 @@ private:
         item->writer[0] == '\0')
       throw crabs_error(env, CRABS_ERR_INVALID_PARAM,
           "reportEquivocation: item is not a sovereign item with a writer");
-    if (node_key_ == nullptr)
+    // Adopted children carry no own node key (A10-M3): refuse at the gate
+    // exactly as before. Minted machines sign with the INSTALLED identity
+    // (Phase 3b Task 5b) — node_key_ is legacy-mint compat only.
+    if (node_key_ == nullptr || am_ == nullptr ||
+        !am_->base_state.node_key_valid)
       throw Napi::Error::New(env,
           "reportEquivocation: this machine carries no own node key");
 
@@ -3120,23 +3143,10 @@ private:
     if (signer_user != NULL) {
       op->signer_key_version = signer_user->key_version;
     }
-    serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    if (ser == NULL) {
-      operation_destroy(op);
-      throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR,
-                        "reportEquivocation");
-    }
-    // Sign into a stack buffer, then store on the op's heap signature block
-    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
-    // signature are unchanged from the pre-v7 behavior.
-    uint8_t signature_buffer[CRABS_SIG_SIZE];
-    crabs_error_e rc = crypto_ecdsa_sign(node_key_->private_key, ser->data,
-                                         ser->len, signature_buffer);
-    if (rc == CRABS_SUCCESS) {
-      rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
-    }
-    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
-    serialized_buffer_destroy(ser);
+    // Phase 3b Task 5b: sign with the machine's INSTALLED identity (scheme-
+    // tagged for PQ identities; the legacy unstamped 64-byte shape on a
+    // keyring-less secp mint, byte-identical to the pre-Phase-3b seams).
+    crabs_error_e rc = _sign_with_installed_identity(op);
     if (rc != CRABS_SUCCESS) {
       operation_destroy(op);
       throw crabs_error(env, rc, "reportEquivocation");
@@ -3970,7 +3980,11 @@ private:
     if (wire_size == 0)
       throw crabs_error(env, CRABS_ERR_INTERNAL, ctx);
 
-    if (node_key_ == nullptr)
+    // Adopted children carry no own node key (A10-M3): refuse at the gate
+    // exactly as before. Minted machines sign with the INSTALLED identity
+    // (Phase 3b Task 5b) — node_key_ is legacy-mint compat only.
+    if (node_key_ == nullptr || am_ == nullptr ||
+        !am_->base_state.node_key_valid)
       throw Napi::Error::New(env,
           std::string(ctx) + ": this machine carries no own node key");
     operation_t* op = operation_create(CRABS_OP_EXECUTE_OT);
@@ -4000,22 +4014,10 @@ private:
     if (signer_user != NULL) {
       op->signer_key_version = signer_user->key_version;
     }
-    serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    if (ser == NULL) {
-      operation_destroy(op);
-      throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, ctx);
-    }
-    // Sign into a stack buffer, then store on the op's heap signature block
-    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
-    // signature are unchanged from the pre-v7 behavior.
-    uint8_t signature_buffer[CRABS_SIG_SIZE];
-    crabs_error_e rc = crypto_ecdsa_sign(node_key_->private_key, ser->data,
-                                         ser->len, signature_buffer);
-    if (rc == CRABS_SUCCESS) {
-      rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
-    }
-    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
-    serialized_buffer_destroy(ser);
+    // Phase 3b Task 5b: sign with the machine's INSTALLED identity (scheme-
+    // tagged for PQ identities; the legacy unstamped 64-byte shape on a
+    // keyring-less secp mint, byte-identical to the pre-Phase-3b seams).
+    crabs_error_e rc = _sign_with_installed_identity(op);
     if (rc != CRABS_SUCCESS) {
       operation_destroy(op);
       throw crabs_error(env, rc, (std::string(ctx) + " sign").c_str());
@@ -4394,16 +4396,79 @@ private:
     return ot_op;
   }
 
-  // PQ-REKEY caveat (d.ts mirrors this): the legacy wrapper seams — this
-  // helper's doc/tree appliers, the ordered-set sugar OrderedSetApply,
-  // createTrigger, defineOperationType and reportEquivocation — sign with
-  // the wrapper's own minted secp256k1 pair (node_key_), NOT the machine's
-  // scheme-tagged identity. After a setNodeKey re-key to 'ecdsa-p384' or
-  // 'mldsa65', ops minted here still carry a 64-byte ECDSA signature that
-  // scheme-gated verify (crypto_verify_operation_auth_v2) refuses —
-  // fail-closed by construction. Phase 3b will scheme-tag the seams.
+  // Phase 3b Task 5b: sign `op` with the machine's INSTALLED node identity
+  // (state_node_private_key/state_node_sig_scheme via the accessors) — NOT
+  // with the wrapper's own minted node_key_ pair, which remains only for
+  // legacy-mint compat and as the adopted-child seam gate. Call after the
+  // site's HLC + signer_key_version stamping, before execute.
+  //
+  // Stamp rule (op-wire v7): the signed canonical form CARRIES the scheme
+  // byte (serialization.c signing field 14), so stamping changes the signed
+  // bytes. The pre-v7 legacy shape — op->sig_scheme left SCHEME_UNSPECIFIED
+  // plus a 64-byte r||s block verified on the fixed-slot path — is kept
+  // ONLY for a secp256k1 identity whose signer admin carries NO keyring:
+  // the default wrapper mint, where these seams' produced op bytes are
+  // byte-identical to the pre-Phase-3b seams (the dispatch layer resolves
+  // to the same crypto_ecdsa_sign primitive). Everything else — a P-384/
+  // ML-DSA identity, or a re-keyed machine whose admin holds a keyring
+  // (attribute_machine_admin_track_node_identity installs the new identity
+  // as the admin's keyring capability) — stamps op->sig_scheme so the v2
+  // scheme-aware verify (crypto_verify_operation_auth_v2) re-serializes
+  // bitwise-identical bytes and resolves the signer's keyring key.
+  crabs_error_e _sign_with_installed_identity(operation_t* op) {
+    if (op == NULL) return CRABS_ERR_INVALID_PARAM;
+    if (am_ == NULL || !am_->base_state.node_key_valid)
+      return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    signature_scheme_e identity_scheme =
+        static_cast<signature_scheme_e>(
+            state_node_sig_scheme(&am_->base_state));
+    uint32_t secret_len = 0;
+    const uint8_t* secret =
+        state_node_private_key(&am_->base_state, &secret_len);
+    if (secret == NULL || secret_len == 0)
+      return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
 
-  // Compose, node-key-sign and execute ONE OT op through the machine
+    bool stamp_scheme = identity_scheme != ECDSA_SECP256K1;
+    if (!stamp_scheme) {
+      user_t* admin_user = attribute_machine_find_user(am_, op->signer_id);
+      stamp_scheme = admin_user != NULL && admin_user->keys != NULL;
+    }
+    if (stamp_scheme) {
+      op->sig_scheme = identity_scheme;
+    }
+
+    const uint32_t signature_cap =
+        crypto_dispatch_signature_size(identity_scheme);
+    if (signature_cap == 0) return CRABS_ERR_INVALID_PARAM;
+    serialized_buffer_t* ser = crabs_serialize_for_signing(op);
+    if (ser == NULL) return CRABS_ERR_SERIALIZATION_ERROR;
+    // get_clear_memory aborts on OOM (the allocator's contract), so there
+    // is no NULL path to guard here (the C wasm binding relies on the same
+    // contract for its staging buffers).
+    uint8_t* signature =
+        static_cast<uint8_t*>(get_clear_memory(signature_cap));
+    uint32_t signature_len = 0;
+    crabs_error_e rc = crypto_dispatch_sign(
+        identity_scheme, secret, secret_len, ser->data, (uint32_t)ser->len,
+        signature, signature_cap, &signature_len);
+    // Defensive: the dispatcher guarantees the registry-exact signature
+    // size; an unstamped legacy shape must also stay the fixed 64-byte
+    // block the fixed-slot verify path reads.
+    if (rc == CRABS_SUCCESS && (signature_len == 0 ||
+                                (!stamp_scheme &&
+                                 signature_len != CRABS_SIG_SIZE))) {
+      rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    }
+    if (rc == CRABS_SUCCESS) {
+      rc = operation_signature_set(op, signature, signature_len);
+    }
+    OPENSSL_cleanse(signature, signature_cap);
+    free(signature);
+    serialized_buffer_destroy(ser);
+    return rc;
+  }
+
+  // Compose, identity-sign and execute ONE OT op through the machine
   // executor — the tail shared by the document and tree appliers (the
   // ordered-set sugar OrderedSetApply carries its own copy of this).
   void OtOpExecute(const Napi::CallbackInfo& info, const char* ctx,
@@ -4419,7 +4484,11 @@ private:
     if (wire_size == 0)
       throw crabs_error(env, CRABS_ERR_INTERNAL, ctx);
 
-    if (node_key_ == nullptr)
+    // Adopted children carry no own node key (A10-M3): refuse at the gate
+    // exactly as before. Minted machines sign with the INSTALLED identity
+    // (Phase 3b Task 5b) — node_key_ is legacy-mint compat only.
+    if (node_key_ == nullptr || am_ == nullptr ||
+        !am_->base_state.node_key_valid)
       throw Napi::Error::New(env,
           std::string(ctx) + ": this machine carries no own node key");
     operation_t* op = operation_create(CRABS_OP_EXECUTE_OT);
@@ -4449,22 +4518,10 @@ private:
     if (signer_user != NULL) {
       op->signer_key_version = signer_user->key_version;
     }
-    serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    if (ser == NULL) {
-      operation_destroy(op);
-      throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, ctx);
-    }
-    // Sign into a stack buffer, then store on the op's heap signature block
-    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
-    // signature are unchanged from the pre-v7 behavior.
-    uint8_t signature_buffer[CRABS_SIG_SIZE];
-    crabs_error_e rc = crypto_ecdsa_sign(node_key_->private_key, ser->data,
-                                         ser->len, signature_buffer);
-    if (rc == CRABS_SUCCESS) {
-      rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
-    }
-    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
-    serialized_buffer_destroy(ser);
+    // Phase 3b Task 5b: sign with the machine's INSTALLED identity (scheme-
+    // tagged for PQ identities; the legacy unstamped 64-byte shape on a
+    // keyring-less secp mint, byte-identical to the pre-Phase-3b seams).
+    crabs_error_e rc = _sign_with_installed_identity(op);
     if (rc != CRABS_SUCCESS) {
       operation_destroy(op);
       throw crabs_error(env, rc, (std::string(ctx) + " sign").c_str());
@@ -5554,29 +5611,18 @@ private:
       op->signer_key_version = signer_user->key_version;
     }
 
-    // Sign with node key — adopted child wrappers carry no own key (A10-M3).
-    if (node_key_ == nullptr) {
+    // Adopted child wrappers carry no own key (A10-M3) — the gate keeps
+    // that refusal; the signing itself uses the machine's INSTALLED identity
+    // (Phase 3b Task 5b; node_key_ is legacy-mint compat only).
+    if (node_key_ == nullptr || am_ == nullptr ||
+        !am_->base_state.node_key_valid) {
       operation_destroy(op);
       throw Napi::Error::New(env,
         "createTrigger: this machine carries no own node key");
     }
-    serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    if (ser == nullptr) {
-      operation_destroy(op);
-      throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "createTrigger");
-    }
-    // Sign into a stack buffer, then store on the op's heap signature block
-    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
-    // signature are unchanged from the pre-v7 behavior.
-    uint8_t signature_buffer[CRABS_SIG_SIZE];
-    crabs_error_e sign_rc = crypto_ecdsa_sign(node_key_->private_key,
-                                              ser->data, ser->len,
-                                              signature_buffer);
-    if (sign_rc == CRABS_SUCCESS) {
-      sign_rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
-    }
-    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
-    serialized_buffer_destroy(ser);
+    // Phase 3b Task 5b: scheme-tagged for PQ identities; the unstamped
+    // 64-byte legacy shape on a keyring-less secp mint (byte-identical).
+    crabs_error_e sign_rc = _sign_with_installed_identity(op);
     if (sign_rc != CRABS_SUCCESS) {
       operation_destroy(op);
       throw crabs_error(env, sign_rc, "createTrigger");
@@ -5723,28 +5769,18 @@ private:
       op->signer_key_version = signer_user->key_version;
     }
 
-    if (node_key_ == nullptr) {
+    // Adopted child wrappers carry no own key (A10-M3) — the gate keeps
+    // that refusal; the signing itself uses the machine's INSTALLED identity
+    // (Phase 3b Task 5b; node_key_ is legacy-mint compat only).
+    if (node_key_ == nullptr || am_ == nullptr ||
+        !am_->base_state.node_key_valid) {
       operation_destroy(op);
       throw Napi::Error::New(env,
         "defineOperationType: this machine carries no own node key");
     }
-    serialized_buffer_t* ser = crabs_serialize_for_signing(op);
-    if (ser == nullptr) {
-      operation_destroy(op);
-      throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, "defineOperationType");
-    }
-    // Sign into a stack buffer, then store on the op's heap signature block
-    // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA
-    // signature are unchanged from the pre-v7 behavior.
-    uint8_t signature_buffer[CRABS_SIG_SIZE];
-    crabs_error_e sign_rc = crypto_ecdsa_sign(node_key_->private_key,
-                                              ser->data, ser->len,
-                                              signature_buffer);
-    if (sign_rc == CRABS_SUCCESS) {
-      sign_rc = operation_signature_set(op, signature_buffer, CRABS_SIG_SIZE);
-    }
-    OPENSSL_cleanse(signature_buffer, CRABS_SIG_SIZE);
-    serialized_buffer_destroy(ser);
+    // Phase 3b Task 5b: scheme-tagged for PQ identities; the unstamped
+    // 64-byte legacy shape on a keyring-less secp mint (byte-identical).
+    crabs_error_e sign_rc = _sign_with_installed_identity(op);
     if (sign_rc != CRABS_SUCCESS) {
       operation_destroy(op);
       throw crabs_error(env, sign_rc, "defineOperationType");

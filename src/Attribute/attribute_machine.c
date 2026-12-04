@@ -659,6 +659,104 @@ crabs_error_e attribute_machine_register_user(attribute_machine_t* am, const cha
   return CRABS_SUCCESS;
 }
 
+// Phase 3b Task 5b: identity-install completion (see attribute_machine.h).
+// The bootstrap admin's registered capability follows the machine's
+// installed node identity — the register_user H-1 exception makes them the
+// same key by design, so an install that would leave a stale registration
+// behind re-keys it here. Callers: both bindings' setNodeKey seams (after
+// state_set_node_key_ex succeeds).
+crabs_error_e attribute_machine_admin_track_node_identity(
+    attribute_machine_t* am) {
+  if (am == NULL || !am->base_state.node_key_valid) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  const signature_scheme_e identity_scheme =
+      (signature_scheme_e)am->base_state.node_identity.sig_scheme;
+  const uint8_t* identity_pk = am->base_state.node_identity.public_key;
+  const uint32_t identity_pk_len = am->base_state.node_identity.public_key_len;
+  if (identity_pk == NULL || identity_pk_len == 0 ||
+      crypto_dispatch_signature_size(identity_scheme) == 0) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  const char* admin_id = am->base_state.config.bootstrap_admin;
+  if (admin_id == NULL || admin_id[0] == '\0') {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  user_t* admin = attribute_machine_find_user(am, admin_id);
+  if (admin == NULL) return CRABS_ERR_RESOURCE_NOT_FOUND;
+
+  if (identity_scheme == ECDSA_SECP256K1 && admin->keys == NULL) {
+    // Legacy registry: the fixed 33-byte slot IS the admin's registration
+    // (the attribute_machine_create mint shape). Re-keying the installed
+    // identity re-keys the slot; NO keyring is created, so the legacy
+    // unstamped op path keeps working exactly as before the rekey.
+    if (identity_pk_len != 33) return CRABS_ERR_INVALID_PARAM;
+    if (memcmp(admin->public_key, identity_pk, 33) != 0) {
+      memcpy(admin->public_key, identity_pk, 33);
+      am->base_state.version++;
+    }
+    return CRABS_SUCCESS;
+  }
+
+  // Scheme-aware registry: the identity lives in the admin's keyring under
+  // the bootstrap default key id. Update IN PLACE when present (a repeated
+  // setNodeKey must not churn key_count against the
+  // CRABS_MAX_KEYS_PER_USER cap the duplicate-id refusal would otherwise
+  // hit) — register fresh when missing.
+  user_key_t* bootstrap_key = user_key_find(admin, CRABS_USER_BOOTSTRAP_KEY_ID);
+  // Slot sync mirrors the register_user_ex convention: only the secp256k1
+  // form has a legacy wire slot (filled with the identity bytes); a non-secp
+  // identity ZEROES the slot so the v20 identity readback (and every
+  // legacy-slot reader) resolves through the keyring, never the stale mint
+  // bytes a pre-rekey machine carried there.
+  bool slot_changed = false;
+  if (identity_scheme == ECDSA_SECP256K1) {
+    slot_changed = memcmp(admin->public_key, identity_pk, 33) != 0;
+    if (slot_changed) memcpy(admin->public_key, identity_pk, 33);
+  } else {
+    for (uint32_t slot_index = 0; slot_index < 33; slot_index++) {
+      if (admin->public_key[slot_index] != 0) {
+        memset(admin->public_key, 0, sizeof(admin->public_key));
+        slot_changed = true;
+        break;
+      }
+    }
+  }
+  if (bootstrap_key != NULL) {
+    if (bootstrap_key->scheme == identity_scheme &&
+        bootstrap_key->public_key_len == identity_pk_len &&
+        memcmp(bootstrap_key->public_key, identity_pk,
+               identity_pk_len) == 0) {
+      // Already aligned: only the slot sync above can have moved bytes.
+      if (slot_changed) am->base_state.version++;
+      return CRABS_SUCCESS;
+    }
+    bootstrap_key->scheme = identity_scheme;
+    memcpy(bootstrap_key->public_key, identity_pk, identity_pk_len);
+    bootstrap_key->public_key_len = identity_pk_len;
+    // The bootstrap key mirrors the machine's OWN installed identity: a
+    // re-key re-activates it and clears any expiry, otherwise the fresh
+    // identity would install into a dead or expired capability.
+    bootstrap_key->status = KEY_ACTIVE;
+    bootstrap_key->expires_at = 0;
+  } else {
+    const crabs_error_e register_result = user_key_register(
+        admin, CRABS_USER_BOOTSTRAP_KEY_ID, identity_scheme, identity_pk,
+        identity_pk_len, NULL);
+    if (register_result != CRABS_SUCCESS) return register_result;
+  }
+  // Keep the default pointer on the bootstrap key: the v2 Mode-A default-
+  // key resolution and the wrapper stamping rule both assume the identity
+  // capability is the admin's default.
+  if (strcmp(admin->default_key_id, CRABS_USER_BOOTSTRAP_KEY_ID) != 0) {
+    const crabs_error_e default_result =
+        user_key_set_default(admin, CRABS_USER_BOOTSTRAP_KEY_ID);
+    if (default_result != CRABS_SUCCESS) return default_result;
+  }
+  am->base_state.version++;
+  return CRABS_SUCCESS;
+}
+
 // Snapshot v20: scheme-generic registration (see attribute_machine.h). The
 // identity lives in the keyring; the fixed user_t.public_key[33] slot is
 // filled ONLY for ECDSA_SECP256K1 so the legacy ECIES/ECDSA surfaces keep

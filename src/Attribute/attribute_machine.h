@@ -158,6 +158,29 @@ void                  attribute_machine_destroy(attribute_machine_t* am);
 void                  user_destroy(user_t* user);
 void                  attribute_users_destroy_all(attribute_machine_t* am);
 
+// Phase 3b Task 5b: keep the bootstrap admin's REGISTERED capability aligned
+// with the machine's installed node identity. For the bootstrap admin those
+// are the same key by design (the register_user H-1 exception — the admin's
+// registered capability IS the node key), so every identity install that
+// changes the key material must re-key the registration too, or the admin's
+// signed ops would fail verify against the stale registered key.
+//   - A secp256k1 identity + a keyring-LESS admin: the fixed 33-byte
+//     user_t.public_key slot IS the registration; a differing installed
+//     public half rewrites the slot (the attribute_machine_create mint
+//     shape). No keyring is created — legacy unstamped ops keep working
+//     (the pre-scheme-aware setNodeKey behavior).
+//   - Everything else (a non-secp identity, or a secp identity onto an admin
+//     who already carries a keyring): the identity installs as/into the
+//     admin's CRABS_USER_BOOTSTRAP_KEY_ID keyring key — created when
+//     missing, updated in place when present; the key is (re)activated,
+//     expiry cleared, and made the admin's default. NOTE the R7-04
+//     consequence: an admin WITH a keyring can no longer authorize UNSTAMPED
+//     legacy ops — the scheme-tagged seams stamp sig_scheme instead.
+// Requires an installed identity AND a registered bootstrap admin; any other
+// shape refuses without touching the registry. The H-1 exclusivity does NOT
+// apply here (bootstrap-admin exception, same key by design).
+crabs_error_e attribute_machine_admin_track_node_identity(attribute_machine_t* am);
+
 // ============================================================
 // User Operations (§8.4)
 // ============================================================

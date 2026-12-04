@@ -40,6 +40,13 @@ crabs_error_e crypto_hkdf_sha256(const uint8_t* ikm, size_t ikm_len,
 
 crabs_error_e crypto_p384_keypair(uint8_t pk[CRABS_P384_PK_SIZE],
                                   uint8_t sk[CRABS_P384_SK_SIZE]);
+// Derive the compressed public key (49 bytes) from a 48-byte private scalar.
+// The counterpart to crypto_ecdsa_derive_public_key (secp256k1, crypto.h) —
+// lets a custodied P-384 secret re-derive its own identity half instead of
+// forcing callers to carry both halves out-of-band.
+crabs_error_e crypto_p384_derive_public_key(
+    const uint8_t sk[CRABS_P384_SK_SIZE],
+    uint8_t pk_out[CRABS_P384_PK_SIZE]);
 // ECDH(P-384): 48-byte shared secret from our sk and their compressed pk.
 // Invalid/off-curve peer keys fail cleanly (N-3 audit discipline mirrors
 // src/Crypto/crypto.c's crypto_ecdsa_validate_public_key).

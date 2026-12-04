@@ -183,10 +183,13 @@ Phase 3a exposes the PQ crypto core (spec: `docs/superpowers/specs/2026-12-03-po
   `setNodeKey(scheme, secretKeyHex, publicKeyHex)` to install/replace.
   The secret never leaves the C state and identity bytes never travel on
   the snapshot wire — a reload keeps the in-process continuity identity
-  (`deserialize { dropNodeKey: true }` drops even that). After a PQ
-  re-key, the legacy wrapper seams (triggers, OT appliers) still mint
-  secp256k1 signatures the machine refuses — sign via `signEx` or re-key
-  back (fail-closed by construction, never accepted unauthenticated).
+  (`deserialize { dropNodeKey: true }` drops even that). The wrapper op
+  seams (triggers, OT appliers, equivocation reports, define-op) sign with
+  the INSTALLED identity through the dispatch layer — after a PQ re-key
+  they mint scheme-tagged ops the machine's verify accepts (Phase 3b);
+  `setNodeKey` also re-keys the bootstrap admin's registered capability so
+  those ops resolve. On the keyring-less secp256k1 mint the seams keep the
+  legacy unstamped 64-byte shape (byte-identical signing serialization).
 - **PqKeyMaterial** — the fresh typed key surface (`{ scheme, pkHex, skHex }`)
   produced by Dispatch/KeyEnvelope material seams. **`KeyPair` stays
   BYTE-EXACT legacy 65-byte** secp256k1 for every existing caller (frozen).

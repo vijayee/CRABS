@@ -773,6 +773,295 @@ TEST_F(TestCLI, KeyImportFromStdinHidesKeyFromArgv) {
   remove(bad_stdin_path);
 }
 
+// ============================================================
+// Phase 3b Task 5a: scheme-aware node-key import ('key import --scheme').
+// The secp256k1 default stays byte-identical legacy behavior (pinned by the
+// legacy tests above); these cover the p384/mldsa65 shapes: import → reload
+// → trailer verify passes on the SAVED state (signed with the scheme
+// identity), cross-scheme/wrong-key imports fail closed keeping the pending
+// trailer in place, and per-scheme hex lengths are enforced.
+// ============================================================
+
+// Capture the bootstrap admin's custodied SECRET in hex the way an operator
+// holds it out-of-band: node_key for a secp256k1 mint, the keyring's
+// scheme_sk deep copy for a scheme-aware mint.
+static void _cli_test_capture_sk_hex(cli_node_t* node,
+                                     uint32_t expected_secret_len,
+                                     char* out_hex) {
+  if (node->keyring_count > 0 && node->keyring[0].scheme_sk != NULL) {
+    EXPECT_EQ(expected_secret_len, node->keyring[0].scheme_sk_len);
+    cli_bytes_to_hex(node->keyring[0].scheme_sk,
+                     node->keyring[0].scheme_sk_len, out_hex);
+  } else if (node->node_key != NULL) {
+    EXPECT_EQ(expected_secret_len, 32u);
+    cli_bytes_to_hex(node->node_key->private_key, 32, out_hex);
+  } else {
+    FAIL() << "machine carries no capturable signing custody";
+  }
+}
+
+TEST_F(TestCLI, KeyImportP384RoundTripTrailerVerifyOnSavedState) {
+  ASSERT_EQ(cli_node_init_ex(node, "admin", ECDSA_P384), CLI_OK);
+  ASSERT_TRUE(_apply_test_seal_key(node));
+  ASSERT_EQ(cli_cmd_item_add(node, "counter1", "counter"), CLI_OK);
+
+  char sk_hex[CRABS_P384_SK_SIZE * 2 + 1];
+  _cli_test_capture_sk_hex(node, CRABS_P384_SK_SIZE, sk_hex);
+
+  const char* tmp_path = "/tmp/crabs_test_key_import_p384.bin";
+  ASSERT_EQ(cli_node_save(node, tmp_path), CLI_OK);
+
+  // Import the persisted P-384 secret into a fresh load of the snapshot.
+  // The public half is derivable on P-384, so none is passed explicitly.
+  cli_node_t* loaded_node = cli_node_create();
+  ASSERT_NE(loaded_node, nullptr);
+  // The seal key applies BEFORE load so the MSK unseals during the parse.
+  ASSERT_TRUE(_apply_test_seal_key(loaded_node));
+  ASSERT_EQ(cli_node_load(loaded_node, tmp_path), CLI_OK);
+  ASSERT_TRUE(loaded_node->state_sig_pending);
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, ECDSA_P384, sk_hex, NULL),
+            CLI_OK);
+  EXPECT_FALSE(loaded_node->state_sig_pending);
+  // Scheme-aware install shape: the load-time legacy mint keypair is
+  // released and the state identity carries the imported scheme.
+  EXPECT_EQ(loaded_node->node_key, nullptr);
+  EXPECT_TRUE(loaded_node->attr_machine->base_state.node_key_valid);
+  EXPECT_EQ(state_node_sig_scheme(&loaded_node->attr_machine->base_state),
+            (uint8_t)ECDSA_P384);
+  // Custody is scheme-tagged under the matching user id.
+  ASSERT_GE(loaded_node->keyring_count, 1u);
+  EXPECT_NE(loaded_node->keyring[0].scheme_sk, nullptr);
+  EXPECT_EQ((int)loaded_node->keyring[0].sig_scheme, (int)ECDSA_P384);
+
+  // The custodied secret signs — the op executes and verify accepts.
+  EXPECT_EQ(cli_cmd_item_add(loaded_node, "counter2", "counter"), CLI_OK);
+
+  // Re-save (a P-384-tagged trailer) and prove the trailer lift end to end:
+  // a reload of the SAVED state verifies against the imported key again.
+  const char* tmp_path2 = "/tmp/crabs_test_key_import_p384_2.bin";
+  ASSERT_EQ(cli_node_save(loaded_node, tmp_path2), CLI_OK);
+  cli_node_destroy(loaded_node);
+
+  cli_node_t* reloaded_node = cli_node_create();
+  ASSERT_NE(reloaded_node, nullptr);
+  ASSERT_EQ(cli_node_load(reloaded_node, tmp_path2), CLI_OK);
+  ASSERT_TRUE(reloaded_node->state_sig_pending);
+  EXPECT_EQ(cli_node_load_key_ex(reloaded_node, ECDSA_P384, sk_hex, NULL),
+            CLI_OK);
+  EXPECT_FALSE(reloaded_node->state_sig_pending);
+  cli_node_destroy(reloaded_node);
+  remove(tmp_path);
+  remove(tmp_path2);
+}
+
+TEST_F(TestCLI, KeyImportP384CrossSchemeAndWrongKeyFailClosed) {
+  ASSERT_EQ(cli_node_init_ex(node, "admin", ECDSA_P384), CLI_OK);
+  ASSERT_TRUE(_apply_test_seal_key(node));
+  ASSERT_EQ(cli_cmd_item_add(node, "counter1", "counter"), CLI_OK);
+  const char* tmp_path = "/tmp/crabs_test_key_import_p384_x.bin";
+  ASSERT_EQ(cli_node_save(node, tmp_path), CLI_OK);
+
+  // A secp256k1 key (the legacy import shape) can never verify a P-384
+  // trailer — refuse and KEEP the pending verification alive for a retry.
+  cli_node_t* loaded_node = cli_node_create();
+  ASSERT_NE(loaded_node, nullptr);
+  ASSERT_EQ(cli_node_load(loaded_node, tmp_path), CLI_OK);
+  ASSERT_TRUE(loaded_node->state_sig_pending);
+  EXPECT_EQ(loaded_node->state_sig_scheme, (uint8_t)ECDSA_P384);
+  ecdsa_keypair_t* secp_key = crypto_ecdsa_generate();
+  ASSERT_NE(secp_key, nullptr);
+  char secp_sk_hex[65];
+  cli_bytes_to_hex(secp_key->private_key, 32, secp_sk_hex);
+  crypto_ecdsa_keypair_destroy(secp_key);
+  EXPECT_EQ(cli_node_load_key(loaded_node, secp_sk_hex), CLI_ERR_EXEC);
+  EXPECT_TRUE(loaded_node->state_sig_pending);
+  // The refusal grants no custody at all.
+  EXPECT_EQ(loaded_node->keyring_count, 0u);
+
+  // A genuine P-384 key that did not sign the snapshot is refused too.
+  uint8_t other_pk[CRABS_P384_PK_SIZE];
+  uint8_t other_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_p384_keypair(other_pk, other_sk));
+  char other_sk_hex[CRABS_P384_SK_SIZE * 2 + 1];
+  cli_bytes_to_hex(other_sk, CRABS_P384_SK_SIZE, other_sk_hex);
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, ECDSA_P384, other_sk_hex, NULL),
+            CLI_ERR_EXEC);
+  EXPECT_TRUE(loaded_node->state_sig_pending);
+  cli_node_destroy(loaded_node);
+  remove(tmp_path);
+}
+
+TEST_F(TestCLI, KeyImportHexLengthPerSchemeEnforced) {
+  ASSERT_EQ(cli_node_init_ex(node, "admin", ECDSA_P384), CLI_OK);
+  ASSERT_TRUE(_apply_test_seal_key(node));
+  const char* tmp_path = "/tmp/crabs_test_key_import_p384_len.bin";
+  ASSERT_EQ(cli_node_save(node, tmp_path), CLI_OK);
+
+  cli_node_t* loaded_node = cli_node_create();
+  ASSERT_NE(loaded_node, nullptr);
+  ASSERT_EQ(cli_node_load(loaded_node, tmp_path), CLI_OK);
+  ASSERT_TRUE(loaded_node->state_sig_pending);
+
+  // The legacy 64-hex shape is too short for a P-384 secret (96 hex chars).
+  char short_hex[65];
+  memset(short_hex, 'a', 64);
+  short_hex[64] = '\0';
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, ECDSA_P384, short_hex, NULL),
+            CLI_ERR_ARGS);
+  // Valid-length input is still refused when it is not hex text.
+  char bad_nibble[CRABS_P384_SK_SIZE * 2 + 1];
+  memset(bad_nibble, 'g', CRABS_P384_SK_SIZE * 2);
+  bad_nibble[CRABS_P384_SK_SIZE * 2] = '\0';
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, ECDSA_P384, bad_nibble, NULL),
+            CLI_ERR_ARGS);
+  // An unknown scheme id carries no registry sizes and refuses outright.
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, (signature_scheme_e)0x7A,
+                                 short_hex, NULL), CLI_ERR_ARGS);
+  // The refusals keep the pending trailer in place (nothing consumed it).
+  EXPECT_TRUE(loaded_node->state_sig_pending);
+  cli_node_destroy(loaded_node);
+  remove(tmp_path);
+}
+
+TEST_F(TestCLI, KeyImportMldsaRequiresPublicHalfAndProbesPairing) {
+  ASSERT_EQ(cli_node_init_ex(node, "admin", DILITHIUM_3), CLI_OK);
+  ASSERT_TRUE(_apply_test_seal_key(node));
+  ASSERT_EQ(cli_cmd_item_add(node, "counter1", "counter"), CLI_OK);
+  char sk_hex[CRABS_MLDSA65_SK_SIZE * 2 + 1];
+  _cli_test_capture_sk_hex(node, CRABS_MLDSA65_SK_SIZE, sk_hex);
+  // The machine's public half readback (identity-level, not custody-level).
+  uint32_t identity_pk_len = 0;
+  const uint8_t* identity_pk =
+      state_node_public_key(&node->attr_machine->base_state, &identity_pk_len);
+  ASSERT_NE(identity_pk, nullptr);
+  ASSERT_EQ(identity_pk_len, (uint32_t)CRABS_MLDSA65_PK_SIZE);
+  char pk_hex[CRABS_MLDSA65_PK_SIZE * 2 + 1];
+  cli_bytes_to_hex(identity_pk, identity_pk_len, pk_hex);
+
+  const char* tmp_path = "/tmp/crabs_test_key_import_mldsa.bin";
+  ASSERT_EQ(cli_node_save(node, tmp_path), CLI_OK);
+
+  cli_node_t* loaded_node = cli_node_create();
+  ASSERT_NE(loaded_node, nullptr);
+  // The seal key applies BEFORE load so the MSK unseals during the parse.
+  ASSERT_TRUE(_apply_test_seal_key(loaded_node));
+  ASSERT_EQ(cli_node_load(loaded_node, tmp_path), CLI_OK);
+  ASSERT_TRUE(loaded_node->state_sig_pending);
+
+  // ML-DSA-65 has no public-half derivation: a missing public half refuses
+  // BEFORE any custody work.
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, DILITHIUM_3, sk_hex, NULL),
+            CLI_ERR_ARGS);
+  EXPECT_TRUE(loaded_node->state_sig_pending);
+  // A wrong-length public half refuses as args as well.
+  std::string short_pk_hex = std::string(pk_hex).substr(0, 64);
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, DILITHIUM_3, sk_hex,
+                                 short_pk_hex.c_str()), CLI_ERR_ARGS);
+  EXPECT_TRUE(loaded_node->state_sig_pending);
+  // A mismatched pair — a VALID ML-DSA public half of a DIFFERENT key —
+  // fails the pairing probe and refuses fail-closed.
+  uint8_t other_pk[CRABS_MLDSA65_PK_SIZE];
+  uint8_t other_sk[CRABS_MLDSA65_SK_SIZE];
+  ASSERT_EQ(CRABS_SUCCESS, crypto_mldsa65_keypair(other_pk, other_sk));
+  char other_pk_hex[CRABS_MLDSA65_PK_SIZE * 2 + 1];
+  cli_bytes_to_hex(other_pk, CRABS_MLDSA65_PK_SIZE, other_pk_hex);
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, DILITHIUM_3, sk_hex,
+                                 other_pk_hex), CLI_ERR_EXEC);
+  EXPECT_TRUE(loaded_node->state_sig_pending);
+
+  // The honest pair imports, clears the pending trailer, and the machine
+  // signs through the imported identity.
+  EXPECT_EQ(cli_node_load_key_ex(loaded_node, DILITHIUM_3, sk_hex, pk_hex),
+            CLI_OK);
+  EXPECT_FALSE(loaded_node->state_sig_pending);
+  EXPECT_EQ(loaded_node->node_key, nullptr);
+  EXPECT_EQ(state_node_sig_scheme(&loaded_node->attr_machine->base_state),
+            (uint8_t)DILITHIUM_3);
+  EXPECT_EQ(cli_cmd_item_add(loaded_node, "counter2", "counter"), CLI_OK);
+
+  // Re-save + re-import round trip on the ML-DSA-tagged trailer.
+  const char* tmp_path2 = "/tmp/crabs_test_key_import_mldsa_2.bin";
+  ASSERT_EQ(cli_node_save(loaded_node, tmp_path2), CLI_OK);
+  cli_node_destroy(loaded_node);
+  cli_node_t* reloaded_node = cli_node_create();
+  ASSERT_NE(reloaded_node, nullptr);
+  ASSERT_EQ(cli_node_load(reloaded_node, tmp_path2), CLI_OK);
+  ASSERT_TRUE(reloaded_node->state_sig_pending);
+  EXPECT_EQ(cli_node_load_key_ex(reloaded_node, DILITHIUM_3, sk_hex, pk_hex),
+            CLI_OK);
+  EXPECT_FALSE(reloaded_node->state_sig_pending);
+  cli_node_destroy(reloaded_node);
+  remove(tmp_path);
+  remove(tmp_path2);
+}
+
+// Dispatch wiring: the bare positional form stays the legacy secp256k1
+// import (end to end), a wrongly-sized secret under '--scheme p384' is
+// refused as ARGS without touching the pending trailer, and the true p384
+// secret imports through the --scheme route.
+TEST_F(TestCLI, KeyImportDispatchSchemeOptionRoutesThroughEx) {
+  // Setup: secp256k1 machine + its secret in the legacy argv form.
+  ASSERT_EQ(cli_node_init(node, "admin"), CLI_OK);
+  ASSERT_TRUE(_apply_test_seal_key(node));
+  char node_private_key_hex[65];
+  cli_bytes_to_hex(node->node_key->private_key, 32, node_private_key_hex);
+  const char* secp_path = "/tmp/crabs_test_import_dispatch_secp.bin";
+  ASSERT_EQ(cli_node_save(node, secp_path), CLI_OK);
+
+  // Setup: a p384 machine + its scheme-exact secret (a fresh node — the
+  // fixture node is already initialized as the secp machine above).
+  cli_node_t* mint_node = cli_node_create();
+  ASSERT_NE(mint_node, nullptr);
+  ASSERT_EQ(cli_node_init_ex(mint_node, "admin", ECDSA_P384), CLI_OK);
+  ASSERT_TRUE(_apply_test_seal_key(mint_node));
+  char p384_sk_hex[CRABS_P384_SK_SIZE * 2 + 1];
+  _cli_test_capture_sk_hex(mint_node, CRABS_P384_SK_SIZE, p384_sk_hex);
+  const char* p384_path = "/tmp/crabs_test_import_dispatch_p384.bin";
+  ASSERT_EQ(cli_node_save(mint_node, p384_path), CLI_OK);
+  cli_node_destroy(mint_node);
+
+  // Dispatch: no options — the legacy secp import still works end to end.
+  cli_node_t* loaded_node = cli_node_create();
+  ASSERT_NE(loaded_node, nullptr);
+  ASSERT_EQ(cli_node_load(loaded_node, secp_path), CLI_OK);
+  ASSERT_TRUE(loaded_node->state_sig_pending);
+  char* secp_import_argv[] = {(char*)"crabs_node", (char*)"key",
+                              (char*)"import", node_private_key_hex};
+  EXPECT_EQ(cli_dispatch(loaded_node, 4, secp_import_argv), CLI_OK);
+  EXPECT_FALSE(loaded_node->state_sig_pending);
+  EXPECT_TRUE(loaded_node->attr_machine->base_state.node_key_valid);
+  cli_node_destroy(loaded_node);
+
+  // Dispatch: a 64-hex secret under '--scheme p384' is a length refusal.
+  cli_node_t* pending_node = cli_node_create();
+  ASSERT_NE(pending_node, nullptr);
+  ASSERT_EQ(cli_node_load(pending_node, p384_path), CLI_OK);
+  ASSERT_TRUE(pending_node->state_sig_pending);
+  char* wrong_p384_argv[] = {(char*)"crabs_node", (char*)"key",
+                             (char*)"import", (char*)"--scheme",
+                             (char*)"p384", node_private_key_hex};
+  EXPECT_EQ(cli_dispatch(pending_node, 6, wrong_p384_argv), CLI_ERR_ARGS);
+  EXPECT_TRUE(pending_node->state_sig_pending);
+  cli_node_destroy(pending_node);
+
+  // Dispatch: the true p384 secret imports through the --scheme route.
+  cli_node_t* p384_node = cli_node_create();
+  ASSERT_NE(p384_node, nullptr);
+  ASSERT_EQ(cli_node_load(p384_node, p384_path), CLI_OK);
+  ASSERT_TRUE(p384_node->state_sig_pending);
+  char* p384_import_argv[] = {(char*)"crabs_node", (char*)"key",
+                              (char*)"import", (char*)"--scheme",
+                              (char*)"p384", p384_sk_hex};
+  EXPECT_EQ(cli_dispatch(p384_node, 6, p384_import_argv), CLI_OK);
+  EXPECT_FALSE(p384_node->state_sig_pending);
+  EXPECT_EQ(state_node_sig_scheme(&p384_node->attr_machine->base_state),
+            (uint8_t)ECDSA_P384);
+  cli_node_destroy(p384_node);
+
+  remove(secp_path);
+  remove(p384_path);
+}
+
 TEST_F(TestCLI, LoadLegacyUnsignedStateStillWorks) {
   ASSERT_EQ(cli_node_init(node, "admin"), CLI_OK);
   ASSERT_EQ(cli_cmd_item_add(node, "counter1", "counter"), CLI_OK);

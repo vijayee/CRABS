@@ -5,6 +5,13 @@
  * (attestation_t, src/Lineage/lineage.h) parsed out of attest's wire image,
  * ready for Operation.addAttestation. Signature carries the parent's ECDSA
  * over the body; the chain-TIP version stamp rides in parentKeyVersion.
+ *
+ * Phase 3b wire note: the attestation wire may now carry v3 scheme-tagged
+ * signatures (P-384/ML-DSA parent identities alongside the classic
+ * secp256k1 form). These wrapper surfaces remain secp-exact — attach
+ * (Operation.addAttestation) still refuses signature_len != 64 with the
+ * typed error — so a scheme-tagged attestation parses but will not attach
+ * here; PQ attestation attach is a follow-on (Phase 3b bindings work).
  */
 export interface AttestationFields {
   parentId: string;
@@ -432,6 +439,10 @@ export interface Operation {
    * ride the op WIRE (format v5+) but are NOT part of the canonical signing
    * form. Set BEFORE signing. Chainable.
    */
+  // Phase 3b wire note: the wire may now carry v3 scheme-tagged
+  // attestations (P-384/ML-DSA signatures), but attach stays secp-exact —
+  // a signature_len != 64 refuses with the typed error. PQ attestation
+  // attach is a follow-on (Phase 3b bindings work).
   addAttestation(attestation: AttestationFields): this;
   /**
    * Op format version this op carries. Fresh ops report the build's
@@ -1093,23 +1104,35 @@ export interface Node {
    * check (scheme served, dispatch validator on the public half, deep-copy
    * install) is the C surface's own. Success re-pins the crypto config's
    * sig write scheme to the installed identity (the identity-derived
-   * contract). Replaces an existing identity cleanly (cleanse + swap).
-   * Note: a node identity key cannot double as an ordinary user keyring
-   * key (C's Audit H-1 exclusivity) — register users with their OWN keys.
+   * contract), and — Phase 3b Task 5b — RE-KEYS the bootstrap admin's
+   * registered capability to the installed identity (the register_user H-1
+   * bootstrap-admin exception: for the admin those are the same key by
+   * design). A keyring-less secp admin keeps the fixed-slot registration
+   * (no keyring, legacy unstamped ops still verify); any other install
+   * puts the identity in the admin's 'bootstrap' keyring key (created or
+   * updated in place). Note: a node identity key still cannot double as an
+   * ORDINARY user keyring key (C's Audit H-1 exclusivity) — register users
+   * with their OWN keys.
    */
   setNodeKey(scheme: DispatchScheme, secretKeyHex: string,
              publicKeyHex: string): void;
-  // LEGACY-SEAM caveat after a PQ re-key: the legacy wrapper seams — the
-  // createTrigger-idiom admin ops (defineOperationType, reportEquivocation)
-  // and the OT appliers (otApplyStyle/otDocumentApply/otTreeApply, plus the
-  // otInsertText/otDeleteRange sugar) — sign through crabs_wasm_sign_with_
-  // node_key, which refuses outright (CRABS_ERR_CRYPTOGRAPHIC_ERROR) once
-  // the machine's identity is NOT 'ecdsa-secp256k1'. After setNodeKey
-  // re-keys the machine to 'ecdsa-p384' or 'mldsa65', these seams fail
-  // closed AT SIGN TIME — they mint no ops a scheme-gated verify would
-  // refuse (never accepted unauthenticated). Until Phase 3b scheme-tags
-  // the legacy seams, sign through signEx (key_id + scheme) or re-key back
-  // to 'ecdsa-secp256k1' before using them.
+  // IDENTITY-GATED SEAMS (Phase 3b): the createTrigger-idiom admin ops
+  // (defineOperationType, reportEquivocation) and the OT appliers
+  // (otApplyStyle/otDocumentApply/otTreeApply, plus the otInsertText/
+  // otDeleteRange sugar) sign through crabs_wasm_sign_with_node_key with
+  // the machine's INSTALLED identity — the old secp-only gate is gone and
+  // the seam no longer fail-closes (CRABS_ERR_CRYPTOGRAPHIC_ERROR) on a
+  // PQ identity. After setNodeKey re-keys the machine to 'ecdsa-p384' or
+  // 'mldsa65', these seams sign scheme-tagged ops the machine's own
+  // scheme-gated verify accepts. Byte-compat: on a keyring-less secp256k1
+  // mint the seams keep the legacy unstamped 64-byte shape (unchanged
+  // crabs_wasm_sign_operation route). setNodeKey completes the re-key by
+  // re-keying the bootstrap admin's registered capability (the register_
+  // user H-1 exception: for the bootstrap admin those are the same key by
+  // design). Note: on a machine whose admin now carries a keyring (any PQ
+  // re-key, or an explicit keyring registration) the seams scheme-stamp
+  // ops, and the admin can no longer authorize UNSTAMPED legacy ops (the
+  // C R7-04 rule).
   /** Subscribe to state-change events ('change' only). Returns an
    *  unsubscribe function that removes the listener again. */
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;
@@ -1840,6 +1863,11 @@ export interface Node {
    * SIGNATURE-tampered image parses; only malformed STRUCTURE refuses with
    * a loud 'malformed' error, never a partial parse). Stamps ride as
    * BigInt (the wasm u64 convention).
+   *
+   * Phase 3b wire note: a v3 scheme-tagged attestation (P-384/ML-DSA
+   * signature) parses fine but will NOT attach — addAttestation stays
+   * secp-exact (signature_len != 64 refuses, typed error); PQ attestation
+   * attach is a follow-on (Phase 3b bindings work).
    */
   attestationFromWire(bytes: Uint8Array): AttestationFields;
 

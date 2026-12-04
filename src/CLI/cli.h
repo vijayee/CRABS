@@ -155,6 +155,36 @@ cli_result_e cli_node_load(cli_node_t* node, const char* path);
 // stdin instead of argv, keeping the private key out of the process list and
 // shell history.
 cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex);
+// Phase 3b Task 5a: scheme-aware node-key import ('key import --scheme').
+// `sig_scheme` names the identity scheme the imported secret wields (the
+// ECDSA_SECP256K1 form is exactly cli_node_load — byte-identical legacy
+// behavior). The secret hex must be the scheme's registry-exact length; the
+// public half is DERIVED from the secret where the scheme allows it (secp
+// crypto_ecdsa_derive_public_key, P-384 crypto_p384_derive_public_key). A
+// scheme without public-half derivation (ML-DSA-65 — hash-based, no scalar
+// group) REQUIRES public_key_hex: the exact-size, dispatch-validated public
+// half, which is pairing-probed against the secret (a probe signature over a
+// fixed message must verify) before anything installs. NULL public_key_hex
+// on a derivable scheme derives; on ML-DSA-65 it refuses; an explicit
+// public_key_hex on a DERIVABLE scheme is refused outright (the derived half
+// provably follows the secret).
+// Snapshot v20 trailer lift: the pending trailer verify proceeds when the
+// trailer's scheme equals the imported identity's scheme (cross-scheme
+// imports fail closed and keep the pending verification in place); the
+// trailer signature verifies through the scheme dispatcher at its
+// registry-exact size.
+// Custody is granted to the registered user whose identity matches the
+// imported one — the fixed 33-byte slot for secp256k1, an ACTIVE keyring key
+// for the scheme-aware shapes — falling back to the snapshot's bootstrap
+// admin id when the trailer just verified. A non-secp import replaces the
+// load-time legacy mint entirely (node_key is released to NULL and custody
+// is scheme-tagged, the cli_node_init_ex non-secp shape).
+// Audit L5 stdin form carries over: pass "-" as private_key_hex to read the
+// scheme-exact hex line from stdin instead of argv.
+cli_result_e cli_node_load_key_ex(cli_node_t* node,
+                                    signature_scheme_e sig_scheme,
+                                    const char* private_key_hex,
+                                    const char* public_key_hex);
 // Import the at-rest seal key (64 hex chars, decoded to 32 raw bytes). Once
 // set, cli_node_save persists the ABE MSK sealed under it and cli_node_load
 // unseals a saved MSK with it. Re-import replaces the key wholesale. Stored

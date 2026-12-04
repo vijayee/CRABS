@@ -699,10 +699,12 @@ cli_result_e cli_node_load(cli_node_t* node, const char* path) {
 
 // Audit L5: 'key import -' reads the node private key hex from stdin so the
 // key never appears in argv, the process list, or shell history. Returns a
-// freshly allocated, NUL-terminated line trimmed to exactly 64 hex chars, or
-// NULL on read/parse failure (the line buffer is cleansed across the full
-// getline width before free, so no byte ever escapes cleansing).
-static char* _read_node_key_stdin_line(void) {
+// freshly allocated, NUL-terminated line trimmed to exactly expected_hex_len
+// hex chars (64 for the legacy secp256k1 import; the scheme-exact width for
+// a scheme-aware import), or NULL on read/parse failure (the line buffer is
+// cleansed across the full getline width before free, so no byte ever
+// escapes cleansing).
+static char* _read_node_key_stdin_line(size_t expected_hex_len) {
   char* line = NULL;
   size_t line_capacity = 0;
   ssize_t line_length = getline(&line, &line_capacity, stdin);
@@ -725,7 +727,7 @@ static char* _read_node_key_stdin_line(void) {
     free(line);
     return NULL;
   }
-  if (line_length != 64) {
+  if ((size_t)line_length != expected_hex_len) {
     OPENSSL_cleanse(line, raw_length);
     free(line);
     return NULL;
@@ -742,18 +744,131 @@ static char* _read_node_key_stdin_line(void) {
 // the deserialized state has no matching registered user.
 // Audit L4: every exit path cleanses the decoded private key (and the stdin
 // line buffer, when the '-' form supplied the hex) before returning.
+// Phase 3b Task 5a: the legacy secp256k1 form delegates to cli_node_load_key_ex
+// with the identity scheme named explicitly — byte-identical legacy behavior.
+// The scheme-aware sibling below owns the p384/mldsa65 imports (see cli.h).
+
+// The CLI's error-string rendering of a signature scheme id (the trailer-lift
+// message names the scheme the operator must hold).
+static void _cli_scheme_name(signature_scheme_e sig_scheme, char* out,
+                             size_t out_cap) {
+  const char* scheme_name = "unknown";
+  switch (sig_scheme) {
+    case ECDSA_SECP256K1: scheme_name = "secp256k1"; break;
+    case ECDSA_P384:      scheme_name = "p384";      break;
+    case DILITHIUM_3:     scheme_name = "mldsa65";   break;
+    default: break;
+  }
+  snprintf(out, out_cap, "%s", scheme_name);
+}
+
+// Shared trailer gate of every import path: the loaded snapshot's pending
+// node-key signature (audit M-1) only grants custody once the imported
+// identity's public half verifies it. Snapshot v20 tags the trailer with its
+// scheme, so verification proceeds ONLY when the trailer's scheme equals the
+// imported identity's scheme — a cross-scheme import fails closed and the
+// pending verification stays in place (the operator can retry with the right
+// key rather than mis-verify). The trailer signature is verified through the
+// scheme dispatcher at its registry-exact size. Returns true (clears the
+// pending trailer and re-arms the log barriers) only on a verified match.
+static bool _cli_import_verify_trailer(cli_node_t* node,
+                                       signature_scheme_e sig_scheme,
+                                       const uint8_t* public_half,
+                                       uint32_t public_half_len) {
+  if (node == NULL || public_half == NULL) return false;
+  if (sig_scheme == SCHEME_UNSPECIFIED ||
+      crypto_dispatch_signature_size(sig_scheme) == 0) {
+    return false;
+  }
+  const bool trailer_matches_imported_key =
+      node->state_sig_scheme == (uint8_t)sig_scheme &&
+      node->state_sig_signature_len ==
+          crypto_dispatch_signature_size(sig_scheme) &&
+      node->state_sig_signature != NULL &&
+      node->state_sig_payload != NULL;
+  bool signature_ok = false;
+  if (trailer_matches_imported_key) {
+    if (sig_scheme == ECDSA_SECP256K1) {
+      signature_ok = crypto_ecdsa_verify(public_half,
+                                         node->state_sig_payload,
+                                         node->state_sig_payload_len,
+                                         node->state_sig_signature);
+    } else {
+      signature_ok =
+          crypto_dispatch_verify(sig_scheme, public_half, public_half_len,
+                                 node->state_sig_payload,
+                                 node->state_sig_payload_len,
+                                 node->state_sig_signature,
+                                 node->state_sig_signature_len) ==
+          CRABS_SUCCESS;
+    }
+  }
+  if (!signature_ok) return false;
+
+  free(node->state_sig_payload);
+  node->state_sig_payload = NULL;
+  node->state_sig_payload_len = 0;
+  OPENSSL_cleanse(node->state_sig_signature, node->state_sig_signature_len);
+  free(node->state_sig_signature);
+  node->state_sig_signature = NULL;
+  node->state_sig_signature_len = 0;
+  node->state_sig_scheme = SCHEME_UNSPECIFIED;
+  node->state_sig_pending = false;
+  // Audit H-2: the verified trailer attests the snapshot's log, so its
+  // entries re-arm as replay-watermark barriers. (Ops executed after the
+  // load but before this verification are barrier=true already; merged-in
+  // entries from the same window stay false — fail-closed.)
+  state_restore_log_barriers(&node->attr_machine->base_state);
+  return true;
+}
+
 cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex) {
+  // Legacy entry point: behavior-preserving secp256k1 import (Phase 3b
+  // Task 5a — the default 'key import <hex|->' syntax routes here). The
+  // delegated ex path reproduces this shape exactly: derived 33-byte public
+  // half, a pending ECDSA_SECP256K1 trailer gate, fixed-slot user matching
+  // and the legacy keypair install.
+  return cli_node_load_key_ex(node, ECDSA_SECP256K1, private_key_hex, NULL);
+}
+
+cli_result_e cli_node_load_key_ex(cli_node_t* node,
+                                  signature_scheme_e sig_scheme,
+                                  const char* private_key_hex,
+                                  const char* public_key_hex) {
   if (node == NULL || private_key_hex == NULL) return CLI_ERR_ARGS;
+
+  // Registry-exact secret/public sizes gate the scheme argument itself: an
+  // unknown scheme resolves to zero-size properties and refuses here.
+  const uint32_t secret_len = crypto_dispatch_secret_key_size(sig_scheme);
+  const uint32_t public_len = crypto_dispatch_public_key_size(sig_scheme);
+  if (secret_len == 0 || public_len == 0) return CLI_ERR_ARGS;
+
+  char scheme_name[16];
+  _cli_scheme_name(sig_scheme, scheme_name, sizeof(scheme_name));
+
+  // The public half is DERIVED from the secret wherever the scheme allows
+  // it; an explicit --public-key is meaningful only for a scheme without
+  // derivation (ML-DSA-65). Refuse the explicit half for the derivable
+  // schemes — the public half provably follows the secret there.
+  if (public_key_hex != NULL &&
+      (sig_scheme == ECDSA_SECP256K1 || sig_scheme == ECDSA_P384)) {
+    fprintf(stderr,
+            "ERROR: --public-key has no effect for a %s import (the public "
+            "half is derived from the secret)\n",
+            scheme_name);
+    return CLI_ERR_ARGS;
+  }
 
   // Audit L5 (stdin form): "-" pulls the key material out of argv entirely.
   char* key_line = NULL;
   size_t key_line_len = 0;
   if (strcmp(private_key_hex, "-") == 0) {
-    key_line = _read_node_key_stdin_line();
+    key_line = _read_node_key_stdin_line((size_t)secret_len * 2);
     if (key_line == NULL) {
       fprintf(stderr,
-              "ERROR: expected 64 hex chars for the node private key on "
-              "stdin\n");
+              "ERROR: expected %u hex chars for the node private key on "
+              "stdin\n",
+              secret_len * 2u);
       return CLI_ERR_ARGS;
     }
     key_line_len = strlen(key_line);
@@ -768,11 +883,15 @@ cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex) {
     return CLI_ERR_NOT_INIT;
   }
 
-  uint8_t priv[32];
-  if (cli_hex_to_bytes(private_key_hex, priv, 32) != CLI_OK) {
+  uint8_t priv[CRABS_MAX_SECRET_KEY];
+  if (cli_hex_to_bytes(private_key_hex, priv, secret_len) != CLI_OK) {
     // cli_hex_to_bytes decodes incrementally; a failed parse can leave a
     // partial decode in priv — cleanse it and the stdin line copy.
     OPENSSL_cleanse(priv, sizeof(priv));
+    fprintf(stderr,
+            "ERROR: node private key must be exactly %u hex chars (the "
+            "%u-byte %s secret)\n",
+            secret_len * 2u, secret_len, scheme_name);
     if (key_line != NULL) {
       OPENSSL_cleanse(key_line, key_line_len);
       free(key_line);
@@ -785,10 +904,64 @@ cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex) {
     free(key_line);
   }
 
-  uint8_t pub[33];
-  if (crypto_ecdsa_derive_public_key(priv, pub) != CRABS_SUCCESS) {
-    OPENSSL_cleanse(priv, sizeof(priv));
-    return CLI_ERR_EXEC;
+  uint8_t pub[CRABS_MAX_PUBLIC_KEY];
+  if (sig_scheme == ECDSA_SECP256K1) {
+    if (crypto_ecdsa_derive_public_key(priv, pub) != CRABS_SUCCESS) {
+      OPENSSL_cleanse(priv, sizeof(priv));
+      return CLI_ERR_EXEC;
+    }
+  } else if (sig_scheme == ECDSA_P384) {
+    if (crypto_p384_derive_public_key(priv, pub) != CRABS_SUCCESS) {
+      OPENSSL_cleanse(priv, sizeof(priv));
+      return CLI_ERR_EXEC;
+    }
+  } else {
+    // ML-DSA-65 (and any future scheme without public-half derivation):
+    // the public half is operator-supplied, so the pairing must be proven,
+    // not assumed — a valid PK (dispatch validator, below) that pairs with
+    // a DIFFERENT secret would otherwise install a half-signing identity.
+    uint8_t claimed_pub[CRABS_MAX_PUBLIC_KEY];
+    if (public_key_hex == NULL ||
+        cli_hex_to_bytes(public_key_hex, claimed_pub, public_len) != CLI_OK) {
+      OPENSSL_cleanse(priv, sizeof(priv));
+      fprintf(stderr,
+              "ERROR: %s identity imports require --public-key with exactly "
+              "%u hex chars (the %u-byte public half is not derivable from "
+              "the secret)\n",
+              scheme_name, public_len * 2u, public_len);
+      return CLI_ERR_ARGS;
+    }
+    const bool public_half_valid = crypto_dispatch_validate_public_key(
+        sig_scheme, claimed_pub, public_len);
+    // Pairing probe (the Task-1 lineage idiom): sign a fixed probe message
+    // with the imported secret and verify the probe under the claimed
+    // public half. A scheme whose vtable refuses one direction fails closed.
+    bool pairing_ok = false;
+    if (public_half_valid) {
+      static const uint8_t probe_message[] = "crabs node-key pairing probe";
+      uint8_t probe_sig[CRABS_MAX_SIG_SIZE];
+      uint32_t probe_sig_len = 0;
+      if (crypto_dispatch_sign(sig_scheme, priv, secret_len,
+                               probe_message, sizeof(probe_message) - 1,
+                               probe_sig, sizeof(probe_sig),
+                               &probe_sig_len) == CRABS_SUCCESS &&
+          crypto_dispatch_verify(sig_scheme, claimed_pub, public_len,
+                                 probe_message, sizeof(probe_message) - 1,
+                                 probe_sig, probe_sig_len) == CRABS_SUCCESS) {
+        pairing_ok = true;
+      }
+      OPENSSL_cleanse(probe_sig, sizeof(probe_sig));
+    }
+    if (!pairing_ok) {
+      OPENSSL_cleanse(priv, sizeof(priv));
+      fprintf(stderr,
+              "ERROR: the supplied public half does not pair with the "
+              "imported %s private key\n",
+              scheme_name);
+      return CLI_ERR_EXEC;
+    }
+    memcpy(pub, claimed_pub, public_len);
+    OPENSSL_cleanse(claimed_pub, sizeof(claimed_pub));
   }
 
   // Audit M-1: a loaded snapshot carrying a node-key signature is only
@@ -797,54 +970,51 @@ cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex) {
   // can retry with the correct key.
   bool signature_verified = false;
   if (node->state_sig_pending) {
-    // Snapshot v20: the trailer carries its scheme tag. The imported key is
-    // derived from a 32-byte secp256k1 private half, so only an
-    // ECDSA_SECP256K1 trailer of the exact 64-byte registry size can verify
-    // — any other scheme (a P-384/PQ node signature) fails closed, keeping
-    // the pending verification in place rather than mis-verifying.
-    bool trailer_matches_imported_key =
-        node->state_sig_scheme == (uint8_t)ECDSA_SECP256K1 &&
-        node->state_sig_signature_len == CRABS_SIG_SIZE &&
-        node->state_sig_signature != NULL;
-    if (!trailer_matches_imported_key ||
-        !crypto_ecdsa_verify(pub, node->state_sig_payload,
-                             node->state_sig_payload_len,
-                             node->state_sig_signature)) {
-      OPENSSL_cleanse(priv, 32);
+    if (!_cli_import_verify_trailer(node, sig_scheme, pub, public_len)) {
+      OPENSSL_cleanse(priv, sizeof(priv));
       fprintf(stderr,
               "ERROR: state snapshot signature verification FAILED — the "
               "imported key did not sign this snapshot (the trailer scheme "
-              "must match the imported secp256k1 key); refusing custody\n");
+              "must match the imported %s key); refusing custody\n",
+              scheme_name);
       return CLI_ERR_EXEC;
     }
     signature_verified = true;
-    free(node->state_sig_payload);
-    node->state_sig_payload = NULL;
-    node->state_sig_payload_len = 0;
-    OPENSSL_cleanse(node->state_sig_signature, node->state_sig_signature_len);
-    free(node->state_sig_signature);
-    node->state_sig_signature = NULL;
-    node->state_sig_signature_len = 0;
-    node->state_sig_scheme = SCHEME_UNSPECIFIED;
-    node->state_sig_pending = false;
     printf("State snapshot signature verified against the imported node key.\n");
-    // Audit H-2: the verified trailer attests the snapshot's log, so its
-    // entries re-arm as replay-watermark barriers. (Ops executed after the
-    // load but before this verification are barrier=true already; merged-in
-    // entries from the same window stay false — fail-closed.)
-    state_restore_log_barriers(&node->attr_machine->base_state);
   }
 
-  // Find the registered user whose public key matches the derived key. A
-  // freshly loaded node has no restored user registry (the state format does
-  // not carry it), so for a snapshot whose signature the imported key just
-  // verified, custody the key under the snapshot's bootstrap admin — the
-  // signature proves the imported key is the node key that saved it.
+  // Find the registered user whose identity matches the imported key. A
+  // freshly loaded node has no restored user registry in the legacy shape,
+  // so for a snapshot whose signature the imported key just verified,
+  // custody the key under the snapshot's bootstrap admin — the signature
+  // proves the imported key is the node key that saved it.
+  // secp256k1 matches the fixed 33-byte slot (the legacy registry shape);
+  // every other scheme matches an ACTIVE keyring key of the imported
+  // identity (the scheme-aware registry shape — snapshot v20 wires non-secp
+  // identities through keyrings only).
   const char* custody_id = NULL;
-  for (user_t* u = node->attr_machine->users; u != NULL; u = u->next) {
-    if (memcmp(u->public_key, pub, 33) == 0) {
-      custody_id = u->user_id;
-      break;
+  if (sig_scheme == ECDSA_SECP256K1) {
+    for (user_t* user_entry = node->attr_machine->users;
+         user_entry != NULL; user_entry = user_entry->next) {
+      if (memcmp(user_entry->public_key, pub, 33) == 0) {
+        custody_id = user_entry->user_id;
+        break;
+      }
+    }
+  } else {
+    for (user_t* user_entry = node->attr_machine->users;
+         user_entry != NULL; user_entry = user_entry->next) {
+      for (user_key_t* registered = user_entry->keys; registered != NULL;
+           registered = registered->next) {
+        if (registered->status == KEY_ACTIVE &&
+            (signature_scheme_e)registered->scheme == sig_scheme &&
+            registered->public_key_len == public_len &&
+            memcmp(registered->public_key, pub, public_len) == 0) {
+          custody_id = user_entry->user_id;
+          break;
+        }
+      }
+      if (custody_id != NULL) break;
     }
   }
   if (custody_id == NULL && signature_verified &&
@@ -853,23 +1023,55 @@ cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex) {
   }
   if (custody_id == NULL) {
     OPENSSL_cleanse(priv, sizeof(priv));
+    OPENSSL_cleanse(pub, sizeof(pub));
     return CLI_ERR_EXEC; // no matching user
   }
 
-  // Replace the node key with the imported one.
-  if (node->node_key != NULL) crypto_ecdsa_keypair_destroy(node->node_key);
-  node->node_key = get_clear_memory(sizeof(ecdsa_keypair_t));
-  if (node->node_key == NULL) {
-    OPENSSL_cleanse(priv, 32);
-    return CLI_ERR_EXEC;
-  }
-  memcpy(node->node_key->private_key, priv, 32);
-  memcpy(node->node_key->public_key, pub, 33);
+  if (sig_scheme == ECDSA_SECP256K1) {
+    // Legacy shape: replace the node key with the imported one (the fixed
+    // keypair custody + state install the pre-scheme-aware import used).
+    if (node->node_key != NULL) crypto_ecdsa_keypair_destroy(node->node_key);
+    node->node_key = get_clear_memory(sizeof(ecdsa_keypair_t));
+    if (node->node_key == NULL) {
+      OPENSSL_cleanse(priv, 32);
+      return CLI_ERR_EXEC;
+    }
+    memcpy(node->node_key->private_key, priv, 32);
+    memcpy(node->node_key->public_key, pub, 33);
 
-  state_set_node_key(&node->attr_machine->base_state, priv, pub);
-  // Custody the imported key under the matching user id.
-  cli_node_add_user_key(node, custody_id, node->node_key);
-  OPENSSL_cleanse(priv, 32);
+    state_set_node_key(&node->attr_machine->base_state, priv, pub);
+    // Custody the imported key under the matching user id.
+    cli_node_add_user_key(node, custody_id, node->node_key);
+  } else {
+    // Scheme-aware shape (Phase 3b Task 5a): the state identity is the ONE
+    // live signing identity (cli_node_init_ex's non-secp shape), so the
+    // load-time legacy mint keypair loses its role and is released. Custody
+    // is scheme-tagged (heap secret deep-copied, cleansed on release) under
+    // the matching user id.
+    if (node->node_key != NULL) {
+      crypto_ecdsa_keypair_destroy(node->node_key);
+      node->node_key = NULL;
+    }
+    crabs_error_e install_err = state_set_node_key_ex(
+        &node->attr_machine->base_state,
+        sig_scheme, priv, secret_len, pub, public_len);
+    if (install_err != CRABS_SUCCESS) {
+      OPENSSL_cleanse(priv, sizeof(priv));
+      OPENSSL_cleanse(pub, sizeof(pub));
+      return CLI_ERR_EXEC;
+    }
+    // Custody the imported secret under the matching user id (own cleansed
+    // deep copy — the identity's state copy below never aliases it).
+    cli_result_e custody_status = cli_node_add_user_key_ex(
+        node, custody_id, sig_scheme, priv, secret_len);
+    if (custody_status != CLI_OK) {
+      OPENSSL_cleanse(priv, sizeof(priv));
+      OPENSSL_cleanse(pub, sizeof(pub));
+      return custody_status;
+    }
+  }
+  OPENSSL_cleanse(priv, sizeof(priv));
+  OPENSSL_cleanse(pub, sizeof(pub));
   return CLI_OK;
 }
 
@@ -3049,6 +3251,11 @@ static void _print_raft_usage(void) {
 static void _print_key_usage(void) {
   printf("  key generate                Generate a new ECDSA keypair\n");
   printf("  key import <hex|->          Import the node private key after a load\n");
+  printf("  key import --scheme <scheme> [--public-key <pk_hex>] <hex|->\n");
+  printf("                              Scheme-aware import (secp256k1|p384|mldsa65;\n");
+  printf("                              default secp256k1). The public half is\n");
+  printf("                              derived for EC schemes; mldsa65 requires it\n");
+  printf("                              via --public-key (pairing is probed).\n");
   printf("                              (64 hex chars; '-' reads one line from stdin)\n");
   printf("  key refresh <user_id>       Refresh ABE key for a user\n");
   printf("  key revoke <user_id>        Revoke and rotate keys for a user\n");
@@ -3602,19 +3809,72 @@ cli_result_e cli_dispatch(cli_node_t* node, int argc, char** argv) {
     if (strcmp(sub, "import") == 0) {
       if (argc < 4) {
         printf("Usage: key import <hex|->\n");
+        printf("       key import --scheme secp256k1|p384|mldsa65 "
+               "[--public-key <pk_hex>] <hex|->\n");
+        printf("  Default scheme: secp256k1 (the legacy 64-hex-char form).\n");
+        printf("  p384: 96-hex-char secret; the public half is derived.\n");
+        printf("  mldsa65: 8064-hex-char secret; pass the 3904-hex-char "
+               "public half via --public-key.\n");
+        return CLI_ERR_ARGS;
+      }
+      // Phase 3b Task 5a: scheme-aware options. The bare positional form
+      // stays byte-identical legacy secp256k1 behavior.
+      signature_scheme_e import_scheme = ECDSA_SECP256K1;
+      const char* import_key_hex = NULL;
+      const char* import_public_hex = NULL;
+      for (int arg_index = 3; arg_index < argc; arg_index++) {
+        if (strcmp(argv[arg_index], "--scheme") == 0) {
+          if (arg_index + 1 >= argc) {
+            printf("Error: --scheme needs a value "
+                   "(secp256k1|p384|mldsa65).\n");
+            return CLI_ERR_ARGS;
+          }
+          const char* scheme_word = argv[++arg_index];
+          if (strcmp(scheme_word, "secp256k1") == 0) {
+            import_scheme = ECDSA_SECP256K1;
+          } else if (strcmp(scheme_word, "p384") == 0) {
+            import_scheme = ECDSA_P384;
+          } else if (strcmp(scheme_word, "mldsa65") == 0) {
+            import_scheme = DILITHIUM_3;
+          } else {
+            printf("Error: unknown --scheme '%s' "
+                   "(expected secp256k1, p384, or mldsa65).\n", scheme_word);
+            return CLI_ERR_ARGS;
+          }
+        } else if (strcmp(argv[arg_index], "--public-key") == 0) {
+          if (arg_index + 1 >= argc) {
+            printf("Error: --public-key needs the public-half hex value.\n");
+            return CLI_ERR_ARGS;
+          }
+          import_public_hex = argv[++arg_index];
+        } else if (import_key_hex == NULL &&
+                   (strcmp(argv[arg_index], "-") == 0 ||
+                    argv[arg_index][0] != '-')) {
+          import_key_hex = argv[arg_index];
+        } else {
+          printf("Error: unknown key import argument '%s'.\n",
+                 argv[arg_index]);
+          return CLI_ERR_ARGS;
+        }
+      }
+      if (import_key_hex == NULL) {
+        printf("Usage: key import <hex|->\n");
+        printf("       key import --scheme secp256k1|p384|mldsa65 "
+               "[--public-key <pk_hex>] <hex|->\n");
         return CLI_ERR_ARGS;
       }
       // Audit LOW: a private key on argv is visible in the process list
       // (ps/procfs) for the whole process lifetime. The stdin '-' form
       // avoids that exposure; keep the argv form working but steer
       // operators to the safe form with a one-time warning.
-      if (strcmp(argv[3], "-") != 0) {
+      if (strcmp(import_key_hex, "-") != 0) {
         fprintf(stderr,
                 "WARNING: node key passed on the command line is readable "
                 "via the process list; prefer: key import - (paste the hex "
                 "on stdin).\n");
       }
-      return cli_node_load_key(node, argv[3]);
+      return cli_node_load_key_ex(node, import_scheme, import_key_hex,
+                                  import_public_hex);
     }
     if (strcmp(sub, "generate") == 0)   return cli_cmd_key_generate();
     if (strcmp(sub, "refresh") == 0) {

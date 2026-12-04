@@ -299,6 +299,26 @@ crabs_error_e crypto_p384_keypair(uint8_t pk[CRABS_P384_PK_SIZE],
   return CRABS_SUCCESS;
 }
 
+crabs_error_e crypto_p384_derive_public_key(
+    const uint8_t sk[CRABS_P384_SK_SIZE],
+    uint8_t pk_out[CRABS_P384_PK_SIZE]) {
+  if (!sk || !pk_out) return CRABS_ERR_INVALID_PARAM;
+  // _p384_eckey_from_sk rejects the zero scalar and any scalar >= the group
+  // order, and derives the public point so the output is self-consistent.
+  EC_KEY* eckey = _p384_eckey_from_sk(sk);
+  if (!eckey) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  const size_t written = EC_POINT_point2oct(
+      EC_KEY_get0_group(eckey), EC_KEY_get0_public_key(eckey),
+      POINT_CONVERSION_COMPRESSED, pk_out, CRABS_P384_PK_SIZE, NULL);
+  EC_KEY_free(eckey);
+  // A short/partial derive may have already written into pk_out — cleanse it.
+  if (written != CRABS_P384_PK_SIZE) {
+    OPENSSL_cleanse(pk_out, CRABS_P384_PK_SIZE);
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  return CRABS_SUCCESS;
+}
+
 crabs_error_e crypto_p384_ecdh(const uint8_t sk[CRABS_P384_SK_SIZE],
                                const uint8_t peer_pk[CRABS_P384_PK_SIZE],
                                uint8_t out[CRABS_P384_ECDH_SIZE]) {
