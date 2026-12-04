@@ -172,10 +172,16 @@ void                  attribute_users_destroy_all(attribute_machine_t* am);
 //   - Everything else (a non-secp identity, or a secp identity onto an admin
 //     who already carries a keyring): the identity installs as/into the
 //     admin's CRABS_USER_BOOTSTRAP_KEY_ID keyring key — created when
-//     missing, updated in place when present; the key is (re)activated,
-//     expiry cleared, and made the admin's default. NOTE the R7-04
-//     consequence: an admin WITH a keyring can no longer authorize UNSTAMPED
-//     legacy ops — the scheme-tagged seams stamp sig_scheme instead.
+//     missing, updated in place when present. A key under a temporary hold
+//     (SUSPENDED or EXPIRED) is re-activated and its expiry cleared — fresh
+//     custody supersedes the hold — while a REVOKED key refuses the re-key
+//     outright with CRABS_ERR_KEY_REVOKED (revocation is terminal; a re-key
+//     must not silently revive terminated custody — rotation is the
+//     remediation path). The default pointer is forced to the bootstrap key
+//     only when unset; a live non-bootstrap default the admin set stays
+//     untouched. NOTE the R7-04 consequence: an admin WITH a keyring can no
+//     longer authorize UNSTAMPED legacy ops — the scheme-tagged seams stamp
+//     sig_scheme instead.
 // Requires an installed identity AND a registered bootstrap admin; any other
 // shape refuses without touching the registry. The H-1 exclusivity does NOT
 // apply here (bootstrap-admin exception, same key by design).

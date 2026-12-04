@@ -748,3 +748,182 @@ TEST_F(TestIdentityE2E, AdminTrackRekeyUpdatesKeyringInPlace) {
   OPENSSL_cleanse(p384_sk_b, sizeof(p384_sk_b));
   crypto_ecdsa_keypair_destroy(mint);
 }
+
+// Re-key custody gate: a REVOKED bootstrap key is terminal. A setNodeKey
+// re-key onto a machine whose registered bootstrap capability was revoked
+// must REFUSE (CRABS_ERR_KEY_REVOKED) instead of silently reviving the
+// terminated custody the old blanket force-activation allowed — rotation is
+// the remediation path. The refusal also leaves the registry untouched.
+TEST_F(TestIdentityE2E, AdminTrackRekeyRefusesRevokedBootstrapCustody) {
+  ecdsa_keypair_t* mint = crypto_ecdsa_generate();
+  ASSERT_NE(mint, nullptr);
+  ASSERT_TRUE(_legacy_machine_create("admin", mint, &machine_env));
+  user_t* admin = attribute_machine_find_user(machine_env.machine, "admin");
+  ASSERT_NE(admin, nullptr);
+
+  // First P-384 install creates the keyring-bearing 'bootstrap' custody.
+  uint8_t p384_sk_a[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_a[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_a, p384_sk_a), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_a, CRABS_P384_SK_SIZE,
+                                  p384_pk_a, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  user_key_t* bootstrap = user_key_find(admin, "bootstrap");
+  ASSERT_NE(bootstrap, nullptr);
+  ASSERT_EQ(bootstrap->status, KEY_ACTIVE);
+
+  // Terminate the custody (keyring-only default: the revoke clears the
+  // default pointer since no active replacement remains).
+  ASSERT_EQ(user_key_revoke(admin, "bootstrap"), CRABS_SUCCESS);
+  ASSERT_EQ(bootstrap->status, KEY_REVOKED);
+
+  // A re-key to a DIFFERENT P-384 identity refuses with CRABS_ERR_KEY_REVOKED.
+  uint8_t p384_sk_b[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_b[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_b, p384_sk_b), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_b, CRABS_P384_SK_SIZE,
+                                  p384_pk_b, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  const uint64_t version_before = machine_env.machine->base_state.version;
+  EXPECT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_ERR_KEY_REVOKED);
+
+  // The refusal is mutation-free: status stays REVOKED, the registered pk
+  // bytes (keyring entry AND legacy slot) unchanged, key_count stable, and
+  // the state version does not churn.
+  EXPECT_EQ(bootstrap->status, KEY_REVOKED);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk_a, CRABS_P384_PK_SIZE), 0);
+  {
+    const uint8_t zero33[33] = {0};
+    EXPECT_EQ(memcmp(admin->public_key, zero33, 33), 0);
+  }
+  EXPECT_EQ(admin->key_count, 1u);
+  EXPECT_STREQ(admin->default_key_id, "");
+  EXPECT_EQ(machine_env.machine->base_state.version, version_before);
+
+  // Even re-installing the SAME identity does not resurrect the revoked
+  // capability — revocation is terminal regardless of alignment.
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_a, CRABS_P384_SK_SIZE,
+                                  p384_pk_a, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  EXPECT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_ERR_KEY_REVOKED);
+  EXPECT_EQ(bootstrap->status, KEY_REVOKED);
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk_a, CRABS_P384_PK_SIZE), 0);
+
+  OPENSSL_cleanse(p384_sk_a, sizeof(p384_sk_a));
+  OPENSSL_cleanse(p384_sk_b, sizeof(p384_sk_b));
+  crypto_ecdsa_keypair_destroy(mint);
+}
+
+// Default preservation: an admin's LIVE non-bootstrap default (e.g. a second
+// registered key the operator promoted) survives a re-key untouched — fresh
+// custody refreshes the identity capability, not the admin's chosen default.
+TEST_F(TestIdentityE2E, AdminTrackRekeyPreservesLiveNonBootstrapDefault) {
+  ecdsa_keypair_t* mint = crypto_ecdsa_generate();
+  ASSERT_NE(mint, nullptr);
+  ASSERT_TRUE(_legacy_machine_create("admin", mint, &machine_env));
+  user_t* admin = attribute_machine_find_user(machine_env.machine, "admin");
+  ASSERT_NE(admin, nullptr);
+
+  // First P-384 install creates 'bootstrap' as the admin's default.
+  uint8_t p384_sk_a[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_a[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_a, p384_sk_a), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_a, CRABS_P384_SK_SIZE,
+                                  p384_pk_a, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  user_key_t* bootstrap = user_key_find(admin, "bootstrap");
+  ASSERT_NE(bootstrap, nullptr);
+  ASSERT_STREQ(admin->default_key_id, "bootstrap");
+
+  // Register a SECOND key and promote it to the admin's live default.
+  uint8_t ops_sk[CRABS_P384_SK_SIZE];
+  uint8_t ops_pk[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(ops_pk, ops_sk), CRABS_SUCCESS);
+  ASSERT_EQ(user_key_register(admin, "ops-key", ECDSA_P384, ops_pk,
+                              CRABS_P384_PK_SIZE, "operator daily key"),
+            CRABS_SUCCESS);
+  ASSERT_EQ(user_key_set_default(admin, "ops-key"), CRABS_SUCCESS);
+  ASSERT_STREQ(admin->default_key_id, "ops-key");
+
+  // Re-key the identity to a THIRD P-384 key: the live non-bootstrap default
+  // stays untouched, while 'bootstrap' mirrors the new identity in place.
+  uint8_t p384_sk_c[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_c[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_c, p384_sk_c), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_c, CRABS_P384_SK_SIZE,
+                                  p384_pk_c, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  EXPECT_STREQ(admin->default_key_id, "ops-key");
+  EXPECT_EQ(bootstrap->status, KEY_ACTIVE);
+  EXPECT_EQ(bootstrap->scheme, ECDSA_P384);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk_c, CRABS_P384_PK_SIZE), 0);
+  EXPECT_EQ(admin->key_count, 2u);
+
+  OPENSSL_cleanse(p384_sk_a, sizeof(p384_sk_a));
+  OPENSSL_cleanse(ops_sk, sizeof(ops_sk));
+  OPENSSL_cleanse(p384_sk_c, sizeof(p384_sk_c));
+  crypto_ecdsa_keypair_destroy(mint);
+}
+
+// Suspended-clear pin: fresh custody supersedes a temporary hold — a re-key
+// onto a SUSPENDED bootstrap key re-activates it (and restores the default
+// pointer the suspend cleared, since none survived).
+TEST_F(TestIdentityE2E, AdminTrackRekeyReactivatesSuspendedBootstrapKey) {
+  ecdsa_keypair_t* mint = crypto_ecdsa_generate();
+  ASSERT_NE(mint, nullptr);
+  ASSERT_TRUE(_legacy_machine_create("admin", mint, &machine_env));
+  user_t* admin = attribute_machine_find_user(machine_env.machine, "admin");
+  ASSERT_NE(admin, nullptr);
+
+  uint8_t p384_sk_a[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_a[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_a, p384_sk_a), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_a, CRABS_P384_SK_SIZE,
+                                  p384_pk_a, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  user_key_t* bootstrap = user_key_find(admin, "bootstrap");
+  ASSERT_NE(bootstrap, nullptr);
+
+  // Suspend the key (no active replacement: the default pointer clears).
+  ASSERT_EQ(user_key_suspend(admin, "bootstrap"), CRABS_SUCCESS);
+  ASSERT_EQ(bootstrap->status, KEY_SUSPENDED);
+  ASSERT_STREQ(admin->default_key_id, "");
+
+  // The re-key supersedes the hold: ACTIVE again, expiry clear, and the
+  // unset default pointer is forced back onto the identity capability.
+  uint8_t p384_sk_b[CRABS_P384_SK_SIZE];
+  uint8_t p384_pk_b[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk_b, p384_sk_b), CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(&machine_env.machine->base_state,
+                                  ECDSA_P384, p384_sk_b, CRABS_P384_SK_SIZE,
+                                  p384_pk_b, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_EQ(attribute_machine_admin_track_node_identity(machine_env.machine),
+            CRABS_SUCCESS);
+  EXPECT_EQ(bootstrap->status, KEY_ACTIVE);
+  EXPECT_EQ(bootstrap->expires_at, 0u);
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk_b, CRABS_P384_PK_SIZE), 0);
+  EXPECT_STREQ(admin->default_key_id, "bootstrap");
+
+  OPENSSL_cleanse(p384_sk_a, sizeof(p384_sk_a));
+  OPENSSL_cleanse(p384_sk_b, sizeof(p384_sk_b));
+  crypto_ecdsa_keypair_destroy(mint);
+}

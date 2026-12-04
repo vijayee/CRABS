@@ -704,6 +704,16 @@ crabs_error_e attribute_machine_admin_track_node_identity(
   // CRABS_MAX_KEYS_PER_USER cap the duplicate-id refusal would otherwise
   // hit) — register fresh when missing.
   user_key_t* bootstrap_key = user_key_find(admin, CRABS_USER_BOOTSTRAP_KEY_ID);
+  // Re-key status gate, evaluated BEFORE any mutation (the slot sync below
+  // included) so a refusal leaves the registered capability byte-for-byte
+  // unchanged. A REVOKED bootstrap key is terminal: a setNodeKey re-key must
+  // not silently revive terminated custody the way a blanket force-
+  // activation would — rotation (user_key_rotate) is the remediation path,
+  // per the codebase's own revocation convention (user_key_revoke never
+  // downgrades a REVOKED key, user_key_activate refuses to resurrect one).
+  if (bootstrap_key != NULL && bootstrap_key->status == KEY_REVOKED) {
+    return CRABS_ERR_KEY_REVOKED;
+  }
   // Slot sync mirrors the register_user_ex convention: only the secp256k1
   // form has a legacy wire slot (filled with the identity bytes); a non-secp
   // identity ZEROES the slot so the v20 identity readback (and every
@@ -734,21 +744,33 @@ crabs_error_e attribute_machine_admin_track_node_identity(
     bootstrap_key->scheme = identity_scheme;
     memcpy(bootstrap_key->public_key, identity_pk, identity_pk_len);
     bootstrap_key->public_key_len = identity_pk_len;
-    // The bootstrap key mirrors the machine's OWN installed identity: a
-    // re-key re-activates it and clears any expiry, otherwise the fresh
-    // identity would install into a dead or expired capability.
-    bootstrap_key->status = KEY_ACTIVE;
-    bootstrap_key->expires_at = 0;
+    // The bootstrap key mirrors the machine's OWN installed identity, so the
+    // force-activation splits by status: fresh custody supersedes a
+    // temporary hold — a re-key re-activates a SUSPENDED or EXPIRED key and
+    // clears any expiry, otherwise the fresh identity would install into a
+    // dead or expired capability. (A REVOKED key never reaches here — the
+    // status gate above refused the re-key.)
+    if (bootstrap_key->status == KEY_SUSPENDED ||
+        bootstrap_key->status == KEY_EXPIRED) {
+      bootstrap_key->status = KEY_ACTIVE;
+      bootstrap_key->expires_at = 0;
+    }
   } else {
     const crabs_error_e register_result = user_key_register(
         admin, CRABS_USER_BOOTSTRAP_KEY_ID, identity_scheme, identity_pk,
         identity_pk_len, NULL);
     if (register_result != CRABS_SUCCESS) return register_result;
   }
-  // Keep the default pointer on the bootstrap key: the v2 Mode-A default-
-  // key resolution and the wrapper stamping rule both assume the identity
-  // capability is the admin's default.
-  if (strcmp(admin->default_key_id, CRABS_USER_BOOTSTRAP_KEY_ID) != 0) {
+  // Keep the default pointer on the bootstrap key only where no live
+  // default of the admin's own stands: force it when UNSET (the v2 Mode-A
+  // default-key resolution and the wrapper stamping rule assume the
+  // identity capability is the admin's default, and user_key_register only
+  // auto-defaults the first key of a fresh registry). When the pointer
+  // already names the bootstrap key, the IN-PLACE replacement above keeps
+  // it valid — nothing to do. A live NON-bootstrap default (e.g. the admin
+  // set a second registered key as default) stays untouched: a re-key
+  // refreshes the identity capability, not the admin's chosen default.
+  if (admin->default_key_id[0] == '\0') {
     const crabs_error_e default_result =
         user_key_set_default(admin, CRABS_USER_BOOTSTRAP_KEY_ID);
     if (default_result != CRABS_SUCCESS) return default_result;
