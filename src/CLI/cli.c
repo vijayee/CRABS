@@ -372,7 +372,14 @@ cli_result_e cli_node_init_ex(cli_node_t* node, const char* admin_id,
     OPENSSL_cleanse(secret_key, scheme_sk_len);
     free(secret_key);
     free(public_key);
-    if (custody_status != CLI_OK) return custody_status;
+    if (custody_status != CLI_OK) {
+      // Keyring-full/refused custody leaves a half-built machine behind with
+      // initialized == false — destroy it so a retry does not leak it (same
+      // cleanup shape as the state_set_node_key_ex failure above).
+      attribute_machine_destroy(node->attr_machine);
+      node->attr_machine = NULL;
+      return custody_status;
+    }
   }
 
   node->initialized = true;
@@ -1803,9 +1810,12 @@ static crabs_error_e _op_sign_and_execute(cli_node_t* node, operation_t* op) {
             // 64-byte signature and unsigned op->sig_scheme keep the
             // pre-v7 verification shape the fixed-slot users expect. The
             // dispatcher resolves to the same primitive this call makes
-            // (byte-identical; pinned by DispatchEcdsaMatchesLegacyEcdsaSign),
-            // so the explicit legacy call is only kept for that guarantee at
-            // zero cost.
+            // (same 64-byte r||s shape, cross-verifiable — a signature from
+            // either path verifies under the legacy verifier; pinned by
+            // DispatchEcdsaMatchesLegacyEcdsaSign), so the explicit legacy
+            // call is only kept for that shape guarantee at zero cost.
+            // Bit-equality of signatures is NOT expected: ECDSA nonces are
+            // randomized, so two signing calls never produce equal bytes.
             uint8_t signature[CRABS_SIG_SIZE];
             if (crypto_ecdsa_sign(custody_secret,
                                   sig_data->data, sig_data->len,
@@ -1839,6 +1849,13 @@ static crabs_error_e _op_sign_and_execute(cli_node_t* node, operation_t* op) {
             OPENSSL_cleanse(signature, sizeof(signature));
           }
           serialized_buffer_destroy(sig_data);
+        } else {
+          // The stamp cannot be deferred (both fields are inside the signed
+          // bytes), so a serialization failure after stamping must reset the
+          // same way a failed sign does — a stamp on an unsigned op would
+          // break the stamp-implies-signature invariant.
+          op->sig_scheme = SCHEME_UNSPECIFIED;
+          op->signer_key_version = 0;
         }
       }
     }

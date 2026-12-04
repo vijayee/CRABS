@@ -45,8 +45,11 @@ typedef struct {
   // P2 Task 5: scheme-tagged custody for non-secp256k1 signer keys (the
   // bootstrap admin of a --node-key-scheme p384/mldsa65 machine). The
   // scheme-raw secret is a heap deep-copy (cleansed + freed by
-  // cli_node_destroy); sig_scheme is ECDSA_SECP256K1 whenever scheme_sk is
-  // NULL.
+  // cli_node_destroy). Invariant: scheme_sk == NULL ⇒ legacy keypair path
+  // (custody lives in `key`; sig_scheme stays UNSET — legacy entries carry
+  // SCHEME_UNSPECIFIED, they are NOT guaranteed ECDSA_SECP256K1).
+  // scheme_sk != NULL ⇒ sig_scheme names scheme_sk's scheme. Readers key off
+  // scheme_sk (see _cli_custody_resolve), never off sig_scheme alone.
   signature_scheme_e sig_scheme;
   uint8_t*           scheme_sk;
   uint32_t           scheme_sk_len;

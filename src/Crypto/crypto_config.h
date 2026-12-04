@@ -54,6 +54,12 @@ typedef struct crypto_config_t {
   uint32_t             envelope_accept_mask;   // 1u << accept bit
   crabs_content_alg_e  content_write;
   uint32_t             content_accept_mask;    // 1u << content accept bit
+  // Crypto-layer-only selection metadata: consumed exclusively by
+  // crypto_key_envelope_create_ex (v4 key envelopes). It is NOT what protocol
+  // op or snapshot-trailer signing uses — those always derive from
+  // node_identity.sig_scheme, since state_set_node_key[_ex] overwrites this
+  // field with the installed identity's scheme (P2 Task 5 constraint on
+  // state_t.crypto_config, see data_model.h).
   signature_scheme_e   sig_write_scheme;
   uint32_t             sig_accept_mask;
 } crypto_config_t;
