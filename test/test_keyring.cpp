@@ -3,11 +3,13 @@
 //
 
 #include <gtest/gtest.h>
+#include <openssl/crypto.h>  // OPENSSL_cleanse (test secret teardown)
 extern "C" {
 #include "../src/Attribute/attribute_machine.h"
 #include "../src/StateMachine/state_machine.h"
 #include "../src/Crypto/sig_scheme.h"
 #include "../src/Crypto/crypto.h"
+#include "../src/Crypto/pqc.h"
 #include "../src/CRABS/crabs.h"
 }
 #include "test_helpers.h"
@@ -317,11 +319,16 @@ TEST(TestKeyRing, RegisterMultipleKeys) {
 
   uint8_t pk1[33];
   _gen_pk_kr(pk1);
-  uint8_t pk2[33] = {0x02};
-  memset(pk2 + 1, 0xCC, 32);  // ED25519 — not validated by N-3 (non-secp256k1)
+  // Second scheme: a real P-384 key — snapshot v20 routing through
+  // crypto_dispatch_validate_public_key refuses schemes without a dispatch
+  // validator (e.g. ED25519 junk bytes), so the multi-scheme fixture keys are
+  // generated for real.
+  uint8_t pk2[CRABS_P384_PK_SIZE];
+  uint8_t sk2[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(pk2, sk2), CRABS_SUCCESS);
 
   ASSERT_EQ(user_key_register(admin, "ecdsa-key", ECDSA_SECP256K1, pk1, 33, "ecdsa primary"), CRABS_SUCCESS);
-  ASSERT_EQ(user_key_register(admin, "ed25519-key", ED25519, pk2, 33, "ed25519 primary"), CRABS_SUCCESS);
+  ASSERT_EQ(user_key_register(admin, "p384-key", ECDSA_P384, pk2, sizeof(pk2), "p384 primary"), CRABS_SUCCESS);
 
   EXPECT_EQ(admin->key_count, 2u);
 
@@ -329,18 +336,18 @@ TEST(TestKeyRing, RegisterMultipleKeys) {
   ASSERT_NE(ecdsa, nullptr);
   EXPECT_EQ(ecdsa->scheme, ECDSA_SECP256K1);
 
-  user_key_t* ed25519 = user_key_find(admin, "ed25519-key");
-  ASSERT_NE(ed25519, nullptr);
-  EXPECT_EQ(ed25519->scheme, ED25519);
+  user_key_t* p384 = user_key_find(admin, "p384-key");
+  ASSERT_NE(p384, nullptr);
+  EXPECT_EQ(p384->scheme, ECDSA_P384);
 
   // Find active should return matching scheme
   user_key_t* active_ecdsa = user_key_find_active(admin, ECDSA_SECP256K1);
   ASSERT_NE(active_ecdsa, nullptr);
   EXPECT_EQ(active_ecdsa->scheme, ECDSA_SECP256K1);
 
-  user_key_t* active_ed = user_key_find_active(admin, ED25519);
-  ASSERT_NE(active_ed, nullptr);
-  EXPECT_EQ(active_ed->scheme, ED25519);
+  user_key_t* active_p384 = user_key_find_active(admin, ECDSA_P384);
+  ASSERT_NE(active_p384, nullptr);
+  EXPECT_EQ(active_p384->scheme, ECDSA_P384);
 
   attribute_machine_destroy(am);
 }
@@ -615,7 +622,13 @@ TEST(TestKeyRing, DestroyMachineWithKeysNoLeak) {
   uint8_t pk[33];
   _gen_pk_kr(pk);
   ASSERT_EQ(user_key_register(admin, "key1", ECDSA_SECP256K1, pk, 33, "primary"), CRABS_SUCCESS);
-  ASSERT_EQ(user_key_register(admin, "key2", ED25519, pk, 33, "ed25519"), CRABS_SUCCESS);
+  // Snapshot v20: registration validates per scheme (crypto_dispatch) — the
+  // second key is a real P-384 key rather than the old ED25519 junk-fill.
+  uint8_t p384_pk[CRABS_P384_PK_SIZE];
+  uint8_t p384_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk, p384_sk), CRABS_SUCCESS);
+  OPENSSL_cleanse(p384_sk, sizeof(p384_sk));
+  ASSERT_EQ(user_key_register(admin, "key2", ECDSA_P384, p384_pk, sizeof(p384_pk), "p384"), CRABS_SUCCESS);
 
   // Destroy should free all keys without leak
   attribute_machine_destroy(am);

@@ -2355,6 +2355,29 @@ TEST(RaftSimHarness, AttachOnPreModuleStateCommitsGroupWrites) {
           blob->data + module_flag_offset + 1,
           blob->len - module_flag_offset - 1);
   blob->len -= 1;
+  // Snapshot v20: the user registry's legacy slot is scheme-tagged
+  // (scheme(1)+len(4le)+33B) in the current writer's blob, and the v15 reader
+  // consumes the fixed 33-byte form — strip the tag exactly like the lineage
+  // pin/chain tags the other downgrade surgeries remove, or the user entry
+  // misaligns and the blob refuses.
+  {
+    const uint8_t user_slot_tag[5] = {(uint8_t)ECDSA_SECP256K1, 33, 0, 0, 0};
+    bool user_slot_stripped = false;
+    for (size_t slot_index = 0;
+         slot_index + 5 + 33 <= blob->len - CRABS_HASH_SIZE; slot_index++) {
+      if (memcmp(blob->data + slot_index, user_slot_tag, 5) == 0 &&
+          memcmp(blob->data + slot_index + 5, fixture.keypair->public_key,
+                 33) == 0) {
+        memmove(blob->data + slot_index, blob->data + slot_index + 5,
+                blob->len - slot_index - 5);
+        blob->len -= 5;
+        user_slot_stripped = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(user_slot_stripped)
+        << "the bootstrap admin's legacy slot must carry the v20 tag";
+  }
   blob->data[4] = 15;   // pre-16 wire version
   uint8_t recomputed_hash[CRABS_HASH_SIZE];
   SHA256(blob->data, blob->len - CRABS_HASH_SIZE, recomputed_hash);

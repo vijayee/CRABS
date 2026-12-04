@@ -66,6 +66,12 @@ typedef enum {
 // a seeded PQ scheme's key).
 #define CRABS_MAX_KEYS_PER_USER 8
 
+// Key id assigned to the bootstrap key that attribute_machine_register_user_ex
+// installs in a fresh user's keyring. Key ids are unique WITHIN a user's
+// keyring (user_key_find walks only that user's list) and ex-registration only
+// runs on an empty keyring, so this id can never collide on the live path.
+#define CRABS_USER_BOOTSTRAP_KEY_ID "bootstrap"
+
 typedef struct user_key_t {
   char                  key_id[CRABS_MAX_KEY_ID];
   signature_scheme_e    scheme;
@@ -137,6 +143,28 @@ void                  attribute_users_destroy_all(attribute_machine_t* am);
 crabs_error_e attribute_machine_register_user(attribute_machine_t* am, const char* user_id,
                                                const uint8_t public_key[33],
                                                const char* initial_attrs);
+
+// Snapshot v20 (PQ identity): scheme-generic user registration. The public key
+// must be the EXACT registry size for `sig_scheme` and pass
+// crypto_dispatch_validate_public_key — unknown schemes (unregistered, or
+// registered without a dispatch validator) refuse exactly like a size
+// mismatch. The key is stored in the user's keyring as their bootstrap default
+// key (CRABS_USER_BOOTSTRAP_KEY_ID, made default per user_key_register's
+// first-key rule). For ECDSA_SECP256K1 the legacy user_t.public_key[33] slot
+// is ALSO filled (byte-compatible with register_user); for every other scheme
+// the legacy slot stays zero-filled — the non-secp identity lives only in the
+// keyring, which the v1.3 verify path (crypto_verify_operation_auth_v2,
+// key_id + scheme) resolves. Consequence (fail closed): a non-secp user has no
+// legacy ECIES recipient key, so v3 envelopes cannot be issued to them —
+// crypto_key_envelope_create refuses. All other register_user discipline
+// (unique safe user_id, privileged-attribute gate, H-1 node-key and
+// cross-identity key exclusivity with the bootstrap-admin exception) applies.
+crabs_error_e attribute_machine_register_user_ex(attribute_machine_t* am,
+                                                  const char* user_id,
+                                                  signature_scheme_e sig_scheme,
+                                                  const uint8_t* public_key,
+                                                  uint32_t public_key_len,
+                                                  const char* initial_attrs);
 crabs_error_e attribute_machine_grant_role(attribute_machine_t* am, const char* target_user,
                                             const char* role, const char* value,
                                             const char* signer_id);

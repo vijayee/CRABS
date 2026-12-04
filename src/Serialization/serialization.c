@@ -49,10 +49,13 @@
 // other attacker-controlled counts.
 #define CRABS_DESER_MAX_USERS 4096
 // Minimum wire size of one user entry: user_id/status (2+1), three u64
-// timestamps (24), attribute count (4), 33-byte legacy public key,
-// default_key_id (2), key_count (4), temp count (4) = 74 bytes. User entries
-// in a blob are bounded against the remaining buffer with this.
-#define CRABS_DESER_MIN_USER_WIRE_BYTES 74
+// timestamps (24), attribute count (4), legacy public-key slot, default_key_id
+// (2), key_count (4), temp count (4). The slot is 33 bytes fixed on v19 (= 74
+// total) but on v20 its smallest form is the 5-byte absent marker — so a v20
+// entry with an empty keyring weighs 46 bytes and that is the bound. User
+// entries in a blob are bounded against the remaining buffer with this
+// (attacker-controlled-count discipline, audit A-5 pattern).
+#define CRABS_DESER_MIN_USER_WIRE_BYTES 46
 // v10: a sealed MSK blob is bounded to the same ceiling the writer uses
 // (16 KiB master-key buffer + seal overhead).
 #define CRABS_DESER_MAX_SEALED_MSK_BYTES (16384u + CRABS_SEAL_OVERHEAD)
@@ -2112,7 +2115,18 @@ static void _serialize_dedup_spec(write_buf_t* buf, const dedup_spec_t* spec) {
   _write_string16(buf, spec->rejection_message);
 }
 
-static void _serialize_user(write_buf_t* buf, const user_t* user) {
+// Snapshot v20: a user's legacy public-key slot is scheme-tagged like every
+// other identity slot — scheme(1) + len(4le) + bytes. A user registered on
+// the legacy path carries a real secp256k1 slot and writes
+// ECDSA_SECP256K1(1) + 33(4le) + the 33 bytes (the same identity bytes the
+// v19 wire carried, plus the tag); a user whose identity lives only in the
+// keyring (non-secp register_user_ex registration) has a zero-filled slot and
+// writes the "absent" marker SCHEME_UNSPECIFIED(1) + len 0(4le). Fail loud:
+// a non-zero slot that is not a crypto-valid secp256k1 key would emit a blob
+// the v20 reader refuses, so the writer aborts the whole serialize instead.
+// Returns false and leaves the buffer mid-write when the user cannot be
+// encoded; the caller must discard the buffer entirely.
+static bool _serialize_user(write_buf_t* buf, const user_t* user) {
   _write_string16(buf, user->user_id);
   _write_uint8(buf, (uint8_t)user->status);
   _write_uint64_le(buf, user->key_version);
@@ -2131,7 +2145,22 @@ static void _serialize_user(write_buf_t* buf, const user_t* user) {
     _write_uint64_le(buf, attribute->verified_at);
     _write_uint64_le(buf, attribute->expires_at);
   }
-  _write_bytes(buf, user->public_key, 33);
+  bool legacy_slot_zeroed = true;
+  for (uint32_t slot_index = 0; slot_index < sizeof(user->public_key);
+       slot_index++) {
+    if (user->public_key[slot_index] != 0) {
+      legacy_slot_zeroed = false;
+      break;
+    }
+  }
+  if (legacy_slot_zeroed) {
+    _write_uint8(buf, (uint8_t)SCHEME_UNSPECIFIED);
+    _write_uint32_le(buf, 0);
+  } else if (!_write_scheme_tagged_public_key(buf, (uint8_t)ECDSA_SECP256K1,
+                                              user->public_key,
+                                              (uint32_t)sizeof(user->public_key))) {
+    return false;
+  }
   _write_string16(buf, user->default_key_id);
   // The key count is derived by walking the list (same derivation as the
   // user-registry and temp-attr counts): a stale in-memory key_count would
@@ -2165,6 +2194,7 @@ static void _serialize_user(write_buf_t* buf, const user_t* user) {
     _write_uint64_le(buf, temp->issued_at);
     _write_uint64_le(buf, temp->expires_at);
   }
+  return true;
 }
 
 // Core state writer. seal_key selects the v10 MSK section behavior:
@@ -2288,7 +2318,14 @@ static serialized_buffer_t* _serialize_state_internal(const state_t* state,
   _write_uint32_le(buf, user_count);
   if (state->attr_machine != NULL) {
     for (const user_t* user = state->attr_machine->users; user != NULL; user = user->next) {
-      _serialize_user(buf, user);
+      if (!_serialize_user(buf, user)) {
+        // Fail loud (v20 identity discipline): a user entry the v20 reader
+        // would refuse (e.g. a legacy slot that is neither zeroed nor a
+        // crypto-valid secp256k1 key) must never reach a serialized blob.
+        free(buf->data);
+        free(buf);
+        return NULL;
+      }
     }
   }
 
@@ -2598,9 +2635,13 @@ serialized_buffer_t* crabs_serialize_state_sealed(const state_t* state,
 
 // v10: read one user entry from the wire into the attribute machine's user
 // list (the attribute machine owns the registry; see state_destroy and
-// attribute_machine_destroy's ownership contract). Returns false and frees
-// the partially built record on any malformed field.
-static bool _deserialize_user(read_buf_t* buf, attribute_machine_t* machine) {
+// attribute_machine_destroy's ownership contract). `version` selects the wire
+// shape of the legacy public-key slot: v20 entries carry the scheme-tagged
+// form, v19 and earlier the fixed 33-byte slot with the frozen hard secp
+// validation. Returns false and frees the partially built record on any
+// malformed field.
+static bool _deserialize_user(read_buf_t* buf, attribute_machine_t* machine,
+                              uint32_t version) {
   user_t* user = get_clear_memory(sizeof(user_t));
   if (user == NULL) return false;
 
@@ -2630,12 +2671,35 @@ static bool _deserialize_user(read_buf_t* buf, attribute_machine_t* machine) {
     if (!_read_uint64_le(buf, &attribute->verified_at)) goto fail;
     if (!_read_uint64_le(buf, &attribute->expires_at)) goto fail;
   }
-  if (!_read_bytes(buf, user->public_key, 33)) goto fail;
-  // Load is the only gate a (possibly unsigned) wire blob passes, so every
-  // secp256k1 key read from the registry is validated as a real curve point —
-  // not just at register_user. An invalid point is ECDH poison and ECDSA
-  // garbage; refuse rather than install.
-  if (!crypto_ecdsa_validate_public_key(user->public_key)) goto fail;
+  if (version >= 20) {
+    // Snapshot v20: the legacy slot is scheme(1) + len(4le) + bytes. The
+    // zeroed identity (non-secp register_user_ex user whose keyring carries
+    // the identity) reads as the SCHEME_UNSPECIFIED + len-0 absent marker and
+    // leaves the fixed slot zero-filled. Any other form must be exactly the
+    // ECDSA_SECP256K1 33-byte registry key and pass its native validation —
+    // the slot structurally holds 33 bytes, so a non-secp scheme (or any
+    // other length) cannot be installed and refuses instead. Fail closed,
+    // preserving the v19 hard-gate behavior for garbage.
+    uint8_t slot_scheme;
+    uint32_t slot_len;
+    if (!_read_uint8(buf, &slot_scheme) || !_read_uint32_le(buf, &slot_len)) goto fail;
+    if (slot_scheme == (uint8_t)SCHEME_UNSPECIFIED) {
+      if (slot_len != 0) goto fail;
+    } else if (slot_scheme == (uint8_t)ECDSA_SECP256K1 && slot_len == 33) {
+      if (!_read_bytes(buf, user->public_key, 33)) goto fail;
+      // Load is the only gate a (possibly unsigned) wire blob passes, so the
+      // secp256k1 key read into the legacy slot is validated as a real curve
+      // point — not just at register_user. An invalid point is ECDH poison
+      // and ECDSA garbage; refuse rather than install.
+      if (!crypto_ecdsa_validate_public_key(user->public_key)) goto fail;
+    } else {
+      goto fail;
+    }
+  } else {
+    // v19 frozen wire semantics: fixed 33-byte slot, hard secp validation.
+    if (!_read_bytes(buf, user->public_key, 33)) goto fail;
+    if (!crypto_ecdsa_validate_public_key(user->public_key)) goto fail;
+  }
   if (!_read_string16(buf, user->default_key_id, CRABS_MAX_KEY_ID)) goto fail;
   if (!_read_uint32_le(buf, &user->key_count)) goto fail;
   if (user->key_count > CRABS_MAX_KEYS_PER_USER) goto fail;
@@ -2652,15 +2716,28 @@ static bool _deserialize_user(read_buf_t* buf, attribute_machine_t* machine) {
     if (!_read_uint32_le(buf, &key->public_key_len)) { free(key); goto fail; }
     if (key->public_key_len > CRABS_MAX_PUBLIC_KEY) { free(key); goto fail; }
     if (!_read_bytes(buf, key->public_key, key->public_key_len)) { free(key); goto fail; }
-    // Same on-curve gate as the user's primary key, for the secp256k1
-    // schemes whose keys are 33-byte compressed points. Other schemes'
-    // material is opaque to the ECDSA validator and is left to its own
-    // verification path.
-    if (key->public_key_len == 33 &&
-        (key->scheme == ECDSA_SECP256K1 || key->scheme == SCHNORR_SECP256K1) &&
-        !crypto_ecdsa_validate_public_key(key->public_key)) {
-      free(key);
-      goto fail;
+    if (version >= 20) {
+      // Snapshot v20: every keyring key is validated scheme-generically —
+      // registry-exact length plus the scheme's native validation (the same
+      // gate user_key_register applies on the live path). Unknown/unverifiable
+      // schemes and mismatched lengths refuse the whole snapshot (fail closed,
+      // matching the hardened live-path registration).
+      if (!crypto_dispatch_validate_public_key(key->scheme, key->public_key,
+                                               key->public_key_len)) {
+        free(key);
+        goto fail;
+      }
+    } else {
+      // v19 frozen wire semantics: the on-curve gate applies to the secp256k1
+      // schemes whose keys are 33-byte compressed points. Other schemes'
+      // material is opaque to the ECDSA validator and is left to its own
+      // verification path.
+      if (key->public_key_len == 33 &&
+          (key->scheme == ECDSA_SECP256K1 || key->scheme == SCHNORR_SECP256K1) &&
+          !crypto_ecdsa_validate_public_key(key->public_key)) {
+        free(key);
+        goto fail;
+      }
     }
     if (!_read_string16(buf, key->label, CRABS_MAX_KEY_LABEL)) { free(key); goto fail; }
     if (!_read_uint64_le(buf, &key->registered_at)) { free(key); goto fail; }
@@ -2983,7 +3060,7 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
       state = &shell->base_state;
     }
     for (uint32_t user_index = 0; user_index < user_count; user_index++) {
-      if (!_deserialize_user(&buf, state->attr_machine)) goto fail;
+      if (!_deserialize_user(&buf, state->attr_machine, version)) goto fail;
     }
 
     // child manifest: v10 booked a strictly-zero u32 count at this position;

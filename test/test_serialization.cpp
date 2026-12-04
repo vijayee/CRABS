@@ -2553,11 +2553,13 @@ TEST(TestSerialization, V10UserRegistryRoundTripPreservesAttributesAndKeys) {
   state_destroy(restored);
 }
 
-// An UNSIGNED crafted snapshot must not be able to install ECDH-hostile key
-// material: register_user validates on the live path, but the load path is
-// the only gate a wire blob ever passes. Every secp256k1 key the registry
-// reads (user public key, and keyring keys) must be a real curve point.
-TEST(TestSerialization, RegistryLoadRefusesInvalidCurvePublicKey) {
+// An ECDH-hostile legacy slot can never reach a blob: the snapshot v20 writer
+// validates the identity slots before emitting them (the fail-loud discipline
+// shared by the other identity sections), so a registry entry whose legacy
+// slot is not a real curve point — and not the zeroed "identity lives in the
+// keyring" marker — aborts the whole serialize. The LOAD-side hard gate for
+// the frozen pre-v20 wire shape is covered by SnapshotV19UserSlotStillHardValidates.
+TEST(TestSerialization, RegistryWriteRefusesInvalidCurvePublicKey) {
   state_t* state = state_create();
   ASSERT_NE(state, nullptr);
   state->attr_machine = (attribute_machine_t*)get_clear_memory(sizeof(attribute_machine_t));
@@ -2571,8 +2573,7 @@ TEST(TestSerialization, RegistryLoadRefusesInvalidCurvePublicKey) {
   state->attr_machine->users = writer;
   state->attr_machine->user_count = 1;
 
-  serialized_buffer_t* buf = crabs_serialize_state(state);
-  ASSERT_NE(buf, nullptr);
+  EXPECT_EQ(crabs_serialize_state(state), nullptr);
 
   state->attr_machine->users = NULL;
   state->attr_machine->base_state.attr_machine = NULL;
@@ -2581,9 +2582,6 @@ TEST(TestSerialization, RegistryLoadRefusesInvalidCurvePublicKey) {
   state->attr_machine = NULL;
   state_destroy(state);
   free(writer);
-
-  EXPECT_EQ(crabs_deserialize_state(buf->data, buf->len), nullptr);
-  serialized_buffer_destroy(buf);
 }
 
 // Duplicate user_ids must be refused at load too: register_user rejects them
@@ -5501,5 +5499,256 @@ TEST(TestSerialization, V20IdentityRegionTruncationSweep) {
     EXPECT_EQ(crabs_deserialize_state(truncated.data(), truncated.size()),
               nullptr)
         << "cut=" << cut;
+  }
+}
+
+// ============================================================
+// Snapshot v20: user identity slots (Phase 2 Task 4)
+// ============================================================
+
+// The v20 user registry encodes each user's legacy slot as scheme(1) +
+// len(4le) + bytes: a register_user-ex P-384 identity carries the zeroed
+// "absent" marker (SCHEME_UNSPECIFIED + len 0) while a secp256k1 legacy user
+// writes the same 33 identity bytes the v19 wire carried, now under its tag.
+// A machine holding BOTH registrations round-trips with keyrings intact.
+TEST(TestSerialization, P384UserSnapshotV20RoundTrip) {
+  uint8_t admin_pk[33];
+  {
+    ecdsa_keypair_t* kp = crypto_ecdsa_generate();
+    ASSERT_NE(kp, nullptr);
+    memcpy(admin_pk, kp->public_key, 33);
+    crypto_ecdsa_keypair_destroy(kp);
+  }
+  uint8_t legacy_pk[33];
+  {
+    ecdsa_keypair_t* kp = crypto_ecdsa_generate();
+    ASSERT_NE(kp, nullptr);
+    memcpy(legacy_pk, kp->public_key, 33);
+    crypto_ecdsa_keypair_destroy(kp);
+  }
+  uint8_t p384_pk[CRABS_P384_PK_SIZE];
+  uint8_t p384_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk, p384_sk), CRABS_SUCCESS);
+  OPENSSL_cleanse(p384_sk, sizeof(p384_sk));
+
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  attribute_machine_t* am = attribute_machine_create("admin", admin_pk);
+  ASSERT_NE(am, nullptr);
+  state->attr_machine = am;
+
+  // A classic secp256k1 legacy registration (fixed [33] slot, no keyring).
+  ASSERT_EQ(attribute_machine_register_user(am, "legacyuser", legacy_pk, NULL),
+            CRABS_SUCCESS);
+  // A P-384 ex-registration: identity in the keyring, legacy slot zeroed.
+  ASSERT_EQ(attribute_machine_register_user_ex(am, "modernuser", ECDSA_P384,
+                                               p384_pk, sizeof(p384_pk), NULL),
+            CRABS_SUCCESS);
+
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+
+  state->attr_machine = NULL;
+  attribute_machine_destroy(am);
+  state_destroy(state);
+
+  state_t* restored = crabs_deserialize_state(buf->data, buf->len);
+  serialized_buffer_destroy(buf);
+  ASSERT_NE(restored, nullptr);
+  ASSERT_NE(restored->attr_machine, nullptr);
+
+  // Both identities survive the same snapshot.
+  user_t* admin = attribute_machine_find_user(restored->attr_machine, "admin");
+  ASSERT_NE(admin, nullptr);
+  EXPECT_EQ(admin->key_count, 0u);
+  EXPECT_EQ(memcmp(admin->public_key, admin_pk, 33), 0);
+
+  user_t* legacy = attribute_machine_find_user(restored->attr_machine,
+                                               "legacyuser");
+  ASSERT_NE(legacy, nullptr);
+  EXPECT_EQ(memcmp(legacy->public_key, legacy_pk, 33), 0);
+  EXPECT_EQ(legacy->key_count, 0u);
+
+  user_t* modern = attribute_machine_find_user(restored->attr_machine,
+                                               "modernuser");
+  ASSERT_NE(modern, nullptr);
+  for (uint32_t slot_index = 0; slot_index < 33; slot_index++) {
+    EXPECT_EQ(modern->public_key[slot_index], 0);
+  }
+  ASSERT_EQ(modern->key_count, 1u);
+  user_key_t* bootstrap = user_key_find(modern, CRABS_USER_BOOTSTRAP_KEY_ID);
+  ASSERT_NE(bootstrap, nullptr);
+  EXPECT_EQ(bootstrap->scheme, ECDSA_P384);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk, CRABS_P384_PK_SIZE), 0);
+  EXPECT_STREQ(modern->default_key_id, CRABS_USER_BOOTSTRAP_KEY_ID);
+
+  state_destroy(restored);
+}
+
+// ML-DSA-65 identity: 1952 bytes fit the keyring buffer; the round trip
+// preserves scheme, exact length, bytes, and the zeroed legacy slot.
+TEST(TestSerialization, MlDsaUserKeyringRoundTrip) {
+  uint8_t admin_pk[33];
+  {
+    ecdsa_keypair_t* kp = crypto_ecdsa_generate();
+    ASSERT_NE(kp, nullptr);
+    memcpy(admin_pk, kp->public_key, 33);
+    crypto_ecdsa_keypair_destroy(kp);
+  }
+  uint8_t mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  uint32_t mldsa_pk_len = 0;
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE];
+  uint32_t mldsa_sk_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(DILITHIUM_3, mldsa_pk, sizeof(mldsa_pk),
+                                   &mldsa_pk_len, mldsa_sk, sizeof(mldsa_sk),
+                                   &mldsa_sk_len),
+            CRABS_SUCCESS);
+  OPENSSL_cleanse(mldsa_sk, sizeof(mldsa_sk));
+
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  attribute_machine_t* am = attribute_machine_create("admin", admin_pk);
+  ASSERT_NE(am, nullptr);
+  state->attr_machine = am;
+  ASSERT_EQ(attribute_machine_register_user_ex(am, "mldsauser", DILITHIUM_3,
+                                               mldsa_pk, sizeof(mldsa_pk),
+                                               NULL),
+            CRABS_SUCCESS);
+
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+
+  state->attr_machine = NULL;
+  attribute_machine_destroy(am);
+  state_destroy(state);
+
+  state_t* restored = crabs_deserialize_state(buf->data, buf->len);
+  serialized_buffer_destroy(buf);
+  ASSERT_NE(restored, nullptr);
+  ASSERT_NE(restored->attr_machine, nullptr);
+  user_t* modern = attribute_machine_find_user(restored->attr_machine,
+                                               "mldsauser");
+  ASSERT_NE(modern, nullptr);
+  for (uint32_t slot_index = 0; slot_index < 33; slot_index++) {
+    EXPECT_EQ(modern->public_key[slot_index], 0);
+  }
+  ASSERT_EQ(modern->key_count, 1u);
+  user_key_t* bootstrap = user_key_find(modern, CRABS_USER_BOOTSTRAP_KEY_ID);
+  ASSERT_NE(bootstrap, nullptr);
+  EXPECT_EQ(bootstrap->scheme, DILITHIUM_3);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_MLDSA65_PK_SIZE);
+  EXPECT_EQ(memcmp(bootstrap->public_key, mldsa_pk, CRABS_MLDSA65_PK_SIZE), 0);
+  state_destroy(restored);
+}
+
+// The v19 user wire shape is FROZEN: fixed 33-byte slot with a hard secp
+// on-curve gate. Surgery: strip the v20 slot tag off a real blob, patch the
+// version to 19, and check (a) the aligned v19 form loads, then (b) a garbage
+// slot inside it refuses the whole snapshot.
+TEST(TestSerialization, SnapshotV19UserSlotStillHardValidates) {
+  uint8_t admin_pk[33];
+  {
+    ecdsa_keypair_t* kp = crypto_ecdsa_generate();
+    ASSERT_NE(kp, nullptr);
+    memcpy(admin_pk, kp->public_key, 33);
+    crypto_ecdsa_keypair_destroy(kp);
+  }
+  uint8_t legacy_pk[33];
+  {
+    ecdsa_keypair_t* kp = crypto_ecdsa_generate();
+    ASSERT_NE(kp, nullptr);
+    memcpy(legacy_pk, kp->public_key, 33);
+    crypto_ecdsa_keypair_destroy(kp);
+  }
+
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  attribute_machine_t* am = attribute_machine_create("admin", admin_pk);
+  ASSERT_NE(am, nullptr);
+  state->attr_machine = am;
+  ASSERT_EQ(attribute_machine_register_user(am, "legacyuser", legacy_pk, NULL),
+            CRABS_SUCCESS);
+
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+
+  state->attr_machine = NULL;
+  attribute_machine_destroy(am);
+  state_destroy(state);
+
+  std::vector<uint8_t> blob(buf->data, buf->data + buf->len);
+  serialized_buffer_destroy(buf);
+
+  auto rechecksum = [](std::vector<uint8_t>* blob) {
+    uint8_t checksum[CRABS_HASH_SIZE];
+    SHA256(blob->data(), blob->size() - CRABS_HASH_SIZE, checksum);
+    memcpy(blob->data() + blob->size() - CRABS_HASH_SIZE, checksum,
+           CRABS_HASH_SIZE);
+  };
+  // Locate the legacyuser slot tag: scheme(1)+len(4le) immediately before the
+  // user's 33 identity bytes (unique in the blob — the key bytes appear only
+  // in the slot on a keyring-less registration). The bootstrap admin's slot
+  // carries the same tag shape and must be stripped too: the v19 reader
+  // consumes fixed 33-byte slots, so every v20 tag must go.
+  {
+    const uint8_t slot_tag[5] = {(uint8_t)ECDSA_SECP256K1, 33, 0, 0, 0};
+    // Keep the untouched v20 form: part (c) mutates one slot tag on it.
+    std::vector<uint8_t> v20_original(blob);
+    uint8_t known_pks[2][33];
+    memcpy(known_pks[0], legacy_pk, 33);
+    memcpy(known_pks[1], admin_pk, 33);
+    size_t slot_offset = blob.size();
+    for (uint32_t pk_index = 0; pk_index < 2; pk_index++) {
+      bool stripped = false;
+      for (size_t tag_index = 0;
+           tag_index + 5 + 33 <= blob.size() - CRABS_HASH_SIZE; tag_index++) {
+        if (memcmp(blob.data() + tag_index, slot_tag, 5) == 0 &&
+            memcmp(blob.data() + tag_index + 5, known_pks[pk_index], 33) == 0) {
+          if (pk_index == 0) slot_offset = tag_index;
+          blob.erase(blob.begin() + (long)tag_index,
+                     blob.begin() + (long)(tag_index + 5));
+          stripped = true;
+          break;
+        }
+      }
+      ASSERT_TRUE(stripped)
+          << "user slot tag " << pk_index << " must be locatable for surgery";
+    }
+
+    // (a) Positive control: strip the tags, relabel 19 — the v19 reader
+    //     consumes the fixed slots and the still-valid keys load.
+    std::vector<uint8_t> v19_valid(blob);
+    uint32_t v19_version = 19;
+    memcpy(v19_valid.data() + 4, &v19_version, sizeof(v19_version));
+    rechecksum(&v19_valid);
+    state_t* valid = crabs_deserialize_state(v19_valid.data(), v19_valid.size());
+    ASSERT_NE(valid, nullptr);
+    state_destroy(valid);
+
+    // (b) Same surgery, but the 33 bytes are now the point at infinity —
+    //     the frozen v19 hard gate must refuse the whole snapshot.
+    std::vector<uint8_t> v19_garbage(blob);
+    memset(v19_garbage.data() + slot_offset, 0, 33);
+    v19_garbage[slot_offset] = 0x02;
+    memcpy(v19_garbage.data() + 4, &v19_version, sizeof(v19_version));
+    rechecksum(&v19_garbage);
+    EXPECT_EQ(crabs_deserialize_state(v19_garbage.data(), v19_garbage.size()),
+              nullptr)
+        << "a v19 user slot that is not an on-curve secp256k1 key refuses";
+
+    // (c) The v20 reader is equally fail-closed about the tagged form: a
+    //     slot claiming a scheme/length that cannot occupy the [33] slot
+    //     (unknown scheme ED25519 at 32 bytes) refuses.
+    std::vector<uint8_t> v20_bad_scheme(v20_original);
+    uint8_t bad_tag[5] = {(uint8_t)ED25519, 32, 0, 0, 0};
+    memcpy(v20_bad_scheme.data() + slot_offset, bad_tag, 5);
+    uint32_t v20_version = 20;
+    memcpy(v20_bad_scheme.data() + 4, &v20_version, sizeof(v20_version));
+    rechecksum(&v20_bad_scheme);
+    EXPECT_EQ(
+        crabs_deserialize_state(v20_bad_scheme.data(), v20_bad_scheme.size()),
+        nullptr)
+        << "a non-secp slot tag cannot occupy the legacy [33] slot";
   }
 }

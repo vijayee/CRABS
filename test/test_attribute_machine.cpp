@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
+#include <openssl/crypto.h>  // OPENSSL_cleanse (test secret teardown)
 extern "C" {
 #include "../src/Attribute/attribute_machine.h"
 #include "../src/StateMachine/state_machine.h"
 #include "../src/Crypto/crypto.h"
+#include "../src/Crypto/pqc.h"
+#include "../src/Crypto/crypto_dispatch.h"
 }
 #include "test_helpers.h"
 
@@ -1185,4 +1188,170 @@ TEST_F(TestAttributeMachine, ChangeHookFiresOnAttributeMutations) {
   EXPECT_STREQ(captured_type, "revoke_user");
 
   state_set_change_hook(&am->base_state, nullptr, nullptr);
+}
+
+// ============================================================
+// Snapshot v20: scheme-aware user identity (Phase 2 Task 4)
+// ============================================================
+
+// register_user_ex with a P-384 identity: the key lands in the keyring as the
+// bootstrap default key (the legacy [33] slot stays zero-filled) and Mode A
+// verification resolves it via the keyring (key_id + scheme). A
+// non-qualifying attribute still fails the ABE policy.
+TEST_F(TestAttributeMachine, P384UserRegistersAndSignsModeA) {
+  uint8_t p384_pk[CRABS_P384_PK_SIZE];
+  uint8_t p384_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk, p384_sk), CRABS_SUCCESS);
+
+  ASSERT_EQ(attribute_machine_register_user_ex(am, "p384user", ECDSA_P384,
+                                               p384_pk, sizeof(p384_pk),
+                                               "dept:eng"),
+            CRABS_SUCCESS);
+
+  user_t* p384user = attribute_machine_find_user(am, "p384user");
+  ASSERT_NE(p384user, nullptr);
+  // Legacy slot must stay zero-filled for a non-secp identity.
+  for (uint32_t slot_index = 0; slot_index < 33; slot_index++) {
+    ASSERT_EQ(p384user->public_key[slot_index], 0);
+  }
+  // Bootstrap default key: the identity lives in the keyring.
+  ASSERT_EQ(p384user->key_count, 1u);
+  user_key_t* bootstrap = user_key_find(p384user, CRABS_USER_BOOTSTRAP_KEY_ID);
+  ASSERT_NE(bootstrap, nullptr);
+  EXPECT_EQ(bootstrap->status, KEY_ACTIVE);
+  EXPECT_EQ(bootstrap->scheme, ECDSA_P384);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)sizeof(p384_pk));
+  EXPECT_EQ(memcmp(bootstrap->public_key, p384_pk, sizeof(p384_pk)), 0);
+  EXPECT_STREQ(p384user->default_key_id, CRABS_USER_BOOTSTRAP_KEY_ID);
+
+  // Sign with the P-384 secret and verify Mode A against the keyring key.
+  const uint8_t message[] = "p384 mode a authorization";
+  uint8_t sig[CRABS_MAX_SIG_SIZE];
+  uint32_t sig_len = 0;
+  ASSERT_EQ(crypto_dispatch_sign(ECDSA_P384, p384_sk, sizeof(p384_sk),
+                                 message, sizeof(message) - 1,
+                                 sig, sizeof(sig), &sig_len),
+            CRABS_SUCCESS);
+  EXPECT_EQ(sig_len, CRABS_P384_SIG_SIZE);
+
+  abe_master_key_t* mk = crypto_abe_setup();
+  ASSERT_NE(mk, nullptr);
+  verify_result_t vr = crypto_verify_operation_auth_v2(
+      mk, "role:admin", am,
+      message, sizeof(message) - 1,
+      sig, sig_len,
+      "p384user", CRABS_USER_BOOTSTRAP_KEY_ID, ECDSA_P384, VERIFY_MODE_A);
+  EXPECT_FALSE(vr.authorized) << "dept:eng must fail the role:admin policy";
+
+  verify_result_t vr_ok = crypto_verify_operation_auth_v2(
+      mk, "dept:eng", am,
+      message, sizeof(message) - 1,
+      sig, sig_len,
+      "p384user", CRABS_USER_BOOTSTRAP_KEY_ID, ECDSA_P384, VERIFY_MODE_A);
+  EXPECT_TRUE(vr_ok.authorized);
+
+  crypto_abe_master_key_destroy(mk);
+  OPENSSL_cleanse(p384_sk, sizeof(p384_sk));
+}
+
+// register_user_ex refuses through the same per-scheme validation gate
+// user_key_register uses: exact registry size, known scheme with a dispatch
+// validator. Unknown schemes (no validator, e.g. ED25519) cannot become an
+// identity, cross-scheme payloads refuse on size mismatch.
+TEST_F(TestAttributeMachine, RegisterUserExPerSchemeRefusals) {
+  uint8_t p384_pk[CRABS_P384_PK_SIZE];
+  uint8_t p384_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk, p384_sk), CRABS_SUCCESS);
+  OPENSSL_cleanse(p384_sk, sizeof(p384_sk));
+
+  // Wrong length for the scheme (secp sized buffer on a P-384 identity).
+  uint8_t secp_pk[33];
+  _gen_pk(secp_pk);
+  EXPECT_EQ(attribute_machine_register_user_ex(am, "wronglen", ECDSA_P384,
+                                               secp_pk, sizeof(secp_pk), NULL),
+            CRABS_ERR_INVALID_PARAM);
+  // Cross-scheme payload: ML-DSA sized bytes declared as ECDSA_P384.
+  uint8_t mldsa_pk[CRABS_MLDSA65_PK_SIZE];
+  uint32_t mldsa_pk_len = 0;
+  uint8_t mldsa_sk[CRABS_MLDSA65_SK_SIZE];
+  uint32_t mldsa_sk_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(DILITHIUM_3, mldsa_pk, sizeof(mldsa_pk),
+                                   &mldsa_pk_len, mldsa_sk, sizeof(mldsa_sk),
+                                   &mldsa_sk_len),
+            CRABS_SUCCESS);
+  OPENSSL_cleanse(mldsa_sk, sizeof(mldsa_sk));
+  EXPECT_EQ(attribute_machine_register_user_ex(am, "crossscheme", ECDSA_P384,
+                                               mldsa_pk, sizeof(mldsa_pk), NULL),
+            CRABS_ERR_INVALID_PARAM);
+  // Unknown scheme: ED25519 has no dispatch validator — no bytes may install.
+  uint8_t ed_pk[32];
+  memset(ed_pk, 0x5A, sizeof(ed_pk));
+  EXPECT_EQ(attribute_machine_register_user_ex(am, "unknownscheme", ED25519,
+                                               ed_pk, sizeof(ed_pk), NULL),
+            CRABS_ERR_INVALID_PARAM);
+  // Unspecified scheme is the legacy sentinel, not an identity.
+  EXPECT_EQ(attribute_machine_register_user_ex(am, "unspecified",
+                                               SCHEME_UNSPECIFIED,
+                                               secp_pk, sizeof(secp_pk), NULL),
+            CRABS_ERR_INVALID_PARAM);
+
+  // Nothing above may have registered a user.
+  EXPECT_EQ(attribute_machine_find_user(am, "wronglen"), nullptr);
+  EXPECT_EQ(attribute_machine_find_user(am, "crossscheme"), nullptr);
+  EXPECT_EQ(attribute_machine_find_user(am, "unknownscheme"), nullptr);
+  EXPECT_EQ(attribute_machine_find_user(am, "unspecified"), nullptr);
+
+  // A ML-DSA-65 identity fits the keyring (1952 <= CRABS_MAX_PUBLIC_KEY) and
+  // registers once its scheme matches.
+  ASSERT_EQ(attribute_machine_register_user_ex(am, "mldsauser", DILITHIUM_3,
+                                               mldsa_pk, sizeof(mldsa_pk),
+                                               "dept:eng"),
+            CRABS_SUCCESS);
+  user_t* mldsauser = attribute_machine_find_user(am, "mldsauser");
+  ASSERT_NE(mldsauser, nullptr);
+  user_key_t* bootstrap = user_key_find(mldsauser, CRABS_USER_BOOTSTRAP_KEY_ID);
+  ASSERT_NE(bootstrap, nullptr);
+  EXPECT_EQ(bootstrap->scheme, DILITHIUM_3);
+  EXPECT_EQ(bootstrap->public_key_len, (uint32_t)CRABS_MLDSA65_PK_SIZE);
+
+  // Scheme mismatch on the keyring surface: the same bytes refusing under a
+  // mismatched scheme id through user_key_register.
+  EXPECT_EQ(user_key_register(mldsauser, "mismatch", ECDSA_P384, mldsa_pk,
+                              sizeof(mldsa_pk), "mismatch"),
+            CRABS_ERR_INVALID_PARAM);
+  EXPECT_EQ(user_key_register(mldsauser, "unknown", ED25519, mldsa_pk, 32,
+                              "unknown"),
+            CRABS_ERR_INVALID_PARAM);
+}
+
+// Non-secp users have NO legacy ECIES recipient key, so the v3 envelope
+// constructor cannot issue to them: ECIES refuses the zero-filled slot and
+// the envelope create fails closed rather than minting an undecryptable or
+// predictable envelope.
+TEST_F(TestAttributeMachine, P384UserV3EnvelopeRefused) {
+  uint8_t p384_pk[CRABS_P384_PK_SIZE];
+  uint8_t p384_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk, p384_sk), CRABS_SUCCESS);
+  OPENSSL_cleanse(p384_sk, sizeof(p384_sk));
+
+  ASSERT_EQ(attribute_machine_register_user_ex(am, "nopqenv", ECDSA_P384,
+                                               p384_pk, sizeof(p384_pk), NULL),
+            CRABS_SUCCESS);
+  user_t* p384user = attribute_machine_find_user(am, "nopqenv");
+  ASSERT_NE(p384user, nullptr);
+
+  uint8_t node_private_key[32];
+  ASSERT_EQ(crypto_random_bytes(node_private_key, sizeof(node_private_key)),
+            CRABS_SUCCESS);
+
+  // The machine's own ABE master key drives keygen; the v3 constructor then
+  // fails at the ECIES step (its recipient is the zeroed legacy slot, which
+  // crypto_ecdsa_validate_public_key refuses).
+  key_envelope_t* env = crypto_key_envelope_create(
+      (abe_master_key_t*)am->base_state.abe_mk, node_private_key, p384user,
+      1, 1000, 0);
+  EXPECT_EQ(env, nullptr)
+      << "a P-384 user has no secp256k1 recipient key — v3 envelopes refuse";
+
+  OPENSSL_cleanse(node_private_key, sizeof(node_private_key));
 }

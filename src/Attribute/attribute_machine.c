@@ -9,6 +9,7 @@
 #include "../Trigger/trigger.h"
 #include "../Scheduler/scheduler.h"
 #include "../Crypto/crypto.h"
+#include "../Crypto/crypto_dispatch.h"
 #include "../Condition/condition.h"
 #include "../Util/allocator.h"
 #include "../CRDT/crdt_merge.h"
@@ -486,6 +487,29 @@ bool attribute_machine_public_key_in_use(const attribute_machine_t* am,
   return false;
 }
 
+// R7-08 (shared by register_user and register_user_ex): parse the initial
+// attribute list onto a freshly built user record, then refuse to mint
+// privileged attributes (role, admin, owner, ...) from initial_attrs. A
+// public registration call must never create a role:admin user — privileged
+// attributes are granted only via the admin grant_role path.
+static crabs_error_e _register_user_install_attrs(user_t* user, const char* initial_attrs) {
+  user->attribute_count = _parse_attributes(initial_attrs, user->attributes, CRABS_MAX_ATTRIBUTES);
+  for (uint32_t attribute_index = 0; attribute_index < user->attribute_count; attribute_index++) {
+    const char* colon = strchr(user->attributes[attribute_index].value, ':');
+    size_t name_len = (colon != NULL)
+                          ? (size_t)(colon - user->attributes[attribute_index].value)
+                          : strlen(user->attributes[attribute_index].value);
+    char name_buf[CRABS_MAX_POLICY_EXPR];
+    if (name_len >= sizeof(name_buf)) name_len = sizeof(name_buf) - 1;
+    memcpy(name_buf, user->attributes[attribute_index].value, name_len);
+    name_buf[name_len] = '\0';
+    if (_is_privileged_attr_name(name_buf)) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+  }
+  return CRABS_SUCCESS;
+}
+
 crabs_error_e attribute_machine_register_user(attribute_machine_t* am, const char* user_id,
                                                const uint8_t public_key[33],
                                                const char* initial_attrs) {
@@ -548,25 +572,109 @@ crabs_error_e attribute_machine_register_user(attribute_machine_t* am, const cha
   user->temp_attrs = NULL;
 
   // Parse initial attributes
-  user->attribute_count = _parse_attributes(initial_attrs, user->attributes, CRABS_MAX_ATTRIBUTES);
+  const crabs_error_e attr_result = _register_user_install_attrs(user, initial_attrs);
+  if (attr_result != CRABS_SUCCESS) {
+    free(user);
+    return attr_result;
+  }
 
-  // R7-08: register_user must not mint privileged attributes (role, admin,
-  // owner, ...) from initial_attrs. Privileged attributes are granted only via
-  // the admin grant_role path; a public register_user call must not be able to
-  // create a role:admin user. Reject the whole registration if any parsed
-  // attribute name is privileged.
-  for (uint32_t i = 0; i < user->attribute_count; i++) {
-    const char* colon = strchr(user->attributes[i].value, ':');
-    size_t name_len = (colon != NULL) ? (size_t)(colon - user->attributes[i].value)
-                                      : strlen(user->attributes[i].value);
-    char name_buf[CRABS_MAX_POLICY_EXPR];
-    if (name_len >= sizeof(name_buf)) name_len = sizeof(name_buf) - 1;
-    memcpy(name_buf, user->attributes[i].value, name_len);
-    name_buf[name_len] = '\0';
-    if (_is_privileged_attr_name(name_buf)) {
-      free(user);
-      return CRABS_ERR_INVALID_PARAM;
-    }
+  // Prepend to linked list
+  user->next = am->users;
+  am->users = user;
+  am->user_count++;
+  am->base_state.version++;
+
+  _notify_attribute_change(am, "register_user", user_id, "user registered");
+  return CRABS_SUCCESS;
+}
+
+// Snapshot v20: scheme-generic registration (see attribute_machine.h). The
+// identity lives in the keyring; the fixed user_t.public_key[33] slot is
+// filled ONLY for ECDSA_SECP256K1 so the legacy ECIES/ECDSA surfaces keep
+// their wire shape intact.
+crabs_error_e attribute_machine_register_user_ex(attribute_machine_t* am,
+                                                  const char* user_id,
+                                                  signature_scheme_e sig_scheme,
+                                                  const uint8_t* public_key,
+                                                  uint32_t public_key_len,
+                                                  const char* initial_attrs) {
+  if (am == NULL || user_id == NULL || public_key == NULL || public_key_len == 0) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (sig_scheme == SCHEME_UNSPECIFIED) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+
+  // Verify user_id is unique (§8.4.1)
+  if (attribute_machine_find_user(am, user_id) != NULL) {
+    return CRABS_ERR_DUPLICATE_OPERATION;
+  }
+  // Audit M-C: reject signer_ids outside the safe charset (same as
+  // register_user — the {user_id} policy placeholder must not be able to
+  // inject policy structure).
+  if (!_is_safe_user_id(user_id)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // Audit N-3, generalized: the advertised length must be the registry-exact
+  // pk size for the scheme AND the bytes must pass the scheme's native
+  // validation. crypto_dispatch_validate_public_key refuses unknown schemes
+  // uniformly (unregistered scheme -> false), so only schemes the dispatch
+  // layer can actually validate may become an identity here.
+  if (public_key_len != crypto_dispatch_public_key_size(sig_scheme) ||
+      !crypto_dispatch_validate_public_key(sig_scheme, public_key, public_key_len)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // Audit H-1: same exclusivity discipline as register_user — the node's own
+  // key must never double as an ORDINARY user capability, EXCEPT the
+  // bootstrap admin whose registered capability IS the node key by design.
+  bool registering_bootstrap_admin =
+      am->base_state.config.bootstrap_admin[0] != '\0' &&
+      strcmp(user_id, am->base_state.config.bootstrap_admin) == 0;
+  if (am->base_state.node_key_valid && !registering_bootstrap_admin &&
+      am->base_state.node_identity.public_key != NULL &&
+      (signature_scheme_e)am->base_state.node_identity.sig_scheme == sig_scheme &&
+      am->base_state.node_identity.public_key_len == public_key_len &&
+      memcmp(am->base_state.node_identity.public_key, public_key,
+             public_key_len) == 0) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (!registering_bootstrap_admin &&
+      attribute_machine_public_key_in_use(am, public_key, public_key_len, NULL)) {
+    return CRABS_ERR_DUPLICATE_OPERATION;
+  }
+
+  // Create user entry
+  user_t* user = get_clear_memory(sizeof(user_t));
+  if (user == NULL) return CRABS_ERR_OOM;
+
+  strncpy(user->user_id, user_id, CRABS_MAX_USER_ID - 1);
+  // Only the secp256k1 form has a legacy wire slot; non-secp identities keep
+  // the slot zero-filled and are keyed through the keyring instead.
+  if (sig_scheme == ECDSA_SECP256K1) {
+    memcpy(user->public_key, public_key, 33);
+  }
+  user->status = USER_ACTIVE;
+  user->key_version = 1;
+  user->created_at = am->current_time_ms;
+  user->updated_at = am->current_time_ms;
+  user->temp_attrs = NULL;
+
+  const crabs_error_e attr_result = _register_user_install_attrs(user, initial_attrs);
+  if (attr_result != CRABS_SUCCESS) {
+    free(user);
+    return attr_result;
+  }
+
+  // Install the identity as the keyring's bootstrap default key. The
+  // validation above already passed, so user_key_register's per-scheme gate
+  // re-runs harmlessly (defence in depth); the first key becomes the user's
+  // default per its standing convention.
+  const crabs_error_e key_result = user_key_register(
+      user, CRABS_USER_BOOTSTRAP_KEY_ID, sig_scheme, public_key, public_key_len,
+      NULL);
+  if (key_result != CRABS_SUCCESS) {
+    user_destroy(user);
+    return key_result;
   }
 
   // Prepend to linked list
@@ -1154,15 +1262,14 @@ crabs_error_e user_key_register(user_t* user, const char* key_id,
   if (user->key_count >= CRABS_MAX_KEYS_PER_USER) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  // Audit N-3: validate secp256k1 compressed public keys (33 bytes) at
-  // registration so the ECIES envelope encryption never performs ECDH against
-  // an invalid recipient key. Other schemes (Ed25519, BLS, Dilithium, etc.)
-  // have their own key formats and are validated by their vtable on use.
-  if (public_key_len == 33 &&
-      (scheme == ECDSA_SECP256K1 || scheme == SCHNORR_SECP256K1)) {
-    if (!crypto_ecdsa_validate_public_key(public_key)) {
-      return CRABS_ERR_INVALID_PARAM;
-    }
+  // Audit N-3, generalized (snapshot v20): the advertised length must be the
+  // registry-exact pk size for the scheme AND the bytes must pass the
+  // scheme's native validation — an invalid EC point would make ECIES ECDH
+  // predictable, and any scheme without a dispatch validator (or an unknown
+  // scheme id) must fail closed rather than install unvalidated key material.
+  if (public_key_len != crypto_dispatch_public_key_size(scheme) ||
+      !crypto_dispatch_validate_public_key(scheme, public_key, public_key_len)) {
+    return CRABS_ERR_INVALID_PARAM;
   }
   // Check for duplicate key_id
   if (user_key_find(user, key_id) != NULL) {
