@@ -287,51 +287,12 @@ static const uint32_t CRABS_NODE_SET_PAGE_CAP = 256u;
 // (crypto_config.h). Runtime-only: never serialized, so a reload re-seeds
 // crypto_config_default() and the host must re-apply its selection.
 //
-// Packed image shared with the wasm binding (bindings-core.js) and the C
-// exports' layout comment (src/Util/wasm_helpers.c
-// crabs_wasm_get_crypto_config): 15 bytes, LITTLE-ENDIAN masks, written
-// field-by-field (never a struct memcpy — enum width/padding is an ABI
-// detail the packed form must not depend on):
-//   [ 0]      u8    envelope_write       (crabs_envelope_alg_e)
-//   [ 1.. 4]  u32le envelope_accept_mask
-//   [ 5]      u8    content_write        (crabs_content_alg_e)
-//   [ 6.. 9]  u32le content_accept_mask
-//   [10]      u8    sig_write_scheme     (signature_scheme_e, low byte)
-//   [11..14]  u32le sig_accept_mask
-static const size_t CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE = 15;
-
-static void _crypto_config_pack(const crypto_config_t* config, uint8_t* out) {
-  out[0] = (uint8_t)config->envelope_write;
-  out[1] = (uint8_t)(config->envelope_accept_mask & 0xFFu);
-  out[2] = (uint8_t)((config->envelope_accept_mask >> 8) & 0xFFu);
-  out[3] = (uint8_t)((config->envelope_accept_mask >> 16) & 0xFFu);
-  out[4] = (uint8_t)((config->envelope_accept_mask >> 24) & 0xFFu);
-  out[5] = (uint8_t)config->content_write;
-  out[6] = (uint8_t)(config->content_accept_mask & 0xFFu);
-  out[7] = (uint8_t)((config->content_accept_mask >> 8) & 0xFFu);
-  out[8] = (uint8_t)((config->content_accept_mask >> 16) & 0xFFu);
-  out[9] = (uint8_t)((config->content_accept_mask >> 24) & 0xFFu);
-  out[10] = (uint8_t)config->sig_write_scheme;
-  out[11] = (uint8_t)(config->sig_accept_mask & 0xFFu);
-  out[12] = (uint8_t)((config->sig_accept_mask >> 8) & 0xFFu);
-  out[13] = (uint8_t)((config->sig_accept_mask >> 16) & 0xFFu);
-  out[14] = (uint8_t)((config->sig_accept_mask >> 24) & 0xFFu);
-}
-
-static void _crypto_config_unpack(const uint8_t* packed, crypto_config_t* out_config) {
-  out_config->envelope_write = (crabs_envelope_alg_e)packed[0];
-  out_config->envelope_accept_mask =
-      (uint32_t)packed[1] | ((uint32_t)packed[2] << 8) |
-      ((uint32_t)packed[3] << 16) | ((uint32_t)packed[4] << 24);
-  out_config->content_write = (crabs_content_alg_e)packed[5];
-  out_config->content_accept_mask =
-      (uint32_t)packed[6] | ((uint32_t)packed[7] << 8) |
-      ((uint32_t)packed[8] << 16) | ((uint32_t)packed[9] << 24);
-  out_config->sig_write_scheme = (signature_scheme_e)packed[10];
-  out_config->sig_accept_mask =
-      (uint32_t)packed[11] | ((uint32_t)packed[12] << 8) |
-      ((uint32_t)packed[13] << 16) | ((uint32_t)packed[14] << 24);
-}
+// Packed image shared with the wasm binding (bindings-core.js): 15 bytes,
+// LITTLE-ENDIAN masks — layout contract and the single encode/decode live in
+// src/Crypto/crypto_config.{h,c} (crypto_config_pack / crypto_config_unpack).
+// wasm_helpers.c is Emscripten-gated, so this binding calls the Crypto
+// helpers directly and reuses the CRABS_CRYPTO_CONFIG_PACKED_SIZE macro;
+// only the argument validation stays N-API-shaped here.
 
 // Safe non-negative u32 for accept masks — masks ride the packed image as
 // unsigned 32-bit words; fractional or negative doubles would truncate/wrap
@@ -2883,7 +2844,7 @@ private:
   // --- Crypto config (phase-3a parity) ---
 
   // Packed crypto_config_t readback: 15-byte Buffer, LITTLE-ENDIAN masks
-  // (layout documented at _crypto_config_pack above). PROCESS-LOCAL: the
+  // (layout documented in src/Crypto/crypto_config.h). PROCESS-LOCAL: the
   // config is never serialized — after Node.deserialize this is the C
   // default (crypto_config_default()) again and the host must re-apply its
   // selection via setCryptoConfig or the create-time { crypto } option.
@@ -2892,10 +2853,10 @@ private:
     const crypto_config_t* config = state_get_crypto_config(&am_->base_state);
     if (!config)
       throw crabs_error(env, CRABS_ERR_INTERNAL, "getCryptoConfig");
-    uint8_t packed[CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE];
-    _crypto_config_pack(config, packed);
+    uint8_t packed[CRABS_CRYPTO_CONFIG_PACKED_SIZE];
+    crypto_config_pack(config, packed);
     return Napi::Buffer<uint8_t>::Copy(
-        env, packed, CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE);
+        env, packed, CRABS_CRYPTO_CONFIG_PACKED_SIZE);
   }
 
   // Replace the crypto config with a packed 15-byte image (exactly the
@@ -2909,11 +2870,15 @@ private:
       throw Napi::TypeError::New(env,
           "setCryptoConfig: packed crypto config must be a 15-byte Buffer");
     Napi::Buffer<uint8_t> packed = info[0].As<Napi::Buffer<uint8_t>>();
-    if (packed.Length() != CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE)
+    if (packed.Length() != CRABS_CRYPTO_CONFIG_PACKED_SIZE)
       throw Napi::TypeError::New(env,
           "setCryptoConfig: packed crypto config must be exactly 15 bytes");
     crypto_config_t config;
-    _crypto_config_unpack(packed.Data(), &config);
+    if (crypto_config_unpack(packed.Data(), packed.Length(), &config) !=
+        CRABS_SUCCESS) {
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM,
+                        "setCryptoConfig: packed crypto config must be exactly 15 bytes");
+    }
     state_set_crypto_config(&am_->base_state, &config);
     return env.Undefined();
   }
@@ -7426,13 +7391,18 @@ public:
     }
     if (!packed_value.IsBuffer() ||
         packed_value.As<Napi::Buffer<uint8_t>>().Length() !=
-            CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+            CRABS_CRYPTO_CONFIG_PACKED_SIZE) {
       throw Napi::TypeError::New(env,
           std::string(ctx) +
           ": config must be the packed 15-byte crypto config image (getCryptoConfig shape)");
     }
     auto packed = packed_value.As<Napi::Buffer<uint8_t>>();
-    _crypto_config_unpack(packed.Data(), option_out);
+    if (crypto_config_unpack(packed.Data(), packed.Length(), option_out) !=
+        CRABS_SUCCESS) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image (getCryptoConfig shape)");
+    }
     return option_out;
   }
 
@@ -7620,12 +7590,18 @@ public:
     crypto_config_t config;
     if (!info[0].IsBuffer() ||
         info[0].As<Napi::Buffer<uint8_t>>().Length() !=
-            CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+            CRABS_CRYPTO_CONFIG_PACKED_SIZE) {
       throw Napi::TypeError::New(env,
           std::string(ctx) +
           ": config must be the packed 15-byte crypto config image");
     }
-    _crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(), &config);
+    if (crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(),
+                             info[0].As<Napi::Buffer<uint8_t>>().Length(),
+                             &config) != CRABS_SUCCESS) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image");
+    }
     std::string scheme_name = require_js_string(info[2], ctx, "expectedScheme");
     const SchemeKeyShape* sig_shape = SchemeShapeByName(scheme_name);
     if (sig_shape == nullptr) {
@@ -7694,12 +7670,18 @@ public:
     crypto_config_t config;
     if (!info[0].IsBuffer() ||
         info[0].As<Napi::Buffer<uint8_t>>().Length() !=
-            CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+            CRABS_CRYPTO_CONFIG_PACKED_SIZE) {
       throw Napi::TypeError::New(env,
           std::string(ctx) +
           ": config must be the packed 15-byte crypto config image");
     }
-    _crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(), &config);
+    if (crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(),
+                             info[0].As<Napi::Buffer<uint8_t>>().Length(),
+                             &config) != CRABS_SUCCESS) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image");
+    }
     if (!info[2].IsObject())
       throw Napi::TypeError::New(env,
           std::string(ctx) +
@@ -8043,12 +8025,18 @@ public:
           "Expected (config, readerKey, container, options?)");
     crypto_config_t config;
     if (info[0].As<Napi::Buffer<uint8_t>>().Length() !=
-        CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+        CRABS_CRYPTO_CONFIG_PACKED_SIZE) {
       throw Napi::TypeError::New(env,
           std::string(ctx) +
           ": config must be the packed 15-byte crypto config image");
     }
-    _crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(), &config);
+    if (crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(),
+                             info[0].As<Napi::Buffer<uint8_t>>().Length(),
+                             &config) != CRABS_SUCCESS) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image");
+    }
     if (!info[1].IsObject() ||
         !info[1].As<Napi::Object>().InstanceOf(inst->abe_key_ctor.Value())) {
       throw Napi::TypeError::New(env,

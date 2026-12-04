@@ -38,6 +38,52 @@ crypto_config_t crypto_config_pq_preferred(void) {
   return config;
 }
 
+// ============================================================
+// Packed host-side image (see crypto_config.h for the layout contract)
+// ============================================================
+// Single encode/decode for every consumer of the 15-byte image — the wasm
+// seams (wasm_helpers.c) and the N-API binding call these instead of each
+// keeping a private copy, and the JS wrapper documents the same offsets
+// against this header.
+
+void crypto_config_pack(const crypto_config_t* config, uint8_t* out) {
+  out[0] = (uint8_t)config->envelope_write;
+  out[1] = (uint8_t)(config->envelope_accept_mask & 0xFFu);
+  out[2] = (uint8_t)((config->envelope_accept_mask >> 8) & 0xFFu);
+  out[3] = (uint8_t)((config->envelope_accept_mask >> 16) & 0xFFu);
+  out[4] = (uint8_t)((config->envelope_accept_mask >> 24) & 0xFFu);
+  out[5] = (uint8_t)config->content_write;
+  out[6] = (uint8_t)(config->content_accept_mask & 0xFFu);
+  out[7] = (uint8_t)((config->content_accept_mask >> 8) & 0xFFu);
+  out[8] = (uint8_t)((config->content_accept_mask >> 16) & 0xFFu);
+  out[9] = (uint8_t)((config->content_accept_mask >> 24) & 0xFFu);
+  out[10] = (uint8_t)config->sig_write_scheme;
+  out[11] = (uint8_t)(config->sig_accept_mask & 0xFFu);
+  out[12] = (uint8_t)((config->sig_accept_mask >> 8) & 0xFFu);
+  out[13] = (uint8_t)((config->sig_accept_mask >> 16) & 0xFFu);
+  out[14] = (uint8_t)((config->sig_accept_mask >> 24) & 0xFFu);
+}
+
+crabs_error_e crypto_config_unpack(const uint8_t* packed, size_t len,
+                                   crypto_config_t* out_config) {
+  if (!packed || !out_config || len != CRABS_CRYPTO_CONFIG_PACKED_SIZE) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  out_config->envelope_write = (crabs_envelope_alg_e)packed[0];
+  out_config->envelope_accept_mask =
+      (uint32_t)packed[1] | ((uint32_t)packed[2] << 8) |
+      ((uint32_t)packed[3] << 16) | ((uint32_t)packed[4] << 24);
+  out_config->content_write = (crabs_content_alg_e)packed[5];
+  out_config->content_accept_mask =
+      (uint32_t)packed[6] | ((uint32_t)packed[7] << 8) |
+      ((uint32_t)packed[8] << 16) | ((uint32_t)packed[9] << 24);
+  out_config->sig_write_scheme = (signature_scheme_e)packed[10];
+  out_config->sig_accept_mask =
+      (uint32_t)packed[11] | ((uint32_t)packed[12] << 8) |
+      ((uint32_t)packed[13] << 16) | ((uint32_t)packed[14] << 24);
+  return CRABS_SUCCESS;
+}
+
 static uint32_t _envelope_accept_bit(uint8_t format_version, uint8_t enc_alg) {
   if (format_version == 0x03) return 1u << CRABS_ACCEPT_BIT_ENVELOPE_V3_SECP256K1;
   if (format_version != 0x04) return 0;

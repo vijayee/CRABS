@@ -85,3 +85,88 @@ TEST(CryptoConfig, NullConfigFailsClosed) {
   ASSERT_FALSE(crypto_config_content_accepts(NULL, CRABS_CONTENT_ALG_ABE_ONLY));
   ASSERT_FALSE(crypto_config_sig_accepts(NULL, ECDSA_SECP256K1));
 }
+
+// ============================================================
+// Packed 15-byte image (crypto_config_pack / crypto_config_unpack)
+// ============================================================
+// The image is the single transport the wasm and N-API bindings share, so
+// the round trip is load-bearing: every field survives, byte-exact offsets
+// match crypto_config.h, and wrong-length inputs refuse.
+
+static void ExpectConfigsEqual(const crypto_config_t& expected,
+                               const crypto_config_t& actual) {
+  ASSERT_EQ((int)expected.envelope_write, (int)actual.envelope_write);
+  ASSERT_EQ(expected.envelope_accept_mask, actual.envelope_accept_mask);
+  ASSERT_EQ((int)expected.content_write, (int)actual.content_write);
+  ASSERT_EQ(expected.content_accept_mask, actual.content_accept_mask);
+  ASSERT_EQ((int)expected.sig_write_scheme, (int)actual.sig_write_scheme);
+  ASSERT_EQ(expected.sig_accept_mask, actual.sig_accept_mask);
+}
+
+TEST(CryptoConfig, PackUnpackRoundTripDefault) {
+  crypto_config_t original = crypto_config_default();
+  uint8_t packed[CRABS_CRYPTO_CONFIG_PACKED_SIZE];
+  crypto_config_pack(&original, packed);
+
+  crypto_config_t restored = crypto_config_classic_only();  // poison with a different shape
+  ASSERT_EQ(CRABS_SUCCESS,
+            crypto_config_unpack(packed, CRABS_CRYPTO_CONFIG_PACKED_SIZE, &restored));
+  ExpectConfigsEqual(original, restored);
+}
+
+// Every named preset survives the image round trip unchanged.
+TEST(CryptoConfig, PackUnpackRoundTripPresets) {
+  const crypto_config_t presets[] = {
+      crypto_config_default(),
+      crypto_config_classic_only(),
+      crypto_config_pq_preferred(),
+  };
+  for (const crypto_config_t& original : presets) {
+    uint8_t packed[CRABS_CRYPTO_CONFIG_PACKED_SIZE];
+    crypto_config_pack(&original, packed);
+    crypto_config_t restored;
+    ASSERT_EQ(CRABS_SUCCESS,
+              crypto_config_unpack(packed, sizeof(packed), &restored));
+    ExpectConfigsEqual(original, restored);
+  }
+}
+
+// Packed byte offsets (only observable via the default: distinctive values
+// on every field confirm the offsets, not just total length).
+TEST(CryptoConfig, PackOffsetsLittleEndian) {
+  crypto_config_t config = crypto_config_pq_preferred();
+  config.envelope_accept_mask   = 0xA1B2C3D4u;
+  config.content_accept_mask    = 0x01020304u;
+  config.sig_accept_mask        = 0xFFFFFFFFu;
+  config.sig_write_scheme       = DILITHIUM_3;
+  config.envelope_write         = CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+  config.content_write          = CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED;
+  uint8_t packed[CRABS_CRYPTO_CONFIG_PACKED_SIZE];
+  crypto_config_pack(&config, packed);
+
+  ASSERT_EQ((uint8_t)CRABS_ENVELOPE_ALG_HYBRID_MLKEM, packed[0]);
+  ASSERT_EQ(0xD4u, packed[1]);  // u32 little-endian: low byte first
+  ASSERT_EQ(0xC3u, packed[2]);
+  ASSERT_EQ(0xB2u, packed[3]);
+  ASSERT_EQ(0xA1u, packed[4]);
+  ASSERT_EQ((uint8_t)CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED, packed[5]);
+  ASSERT_EQ(0x04u, packed[6]);
+  ASSERT_EQ(0x03u, packed[7]);
+  ASSERT_EQ(0x02u, packed[8]);
+  ASSERT_EQ(0x01u, packed[9]);
+  ASSERT_EQ((uint8_t)DILITHIUM_3, packed[10]);
+  ASSERT_EQ(0xFFu, packed[11]);
+  ASSERT_EQ(0xFFu, packed[12]);
+  ASSERT_EQ(0xFFu, packed[13]);
+  ASSERT_EQ(0xFFu, packed[14]);
+}
+
+TEST(CryptoConfig, UnpackRefusesWrongLengthAndNull) {
+  crypto_config_t config;
+  uint8_t packed[CRABS_CRYPTO_CONFIG_PACKED_SIZE] = {0};
+  // Too short, too long, and NULL image/state all refuse.
+  EXPECT_EQ(CRABS_ERR_INVALID_PARAM, crypto_config_unpack(packed, CRABS_CRYPTO_CONFIG_PACKED_SIZE - 1, &config));
+  EXPECT_EQ(CRABS_ERR_INVALID_PARAM, crypto_config_unpack(packed, CRABS_CRYPTO_CONFIG_PACKED_SIZE + 1, &config));
+  EXPECT_EQ(CRABS_ERR_INVALID_PARAM, crypto_config_unpack(NULL, CRABS_CRYPTO_CONFIG_PACKED_SIZE, &config));
+  EXPECT_EQ(CRABS_ERR_INVALID_PARAM, crypto_config_unpack(packed, CRABS_CRYPTO_CONFIG_PACKED_SIZE, NULL));
+}

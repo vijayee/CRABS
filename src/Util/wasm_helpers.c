@@ -937,52 +937,11 @@ crabs_error_e crabs_wasm_add_register(attribute_machine_t* am, const char* name,
 // re-seeds crypto_config_default() and the host must re-apply it.
 
 // Byte-exact wire layout shared with the JS wrappers (bindings-core.js) and
-// the N-API binding (crabs_node.cc): 15 bytes, LITTLE-ENDIAN masks, written
-// field-by-field (never a struct memcpy — enum width/padding is an ABI
-// detail this packed form must not depend on):
-//   [ 0]      u8    envelope_write       (crabs_envelope_alg_e)
-//   [ 1.. 4]  u32le envelope_accept_mask
-//   [ 5]      u8    content_write        (crabs_content_alg_e)
-//   [ 6.. 9]  u32le content_accept_mask
-//   [10]      u8    sig_write_scheme     (signature_scheme_e, low byte)
-//   [11..14]  u32le sig_accept_mask
-#define CRABS_CRYPTO_CONFIG_PACKED_SIZE ((uint32_t)15)
-
-static void _crypto_config_pack(const crypto_config_t* config, uint8_t* out) {
-  out[0] = (uint8_t)config->envelope_write;
-  out[1] = (uint8_t)(config->envelope_accept_mask & 0xFFu);
-  out[2] = (uint8_t)((config->envelope_accept_mask >> 8) & 0xFFu);
-  out[3] = (uint8_t)((config->envelope_accept_mask >> 16) & 0xFFu);
-  out[4] = (uint8_t)((config->envelope_accept_mask >> 24) & 0xFFu);
-  out[5] = (uint8_t)config->content_write;
-  out[6] = (uint8_t)(config->content_accept_mask & 0xFFu);
-  out[7] = (uint8_t)((config->content_accept_mask >> 8) & 0xFFu);
-  out[8] = (uint8_t)((config->content_accept_mask >> 16) & 0xFFu);
-  out[9] = (uint8_t)((config->content_accept_mask >> 24) & 0xFFu);
-  out[10] = (uint8_t)config->sig_write_scheme;
-  out[11] = (uint8_t)(config->sig_accept_mask & 0xFFu);
-  out[12] = (uint8_t)((config->sig_accept_mask >> 8) & 0xFFu);
-  out[13] = (uint8_t)((config->sig_accept_mask >> 16) & 0xFFu);
-  out[14] = (uint8_t)((config->sig_accept_mask >> 24) & 0xFFu);
-}
-
-static crabs_error_e _crypto_config_unpack(const uint8_t* packed, uint32_t len,
-                                           crypto_config_t* out_config) {
-  if (len != CRABS_CRYPTO_CONFIG_PACKED_SIZE) return CRABS_ERR_INVALID_PARAM;
-  out_config->envelope_write = (crabs_envelope_alg_e)packed[0];
-  out_config->envelope_accept_mask =
-      (uint32_t)packed[1] | ((uint32_t)packed[2] << 8) |
-      ((uint32_t)packed[3] << 16) | ((uint32_t)packed[4] << 24);
-  out_config->content_write = (crabs_content_alg_e)packed[5];
-  out_config->content_accept_mask =
-      (uint32_t)packed[6] | ((uint32_t)packed[7] << 8) |
-      ((uint32_t)packed[8] << 16) | ((uint32_t)packed[9] << 24);
-  out_config->sig_write_scheme = (signature_scheme_e)packed[10];
-  out_config->sig_accept_mask =
-      (uint32_t)packed[11] | ((uint32_t)packed[12] << 8) |
-      ((uint32_t)packed[13] << 16) | ((uint32_t)packed[14] << 24);
-  return CRABS_SUCCESS;
-}
+// the N-API binding (crabs_node.cc): 15 bytes, LITTLE-ENDIAN masks — the
+// single encode/decode is src/Crypto/crypto_config.c crypto_config_pack /
+// crypto_config_unpack (layout contract in crypto_config.h). This file is
+// the only wasm-side seam over the shared helpers (wasm_helpers.c is
+// Emscripten-gated, so the N-API binding calls the Crypto helpers directly).
 
 EMSCRIPTEN_KEEPALIVE
 crabs_error_e crabs_wasm_get_crypto_config(attribute_machine_t* am,
@@ -992,7 +951,7 @@ crabs_error_e crabs_wasm_get_crypto_config(attribute_machine_t* am,
   }
   const crypto_config_t* config = state_get_crypto_config(&am->base_state);
   if (!config) return CRABS_ERR_INTERNAL;
-  _crypto_config_pack(config, out);
+  crypto_config_pack(config, out);
   return CRABS_SUCCESS;
 }
 
@@ -1001,7 +960,7 @@ crabs_error_e crabs_wasm_set_crypto_config(attribute_machine_t* am,
                                            const uint8_t* packed, uint32_t len) {
   if (!am || !packed) return CRABS_ERR_INVALID_PARAM;
   crypto_config_t config;
-  crabs_error_e rc = _crypto_config_unpack(packed, len, &config);
+  crabs_error_e rc = crypto_config_unpack(packed, len, &config);
   if (rc != CRABS_SUCCESS) return rc;
   // The setter keeps the identity-write-scheme contract itself (an installed
   // identity's scheme overwrites sig_write_scheme — data_model.c).
@@ -3365,7 +3324,7 @@ key_envelope_t* crabs_wasm_key_envelope_create_ex(
   const crypto_config_t* config = NULL;
   if (packed_config != NULL) {
     if (packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
-        _crypto_config_unpack(packed_config, packed_config_len,
+        crypto_config_unpack(packed_config, packed_config_len,
                               &config_storage) != CRABS_SUCCESS) {
       return NULL;   // *out_rc stays invalid_param
     }
@@ -3405,7 +3364,7 @@ int32_t crabs_wasm_key_envelope_verify_ex(
   crypto_config_t config_storage;
   if (!packed_config ||
       packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
-      _crypto_config_unpack(packed_config, packed_config_len,
+      crypto_config_unpack(packed_config, packed_config_len,
                             &config_storage) != CRABS_SUCCESS ||
       !node_public_key || !envelope) {
     return 0;   // a refusal IS the verify answer (the C seam returns bool)
@@ -3432,7 +3391,7 @@ serialized_buffer_t* crabs_wasm_key_envelope_decrypt_sk_ex(
   *out_rc = (int32_t)CRABS_ERR_INVALID_PARAM;
   if (!packed_config ||
       packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
-      _crypto_config_unpack(packed_config, packed_config_len,
+      crypto_config_unpack(packed_config, packed_config_len,
                             &config_storage) != CRABS_SUCCESS ||
       !envelope || !classical_sk) {
     return NULL;
@@ -3601,7 +3560,7 @@ int32_t crabs_wasm_content_seal(attribute_machine_t* am,
   const crypto_config_t* config = NULL;
   if (packed_config != NULL) {
     if (packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
-        _crypto_config_unpack(packed_config, packed_config_len,
+        crypto_config_unpack(packed_config, packed_config_len,
                               &config_storage) != CRABS_SUCCESS) {
       return (int32_t)CRABS_ERR_INVALID_PARAM;
     }
@@ -3662,7 +3621,7 @@ int32_t crabs_wasm_content_open(const uint8_t* packed_config,
   crypto_config_t config_storage;
   if (!packed_config ||
       packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
-      _crypto_config_unpack(packed_config, packed_config_len,
+      crypto_config_unpack(packed_config, packed_config_len,
                             &config_storage) != CRABS_SUCCESS ||
       !reader_key || !container || container_len == 0) {
     return (int32_t)CRABS_ERR_INVALID_PARAM;

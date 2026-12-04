@@ -134,6 +134,63 @@ The API mirrors `crabs-node` (the N-API bindings). See `../node/index.d.ts` for 
 - **`KeyPair`** — ECDSA secp256k1 keypair
 - **`Operation`** — A signed state-machine operation
 
+## Post-quantum surfaces (Phase 3a)
+
+Phase 3a exposes the PQ crypto core (spec: `docs/superpowers/specs/2026-12-03-post-quantum-crypto-design.md`) through every binding seam — exports only, no new C capability. The established conventions across all of these: scheme names are registry names (`'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'`), accept masks are `u32` numbers with bit positions pinned in `index.d.ts`, and the C seam's error codes surface verbatim (`alg_disabled`, `unauthorized`, `invalid_param` — no scheme-enumeration oracles).
+
+- **Crypto config** — machine creation accepts a `crypto` option
+  (`{ envelopeWrite, envelopeAcceptMask, contentWrite, contentAcceptMask,
+  sigWrite, sigAcceptMask }`, all optional; name-or-id for the write
+  selectors). Read/rewrite the live config via `getCryptoConfig()` /
+  `setCryptoConfig(packed)`: a **15-byte packed image** — `u8
+  envelope_write, u32le envelope_accept_mask, u8 content_write, u32le
+  content_accept_mask, u8 sig_write_scheme, u32le sig_accept_mask` (layout
+  contract: `src/Crypto/crypto_config.h`, single encode/decode in
+  `crypto_config.c`). Process-local: never serialized, so after a
+  deserialize it reads back the C default and the host re-applies its
+  selection. Once an identity is installed, the C setter re-pins
+  `sig_write_scheme` to that identity's scheme (a config may not demand a
+  scheme the node key cannot wield).
+- **KeyEnvelope** — the v4 scheme-parameterized envelope transport beneath
+  the frozen legacy mint/decrypt flow: `KeyEnvelope.create(node, options)`
+  (issuer secret, recipient P-384 pk, hybrid ML-KEM pk when
+  `envelope_write` is hybrid), `.serialize()`/`KeyEnvelope.deserialize(wire)`,
+  `.verify(config, nodePublicKeyHex, expectedScheme, envelope, nowMs?)`,
+  `.decrypt(config, envelope, { classicalSecretKeyHex, kemSecretKeyHex? })`;
+  `KeyEnvelope.generateSigningKeypair(scheme)` and
+  `generateMlkem768Keypair()` mint the raw key material. The legacy
+  `mintKeyEnvelope`/`decryptKeyEnvelope` flows stay byte-compatible.
+- **Content** — dual-split seal/open (`Content.seal`/`Content.open`, wire
+  `CCS1`): a fresh content key split HKDF-style and sealed under an ABE
+  policy PLUS an ML-KEM-768 encapsulation of the reader's seal key; open
+  needs BOTH halves. Config conventions mirror KeyEnvelope (seal's config
+  is an option; open has no machine, so its packed config is required).
+  ABE-only and dual-split content flows are both exposed.
+- **Dispatch** — scheme-generic primitives over the signature registry:
+  `Dispatch.keygen(scheme)`, `Dispatch.sign(scheme, secretKeyHex, ...)`,
+  `Dispatch.verify(scheme, publicKeyHex, ...)`,
+  `Dispatch.validatePublicKey(scheme, publicKeyHex)`, and the size queries
+  (`signatureSize`/`publicKeySize`/`secretKeySize`).
+- **Scheme-aware identity** — `registerUserEx(userId, publicKeyHex, scheme,
+  initialAttrs?)`, scheme-tagged keyring ops (`registerKey` + rotate/
+  suspend/activate per `index.d.ts`), the v20 readback
+  `getUserIdentity(userId)`, and `signEx(op, options)` for non-secp
+  signers (scheme + key_id ride the signed canonical bytes; the legacy
+  `sign` stays the fixed secp path and the executor refuses its ops once
+  the signer's keyring is non-empty).
+- **Node identity (v20)** — the machine's own signing identity:
+  `nodeKeyValid()`/`nodeScheme()`/`nodePublicKey()` reads (fail-open),
+  `setNodeKey(scheme, secretKeyHex, publicKeyHex)` to install/replace.
+  The secret never leaves the C state and identity bytes never travel on
+  the snapshot wire — a reload keeps the in-process continuity identity
+  (`deserialize { dropNodeKey: true }` drops even that). After a PQ
+  re-key, the legacy wrapper seams (triggers, OT appliers) still mint
+  secp256k1 signatures the machine refuses — sign via `signEx` or re-key
+  back (fail-closed by construction, never accepted unauthenticated).
+- **PqKeyMaterial** — the fresh typed key surface (`{ scheme, pkHex, skHex }`)
+  produced by Dispatch/KeyEnvelope material seams. **`KeyPair` stays
+  BYTE-EXACT legacy 65-byte** secp256k1 for every existing caller (frozen).
+
 ## Registers
 
 A register (`addRegister` / `setRegister` / `getRegister`) is a last-writer-wins

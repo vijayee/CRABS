@@ -85,10 +85,22 @@ Scheme-tagged versions of: attestations (33/64 fixed slots), dissolution tombsto
 
 ---
 
+### Execution notes (as landed)
+
+- **Task 1 — crypto_config surfaces: DONE** (186e837; de-wonk 23d9853, cross-binding test fix a226c75, skeleton 1405cd0). Create-time `crypto` option + `getCryptoConfig`/`setCryptoConfig` on both bindings; as-landed the packed image carries the live config wholesale (not a partial) — the create option is a PARTIAL override merged over the machine's current config (wasm `applyCryptoConfigOverride` reads the live image, applies the override bytes, writes back).
+- **Task 2 — PQ key envelope seams: DONE** (47e2125; review fixes 1cdc5b6 validate-nowMs-before-resolve, 8eca5a4 decrypt plaintext guard + PQ shape refusals). v3 legacy flows byte-compat; verify/decrypt config-gated with verbatim codes.
+- **Task 3 — dual-split content container: DONE** (27938a4; review fix 5d4f73a seal outPtr leak + Buffer/Uint8Array parity + named grow constants). Open's packed config REQUIRED (no machine side).
+- **Task 4 — scheme-generic dispatch: DONE** (4718fff; review fixes ce3660c staging-inside-try + d.ts parity, 744cf52 keygen refuses shapeless scheme ids). Size queries match C constants.
+- **Task 5 — scheme-aware user identity: DONE** (70744ba; fix ffdf923 wasm signEx explicit keyId staging). registerUserEx/keyring scheme tags/getUserIdentity/signEx both bindings.
+- **Task 6 — v20 node identity surfaces: DONE** (2454629; docs 9a08a14 restored-identity degradation + PQ-rekey legacy-seam notes). Custody handoff tested (reload → fail-closed sign → setNodeKey re-inject).
+- **Task 7 — PQ key material types, KeyPair frozen: DONE** (c4af6d6) + shapeless-id hardening (744cf52). KeyPair byte-exact legacy 65-byte pinned in both d.ts.
+- **Task 8 — pipeline + consolidation + docs: DONE** (this commit). **Consolidation:** the 15-byte packed-image encode/decode (drifting private copies in wasm_helpers.c and crabs_node.cc) is now SINGLE-SOURCED in `src/Crypto/crypto_config.{h,c}` as `crypto_config_pack` / `crypto_config_unpack` (layout contract in the header; round-trip + offset + refusal unit tests in `test/test_crypto_config.cpp`). `wasm_helpers.c` is fully `#ifdef __EMSCRIPTEN__`-gated so node cannot call it — the N-API binding calls the Crypto helpers directly instead. The JS wrapper stays thin: `bindings-core.js` keeps its option normalization and 6-byte-field read-modify-write over the fetched image, documented against the same header contract. Full pipeline rerun (root `build_wasm.sh` off the pinned deps archives; consumers recopied: `examples/video_platform_p2p/public/`, `cookbook/site/dist/assets/wasm/` via `build.mjs`); node addon rebuilt; suites: native CryptoConfig 10/10, wasm + node full suites green. Docs: phase-3a sections in both binding READMEs, spec §"Phase 3a execution — deferrals" (parity landed; 3b wire-break family + interop KATs remain). CLAUDE.md's `/tmp/openssl-3.5.0` staging line verified current — no stale reference found.
+- **Task 9 — interop KATs: NOT LANDED** (stays open; spec §Phase-1 deferral remains listed under Phase 3b-adjacent deferrals).
+
 ### Self-review checklist (fill at execution end)
 
-- [ ] Spec §deferrals updated (bindings parity landed / 3b remains)
-- [ ] d.ts files complete for every new export (wasm + node)
-- [ ] All suites green on fresh artifacts (native + wasm + node)
-- [ ] De-wonk loop run over the phase diff
-- [ ] Plan checkboxes + execution notes
+- [x] Spec §deferrals updated (bindings parity landed / 3b remains)
+- [x] d.ts files complete for every new export (wasm + node)
+- [x] All suites green on fresh artifacts (native + wasm + node)
+- [x] Final self-review over the phase diff: consolidation drift guard (single C pack/unpack; JS consumers thin; no private copies remain) — full de-wonk skill run left to the session owner if desired
+- [x] Plan checkboxes + execution notes

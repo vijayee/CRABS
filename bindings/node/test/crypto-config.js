@@ -48,7 +48,7 @@ function mustThrowWith(invoke, fragment, label) {
 }
 
 // Packed layout (15 bytes, little-endian masks) — byte-exact with the C
-// helper comment (_crypto_config_pack, crabs_node.cc):
+// layout contract (CRABS_CRYPTO_CONFIG_PACKED_SIZE comment, crypto_config.h):
 //   [0] u8 envelope_write, [1..4] u32le envelope_accept_mask,
 //   [5] u8 content_write,  [6..9] u32le content_accept_mask,
 //   [10] u8 sig_write_scheme, [11..14] u32le sig_accept_mask.

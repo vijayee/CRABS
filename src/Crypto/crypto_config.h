@@ -69,6 +69,33 @@ typedef struct crypto_config_t {
   uint32_t             sig_accept_mask;
 } crypto_config_t;
 
+// Packed host-side image of a crypto_config_t, shared by BOTH bindings (wasm
+// seams in src/Util/wasm_helpers.c, N-API in bindings/node) and the JS
+// wrappers that read-modify-write it (bindings/wasm/bindings-core.js):
+// 15 bytes, LITTLE-ENDIAN masks, written field-by-field (never a struct
+// memcpy — enum width/padding is an ABI detail this packed form must not
+// depend on):
+//   [ 0]      u8    envelope_write       (crabs_envelope_alg_e)
+//   [ 1.. 4]  u32le envelope_accept_mask
+//   [ 5]      u8    content_write        (crabs_content_alg_e)
+//   [ 6.. 9]  u32le content_accept_mask
+//   [10]      u8    sig_write_scheme     (signature_scheme_e, low byte)
+//   [11..14]  u32le sig_accept_mask
+// NOTE: wire formats themselves are self-describing (format_version +
+// enc_alg / scheme id); this image exists only so hosts can carry the
+// process-local selection across binding seams. It is never serialized in
+// band.
+#define CRABS_CRYPTO_CONFIG_PACKED_SIZE ((size_t)15)
+
+// Pack `config` into `out` (CRABS_CRYPTO_CONFIG_PACKED_SIZE bytes).
+void crypto_config_pack(const crypto_config_t* config, uint8_t* out);
+
+// Unpack exactly CRABS_CRYPTO_CONFIG_PACKED_SIZE bytes; any other length or
+// a NULL image/state returns CRABS_ERR_INVALID_PARAM without touching
+// out_config.
+crabs_error_e crypto_config_unpack(const uint8_t* packed, size_t len,
+                                   crypto_config_t* out_config);
+
 // Default: new writes use the classical P-384 baseline; every implemented
 // read path stays accepted. (Spec decision: the classical upgrade is a
 // DEFAULT; PQ remains opt-in.)

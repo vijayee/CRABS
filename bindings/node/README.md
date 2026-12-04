@@ -264,6 +264,51 @@ batches) runs in `test/raft.js`. Membership change rides the C reactor
 (`crabs_raft_module_change_membership`) — binding exposure follows once
 host-level cluster management needs it.
 
+### Post-quantum surfaces (Phase 3a)
+
+The N-API binding mirrors the wasm binding's PQ surfaces 1:1 (see the
+crabs-wasm README's "Post-quantum surfaces" section for the narrative and
+`index.d.ts` for full signatures). Established conventions: scheme names are
+registry names (`'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'`; the
+name-or-id convention applies), accept masks are `u32` numbers (bit
+positions pinned in `index.d.ts`), and C seam error codes surface verbatim
+(`alg_disabled`, `unauthorized`, `invalid_param` — no scheme-enumeration
+oracles).
+
+- **Crypto config** — `new Node(id, { crypto: {...} })` / `Node.create`
+  option (`CryptoConfigOption`), plus `node.getCryptoConfig()` → the packed
+  15-byte image and `node.setCryptoConfig(packed)` (wholesale replace).
+  Process-local: never serialized — re-apply after `deserialize`. An
+  installed identity re-pins the signature write scheme.
+- **KeyEnvelope** — `KeyEnvelope.create(node, options)` /
+  `serialize()` / `deserialize(wire)` / `verify(config, nodePublicKeyHex,
+  expectedScheme, envelope, nowMs?)` / `decrypt(config, envelope, options)`;
+  material seams `generateSigningKeypair(scheme)` and
+  `generateMlkem768Keypair()`. Legacy `mintKeyEnvelope`/`decryptKeyEnvelope`
+  flows stay byte-compatible.
+- **Content** — `Content.seal(...)`/`Content.open(...)`: the dual-split
+  (HKDF-split CEK → ABE policy + ML-KEM backstop) container alongside the
+  ABE-only path; config conventions mirror KeyEnvelope (open's packed
+  config is REQUIRED — it has no machine).
+- **Dispatch** — `Dispatch.keygen`/`sign`/`verify`/`validatePublicKey` +
+  `signatureSize`/`publicKeySize`/`secretKeySize` over the scheme registry.
+- **Scheme-aware identity** — `registerUserEx(userId, publicKeyHex, scheme,
+  initialAttrs?)`, scheme-tagged keyring (`registerKey`/`rotateKey`/...),
+  `getUserIdentity(userId)` readback, and `signEx(op, scheme, secretKeyHex,
+  keyId?)` (positional, mirroring the legacy `sign(op, key)` seam) for
+  non-secp signers; the legacy `sign` path fails closed once a keyring
+  exists.
+- **Node identity (v20)** — `nodeKeyValid()`/`nodeScheme()`/`nodePublicKey()`
+  (fail-open reads), `setNodeKey(scheme, secretKeyHex, publicKeyHex)`.
+  The secret never leaves the C state and never travels the snapshot wire —
+  reload keeps in-process continuity (`deserialize { dropNodeKey: true }`
+  drops even that). After a PQ re-key the legacy wrapper seams (triggers,
+  OT appliers) still mint secp signatures the machine refuses — sign via
+  `signEx` or re-key back.
+- **PqKeyMaterial** — typed `{ scheme, pkHex, skHex }` key material.
+  **`KeyPair` stays BYTE-EXACT legacy 65-byte** secp256k1 for every
+  existing caller (frozen).
+
 ## Testing
 
 ```bash
