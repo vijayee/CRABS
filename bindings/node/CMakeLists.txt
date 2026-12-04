@@ -15,7 +15,10 @@ set(CMAKE_C_STANDARD 11)
 # separate build step for libcrabs.a.
 
 set(CRABS_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
-file(GLOB_RECURSE CRABS_C_SRC "${CRABS_ROOT}/src/*/*.c")
+# CONFIGURE_DEPENDS: the glob must re-run when new src/ files land (PQ era
+# added src/Crypto/crypto_dispatch.c et al.) — stale cached globs surface as
+# runtime undefined-symbol errors, not compile errors.
+file(GLOB_RECURSE CRABS_C_SRC CONFIGURE_DEPENDS "${CRABS_ROOT}/src/*/*.c")
 
 # ============================================================
 # OpenABE / RELIC / GMP (same as the main CMakeLists.txt)
