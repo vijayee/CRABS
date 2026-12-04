@@ -3834,8 +3834,9 @@ TEST(TestLineage, TombstoneLeadingByteDisambiguationPinned) {
 
   // (4) And the reverse: the honestly-signed tagged body can't be misparsed
   // as legacy — rewriting ONLY its version byte into the legacy tag 0x01
-  // sends it to the legacy route, whose string16 reader now sees the tagged
-  // tag byte (0x01) as a length MSB → an over-long string refuses.
+  // sends it to the legacy route, whose string16 reader (u16le) now sees the
+  // tagged tag byte (0x01) as a length LSB and payload[2] as its MSB → an
+  // over-long string refuses.
   {
     uint8_t flipped[CRABS_DISSOLUTION_WIRE_MAX];
     memcpy(flipped, tagged_wire, tagged_wire_len);

@@ -2401,6 +2401,7 @@ crabs_error_e lineage_sign_dissolution(state_t* parent, const char* child_id,
   if (crypto_dispatch_sign(signed_scheme, signing_key, signing_key_len,
                            tombstone, tombstone_len, signature_out,
                            (uint32_t)cap, &signature_len) != CRABS_SUCCESS) {
+    *sig_scheme_out = (signature_scheme_e)0;
     *signature_len_out = 0;
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
