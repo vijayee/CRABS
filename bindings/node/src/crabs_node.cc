@@ -4409,6 +4409,15 @@ private:
     return ot_op;
   }
 
+  // PQ-REKEY caveat (d.ts mirrors this): the legacy wrapper seams — this
+  // helper's doc/tree appliers, the ordered-set sugar OrderedSetApply,
+  // createTrigger, defineOperationType and reportEquivocation — sign with
+  // the wrapper's own minted secp256k1 pair (node_key_), NOT the machine's
+  // scheme-tagged identity. After a setNodeKey re-key to 'ecdsa-p384' or
+  // 'mldsa65', ops minted here still carry a 64-byte ECDSA signature that
+  // scheme-gated verify (crypto_verify_operation_auth_v2) refuses —
+  // fail-closed by construction. Phase 3b will scheme-tag the seams.
+
   // Compose, node-key-sign and execute ONE OT op through the machine
   // executor — the tail shared by the document and tree appliers (the
   // ordered-set sugar OrderedSetApply carries its own copy of this).
@@ -6469,6 +6478,12 @@ private:
                               previous_public, previous_public_len);
       }
     }
+    // Degradation when the identity re-apply fails: state_set_node_key_ex
+    // is all-or-nothing (validate-before-mutate, never a half-swapped
+    // identity), so a refused install leaves the restored machine KEYLESS
+    // and fail-closed — every identity-gated signing surface refuses and
+    // the host re-injects via setNodeKey. Hosts discover the gap through
+    // nodeKeyValid() (false) / nodeScheme() / nodePublicKey() (null).
     // Ordering config + HLC continuity. Ordering config is wrapper-created
     // (ordering_config_ member) and NEVER serialized — the restored state
     // carries none, so the wrapper's machine-owned instance is re-applied

@@ -859,6 +859,19 @@ export interface Node {
    */
   setNodeKey(scheme: DispatchScheme, secretKeyHex: string,
              publicKeyHex: string): void;
+  // LEGACY-SEAM caveat after a PQ re-key: the legacy wrapper seams —
+  // createTrigger, the OT appliers (otInsertText/otDeleteRange/otApplyStyle/
+  // otMergeSpans/otSplitSpan and the ordered-set sugar, all through the
+  // internal OtOpExecute path) and reportEquivocation (defineOperationType
+  // shares the idiom) — still sign with the wrapper's own minted secp256k1
+  // pair (getNodeKey()'s ECDSA material), NOT with the machine's
+  // scheme-tagged identity. After setNodeKey re-keys the machine to
+  // 'ecdsa-p384' or 'mldsa65', ops these seams mint still carry a 64-byte
+  // ECDSA signature that the machine — and every peer under scheme-gated
+  // verify (crypto_verify_operation_auth_v2) — REFUSES: fail-closed by
+  // construction, never accepted unauthenticated. Until Phase 3b
+  // scheme-tags the legacy seams, sign through signEx (key_id + scheme)
+  // or re-key back to 'ecdsa-secp256k1' before using them.
   /** Subscribe to state-change events ('change' only). Returns an off() function. */
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;
   getUser(userId: string): UserInfo | undefined;

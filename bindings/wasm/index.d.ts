@@ -1052,6 +1052,17 @@ export interface Node {
    */
   setNodeKey(scheme: DispatchScheme, secretKeyHex: string,
              publicKeyHex: string): void;
+  // LEGACY-SEAM caveat after a PQ re-key: the legacy wrapper seams — the
+  // createTrigger-idiom admin ops (defineOperationType, reportEquivocation)
+  // and the OT appliers (otApplyStyle/otDocumentApply/otTreeApply, plus the
+  // otInsertText/otDeleteRange sugar) — sign through crabs_wasm_sign_with_
+  // node_key, which refuses outright (CRABS_ERR_CRYPTOGRAPHIC_ERROR) once
+  // the machine's identity is NOT 'ecdsa-secp256k1'. After setNodeKey
+  // re-keys the machine to 'ecdsa-p384' or 'mldsa65', these seams fail
+  // closed AT SIGN TIME — they mint no ops a scheme-gated verify would
+  // refuse (never accepted unauthenticated). Until Phase 3b scheme-tags
+  // the legacy seams, sign through signEx (key_id + scheme) or re-key back
+  // to 'ecdsa-secp256k1' before using them.
   /** Subscribe to state-change events ('change' only). Returns an
    *  unsubscribe function that removes the listener again. */
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;

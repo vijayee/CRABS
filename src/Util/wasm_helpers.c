@@ -3996,7 +3996,13 @@ attribute_machine_t* crabs_wasm_deserialize_state(
                                   previous_public_key, previous_public_key_len);
         if (identity_err != CRABS_SUCCESS) {
           // Refused install (registry-size/validate/OOM): skip it — the
-          // restored machine runs unsigned fail-closed, exactly as before.
+          // restore degrades all-or-nothing: state_set_node_key_ex mutates
+          // only after validation, so a refusal can never leave a HALF-
+          // restored identity. The restored machine is left KEYLESS and
+          // fail-closed (every identity-gated signing surface refuses)
+          // until the host re-injects via setNodeKey; hosts discover the
+          // gap through nodeKeyValid() (false, crabs_wasm_node_identity_
+          // valid) / nodeScheme() / nodePublicKey().
         }
       }
     }
