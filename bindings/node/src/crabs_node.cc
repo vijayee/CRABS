@@ -2877,7 +2877,7 @@ private:
     if (crypto_config_unpack(packed.Data(), packed.Length(), &config) !=
         CRABS_SUCCESS) {
       throw crabs_error(env, CRABS_ERR_INVALID_PARAM,
-                        "setCryptoConfig: packed crypto config must be exactly 15 bytes");
+                        "setCryptoConfig: invalid packed crypto config");
     }
     state_set_crypto_config(&am_->base_state, &config);
     return env.Undefined();

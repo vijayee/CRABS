@@ -19,6 +19,7 @@ if (BUILD_TESTING)
         test_crdt.cpp
         test_crypto.cpp
         test_crypto_pq.cpp
+        test_pq_interop_kat.cpp
         test_ecies_p384.cpp
         test_key_envelope_v4.cpp
         test_content_container.cpp
@@ -75,6 +76,7 @@ if (BUILD_TESTING)
     )
 
     add_dependencies(testcrabs crabs)
+    target_include_directories(testcrabs PRIVATE ${OPENSSL_INCLUDE_DIR})
     target_link_libraries(testcrabs PRIVATE crabs)
     # Hardening/sanitizer flags mirror the root CMakeLists (crabs target).
     # Flags apply to the test sources only — the fetched googletest targets
