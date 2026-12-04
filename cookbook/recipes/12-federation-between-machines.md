@@ -106,9 +106,10 @@ each of which leaves a different provable residue for outsiders.
 - *The sever*: `__dissolve_machine__` sets B's durable
   `lineage_parent_dissolved` flag — every `@parent/` endorsement on B fails
   closed *instantly*, even with a valid unexpired attestation in hand.
-- *The off-chain proof*: `lineageTombstone` mints A's ECDSA over the
-  canonical body `u8 tag + string16 child_id + u64le parent_key_version`,
-  honesty-gated (the entry must currently read DISSOLVED — minting one for a
+- *The off-chain proof*: `lineageTombstone` mints A's node-identity
+  signature over the canonical tagged body `u8 body version 0x10 + u8 tag +
+  string16 child_id + u64le parent_key_version`, honesty-gated (the entry
+  must currently read DISSOLVED — minting one for a
   live child is a lie and refuses), and B consumes it through the
   `__receive_dissolution__` op, verifying tip-only and refusing re-delivery
   idempotently.
@@ -240,9 +241,11 @@ issuance:
   machine-ghost case); issuer machine stamps the window from ITS time
   source (a machine never reads the wall clock itself)
   src/Lineage/lineage.h:621-623
-  wire image: u32le length + canonical body + 64-byte parent ECDSA; body
-  format v2 (CRABS_ATTESTATION_FORMAT_VERSION 0x02 src/Lineage/lineage.h:32),
-  canonical body cap 512 (:38); expires-before-now refused at mint
+  wire image: u32le length + canonical body + scheme-tagged signature
+  region (sig_scheme + sig_len + bytes — 64-byte secp256k1 for the default
+  identity; v2 keeps the fixed 64-byte slot and reads byte-exact); body
+  format v3 (CRABS_ATTESTATION_FORMAT_VERSION 0x03 src/Lineage/lineage.h:37),
+  canonical body cap 512 (:46); expires-before-now refused at mint
   :620-629; canonical body layout (u8 format_version + string16
   ids/attributes + u64le window + u64le stamp, under the u32le prefix) in
   lineage.c _attestation_write_canonical_body — fully parseable from JS
@@ -280,14 +283,18 @@ sever: __dissolve_machine__ sets B's durable lineage_parent_dissolved flag
   src/StateMachine/state_machine.c:716-723 — every @parent/ endorsement on
   B fails closed instantly, even with a valid unexpired attestation)
 off-chain proof: lineageTombstone — wasm bindings/wasm/index.d.ts:764,
-  node :580; canonical body u8 tag + string16 child_id + u64le
-  parent_key_version + 64-byte parent sig, NO length prefix; honesty gate
+  node :580; tagged canonical body u8 body version 0x10 + u8 LINEAGE_DISSOLVED
+  tag + string16 child_id + u64le parent_key_version + scheme-tagged
+  signature region (sig_scheme + sig_len + bytes; 64-byte secp256k1 for the
+  default identity), NO length prefix; honesty gate
   (a live child refuses — the entry must currently read DISSOLVED,
   lineage.c:1937); tombstone wire bytes ARE the __receive_dissolution__
-  delivery bytes (src/Lineage/lineage.h:551-562, delivery spec :570-593) —
+  delivery bytes (src/Lineage/lineage.h — tombstone wire section, delivery
+  spec lineage_op_receive_dissolution) —
   a relay can never mint a differently-framed dissolution; delivery is
-  tip-verified and idempotent (replay refuses already_performed — node
-  lineage smoke bindings/node/lineage_smoke.mjs:198-239)
+  tip-verified (scheme-aware: P-384/PQ parent identities verify) and
+  idempotent (replay refuses already_performed — node
+  lineage smoke bindings/node/lineage_smoke.mjs receive-dissolution section)
 clock: expiry executed against the verifier's time source; default
   SYSTEM_CLOCK reads the UNAUTHENTICATED platform clock
   src/StateMachine/state_machine.h:267-272; the authenticated HTTPS
