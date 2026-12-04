@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 #include <openssl/sha.h>
+#include <openssl/crypto.h>
 
 extern "C" {
 #include "../src/Lineage/lineage.h"
@@ -581,6 +582,10 @@ static void bind_child_to_parent(state_t* child_state,
                                  const char* parent_id,
                                  const char* child_id) {
   memcpy(child_state->lineage_parent_public_key, parent_key->public_key, 33);
+  // Snapshot v20: chain entries are scheme-tagged — a hand-built pin stamps
+  // the ECDSA_SECP256K1 identity the fixed 33-byte pair represents.
+  child_state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  child_state->lineage_parent_public_key_len = 33;
   strncpy(child_state->lineage_parent_id, parent_id,
           sizeof(child_state->lineage_parent_id) - 1);
   strncpy(child_state->lineage_self_id, child_id,
@@ -591,6 +596,8 @@ static void bind_child_to_parent(state_t* child_state,
   ASSERT_NE(child_state->lineage_key_chain, nullptr);
   child_state->lineage_key_chain[0].key_version =
       CRABS_LINEAGE_KEY_VERSION_START;
+  child_state->lineage_key_chain[0].sig_scheme = ECDSA_SECP256K1;
+  child_state->lineage_key_chain[0].public_key_len = 33;
   memcpy(child_state->lineage_key_chain[0].public_key,
          parent_key->public_key, 33);
   child_state->lineage_key_chain_count = 1;
@@ -3278,8 +3285,8 @@ TEST(TestLineage, RevokedChildCannotReceiveNewAttestations) {
 
   // The issued-before-revoke attestation still verifies inside its window —
   // revocation stops ISSUING, it does not forge-void what was signed.
-  EXPECT_TRUE(attestation_verify(parent->node_public_key, "child-red",
-                                 &attestation, g_test_clock_ms));
+  EXPECT_TRUE(attestation_verify(state_node_public_key(parent, nullptr),
+                                 "child-red", &attestation, g_test_clock_ms));
 
   machine_blueprint_destroy(blueprint);
   attribute_machine_destroy(child);
@@ -3371,6 +3378,9 @@ typedef struct {
 static void keychain_bind_child(state_t* child_state,
                                 const uint8_t spawn_pin_public_key[33]) {
   memcpy(child_state->lineage_parent_public_key, spawn_pin_public_key, 33);
+  // Snapshot v20: scheme-tagged pin + chain entry [0].
+  child_state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  child_state->lineage_parent_public_key_len = 33;
   strncpy(child_state->lineage_parent_id, "parent-red",
           sizeof(child_state->lineage_parent_id) - 1);
   strncpy(child_state->lineage_self_id, "child-red",
@@ -3381,6 +3391,8 @@ static void keychain_bind_child(state_t* child_state,
   ASSERT_NE(child_state->lineage_key_chain, nullptr);
   child_state->lineage_key_chain[0].key_version =
       CRABS_LINEAGE_KEY_VERSION_START;
+  child_state->lineage_key_chain[0].sig_scheme = ECDSA_SECP256K1;
+  child_state->lineage_key_chain[0].public_key_len = 33;
   memcpy(child_state->lineage_key_chain[0].public_key, spawn_pin_public_key,
          33);
   child_state->lineage_key_chain_count = 1;
@@ -3589,6 +3601,9 @@ TEST(TestLineage, KeyChainRecordServesAllChildrenOfOneParent) {
   state_t* foreign_child = state_create();
   ASSERT_NE(foreign_child, nullptr);
   memcpy(foreign_child->lineage_parent_public_key, harness.k1->public_key, 33);
+  // Snapshot v20: scheme-tagged pin + chain entry [0].
+  foreign_child->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  foreign_child->lineage_parent_public_key_len = 33;
   strncpy(foreign_child->lineage_parent_id, "someone-else",
           sizeof(foreign_child->lineage_parent_id) - 1);
   strncpy(foreign_child->lineage_self_id, "child-green",
@@ -3599,6 +3614,8 @@ TEST(TestLineage, KeyChainRecordServesAllChildrenOfOneParent) {
   ASSERT_NE(foreign_child->lineage_key_chain, nullptr);
   foreign_child->lineage_key_chain[0].key_version =
       CRABS_LINEAGE_KEY_VERSION_START;
+  foreign_child->lineage_key_chain[0].sig_scheme = ECDSA_SECP256K1;
+  foreign_child->lineage_key_chain[0].public_key_len = 33;
   memcpy(foreign_child->lineage_key_chain[0].public_key,
          harness.k1->public_key, 33);
   foreign_child->lineage_key_chain_count = 1;
@@ -3635,6 +3652,9 @@ TEST(TestLineage, KeyChainRotatePrefersLineageSelfIdOverBootstrap) {
   state_t* bound_to_self = state_create();
   ASSERT_NE(bound_to_self, nullptr);
   memcpy(bound_to_self->lineage_parent_public_key, harness.k1->public_key, 33);
+  // Snapshot v20: scheme-tagged pin + chain entry [0].
+  bound_to_self->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  bound_to_self->lineage_parent_public_key_len = 33;
   strncpy(bound_to_self->lineage_parent_id, "self-red",
           sizeof(bound_to_self->lineage_parent_id) - 1);
   bound_to_self->lineage_parent_bound = true;
@@ -3643,6 +3663,8 @@ TEST(TestLineage, KeyChainRotatePrefersLineageSelfIdOverBootstrap) {
   ASSERT_NE(bound_to_self->lineage_key_chain, nullptr);
   bound_to_self->lineage_key_chain[0].key_version =
       CRABS_LINEAGE_KEY_VERSION_START;
+  bound_to_self->lineage_key_chain[0].sig_scheme = ECDSA_SECP256K1;
+  bound_to_self->lineage_key_chain[0].public_key_len = 33;
   memcpy(bound_to_self->lineage_key_chain[0].public_key,
          harness.k1->public_key, 33);
   bound_to_self->lineage_key_chain_count = 1;
@@ -4848,4 +4870,143 @@ TEST(TestLineage, GenesisChainPinCarriesParentsSpawnVersion) {
   attribute_machine_destroy(child);
   machine_blueprint_destroy(blueprint);
   spawn_parent_destroy(&harness);
+}
+
+// ============================================================
+// Snapshot v20: scheme-generic rotation (lineage_key_rotate_ex)
+// ============================================================
+// P-384 rotate consistency: rotating a P-384-keyed parent onto another P-384
+// key mints the scheme-tagged 'PKS' record, appends the P-384 retained entry
+// to the parent's retired tail, and the child chain advances with the tagged
+// entry. The A11-5 reinstall gate and the sk/pk pairing gate both refuse
+// mismatches.
+TEST(TestLineage, KeyChainRotateP384SchemeTaggedConsistency) {
+  uint8_t old_private_key[CRABS_P384_SK_SIZE];
+  uint8_t old_public_key[CRABS_P384_PK_SIZE];
+  uint8_t new_private_key[CRABS_P384_SK_SIZE];
+  uint8_t new_public_key[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(old_public_key, old_private_key),
+            CRABS_SUCCESS);
+  ASSERT_EQ(crypto_p384_keypair(new_public_key, new_private_key),
+            CRABS_SUCCESS);
+
+  // A P-384-keyed parent root.
+  state_t* parent_state = state_create();
+  ASSERT_NE(parent_state, nullptr);
+  ASSERT_EQ(state_set_node_key_ex(parent_state, ECDSA_P384,
+                                  old_private_key, CRABS_P384_SK_SIZE,
+                                  old_public_key, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  strncpy(parent_state->config.bootstrap_admin, "parent-pq",
+          sizeof(parent_state->config.bootstrap_admin) - 1);
+
+  // Rotate onto the new P-384 pair.
+  uint8_t* record = nullptr;
+  size_t record_len = 0;
+  ASSERT_EQ(lineage_key_rotate_ex(parent_state, ECDSA_P384,
+                                  new_private_key, CRABS_P384_SK_SIZE,
+                                  new_public_key, CRABS_P384_PK_SIZE,
+                                  1700000000000ULL, &record, &record_len),
+            CRABS_SUCCESS);
+  ASSERT_NE(record, nullptr);
+  ASSERT_GT(record_len, (size_t)(8 + 5 + 49 + 5 + 49 + 5 + 96));
+
+  // The record is the scheme-tagged 'PKS' form with registry-exact tags.
+  EXPECT_EQ(record[0], 'P');
+  EXPECT_EQ(record[1], 'K');
+  EXPECT_EQ(record[2], 'S');
+  const size_t new_pk_tag_offset = 3 + 8;  // scheme(1) + len(4le) follow
+  EXPECT_EQ(record[new_pk_tag_offset], (uint8_t)ECDSA_P384);
+  EXPECT_EQ(memcmp(record + new_pk_tag_offset + 5, new_public_key, 49), 0);
+  const size_t old_pk_tag_offset =
+      new_pk_tag_offset + 5 + CRABS_P384_PK_SIZE;
+  EXPECT_EQ(record[old_pk_tag_offset], (uint8_t)ECDSA_P384);
+  EXPECT_EQ(memcmp(record + old_pk_tag_offset + 5, old_public_key, 49), 0);
+
+  // Parent side: version bumped (P-384 generation starts at START too), the
+  // tagged record is stashed, and the RETIRED tail carries the OLD P-384
+  // key under its scheme.
+  EXPECT_EQ(parent_state->lineage_key_version,
+            (uint64_t)CRABS_LINEAGE_KEY_VERSION_START + 1);
+  ASSERT_NE(parent_state->lineage_last_key_transition, nullptr);
+  EXPECT_EQ(parent_state->lineage_last_key_transition_len, record_len);
+  EXPECT_EQ(memcmp(parent_state->lineage_last_key_transition, record,
+                   record_len), 0);
+  ASSERT_EQ(parent_state->lineage_retired_keys_count, 1u);
+  EXPECT_EQ(parent_state->lineage_retired_keys[0].key_version,
+            (uint64_t)CRABS_LINEAGE_KEY_VERSION_START);
+  EXPECT_EQ(parent_state->lineage_retired_keys[0].sig_scheme,
+            (uint8_t)ECDSA_P384);
+  EXPECT_EQ(parent_state->lineage_retired_keys[0].public_key_len,
+            CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(parent_state->lineage_retired_keys[0].public_key,
+                   old_public_key, CRABS_P384_PK_SIZE), 0);
+
+  // A11-5: a second rotation without INSTALLING the new key refuses — the
+  // stashed record's tagged new_pk no longer equals the installed key.
+  uint8_t* unused_record = nullptr;
+  size_t unused_len = 0;
+  EXPECT_EQ(lineage_key_rotate_ex(parent_state, ECDSA_P384,
+                                  new_private_key, CRABS_P384_SK_SIZE,
+                                  new_public_key, CRABS_P384_PK_SIZE,
+                                  1700000000000ULL,
+                                  &unused_record, &unused_len),
+            CRABS_ERR_INVALID_PARAM);
+  EXPECT_EQ(unused_record, nullptr);
+
+  // sk/pk pairing: a rotation advertising a mismatching pair refuses before
+  // anything mutates.
+  uint8_t unrelated_private_key[CRABS_P384_SK_SIZE];
+  uint8_t unrelated_public_key[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(unrelated_public_key, unrelated_private_key),
+            CRABS_SUCCESS);
+  EXPECT_EQ(lineage_key_rotate_ex(parent_state, ECDSA_P384,
+                                  new_private_key, CRABS_P384_SK_SIZE,
+                                  unrelated_public_key, CRABS_P384_PK_SIZE,
+                                  1700000000000ULL,
+                                  &unused_record, &unused_len),
+            CRABS_ERR_INVALID_PARAM);
+
+  // Child side: accept the tagged record — the chain advances with the
+  // scheme-tagged P-384 entry.
+  state_t* child_state = state_create();
+  ASSERT_NE(child_state, nullptr);
+  memcpy(child_state->lineage_parent_public_key, old_public_key,
+         CRABS_P384_PK_SIZE);
+  child_state->lineage_parent_key_scheme = ECDSA_P384;
+  child_state->lineage_parent_public_key_len = CRABS_P384_PK_SIZE;
+  strncpy(child_state->lineage_parent_id, "parent-pq",
+          sizeof(child_state->lineage_parent_id) - 1);
+  strncpy(child_state->lineage_self_id, "child-pq",
+          sizeof(child_state->lineage_self_id) - 1);
+  child_state->lineage_parent_bound = true;
+  child_state->lineage_key_chain = (lineage_key_chain_entry_t*)calloc(
+      1, sizeof(lineage_key_chain_entry_t));
+  ASSERT_NE(child_state->lineage_key_chain, nullptr);
+  child_state->lineage_key_chain[0].key_version =
+      CRABS_LINEAGE_KEY_VERSION_START;
+  child_state->lineage_key_chain[0].sig_scheme = ECDSA_P384;
+  child_state->lineage_key_chain[0].public_key_len = CRABS_P384_PK_SIZE;
+  memcpy(child_state->lineage_key_chain[0].public_key, old_public_key,
+         CRABS_P384_PK_SIZE);
+  child_state->lineage_key_chain_count = 1;
+
+  ASSERT_EQ(lineage_child_accept_key_transition(child_state, record,
+                                                record_len),
+            CRABS_SUCCESS);
+  ASSERT_EQ(child_state->lineage_key_chain_count, 2u);
+  EXPECT_EQ(child_state->lineage_key_chain[1].key_version,
+            (uint64_t)CRABS_LINEAGE_KEY_VERSION_START + 1);
+  EXPECT_EQ(child_state->lineage_key_chain[1].sig_scheme, (uint8_t)ECDSA_P384);
+  EXPECT_EQ(child_state->lineage_key_chain[1].public_key_len,
+            CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(child_state->lineage_key_chain[1].public_key,
+                   new_public_key, CRABS_P384_PK_SIZE), 0);
+
+  free(record);
+  state_destroy(parent_state);
+  state_destroy(child_state);
+  OPENSSL_cleanse(old_private_key, sizeof(old_private_key));
+  OPENSSL_cleanse(new_private_key, sizeof(new_private_key));
+  OPENSSL_cleanse(unrelated_private_key, sizeof(unrelated_private_key));
 }

@@ -38,4 +38,14 @@ crabs_error_e crypto_dispatch_verify(signature_scheme_e scheme,
                                      const uint8_t* message, size_t message_len,
                                      const uint8_t* sig, uint32_t sig_len);
 
+// Scheme-generic public-key validation seam (snapshot v20 identity gate).
+// Validates the ADVERTISED length against the registry property, then runs
+// the scheme's native N-3 discipline (decode + on-curve + not-infinity for
+// EC schemes; ML-DSA keys have no point structure — the exact-size check is
+// the whole validation). Unknown scheme or any mismatch -> false, so callers
+// can trust the contract: a true answer means the bytes are a well-formed
+// public key for that scheme.
+bool crypto_dispatch_validate_public_key(signature_scheme_e scheme,
+                                         const uint8_t* pk, uint32_t pk_len);
+
 #endif // CRABS_CRYPTO_DISPATCH_H

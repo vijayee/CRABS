@@ -2851,12 +2851,19 @@ TEST(TestSerialization, V11ManifestRoundTrip) {
   }
 
   // Parent binding: the child resolves endorsements as "machine-self-id"
-  // against the parent key that signed its genesis attestation.
+  // against the parent key that signed its genesis attestation. Snapshot v20:
+  // the pin is scheme-tagged and the WIRE validator demands a crypto-valid
+  // key (a synthetic byte pattern refuses) — a real generated key carries the
+  // pin and stamps the scheme + exact length.
+  ecdsa_keypair_t* parent_pin_key = crypto_ecdsa_generate();
+  ASSERT_NE(parent_pin_key, nullptr);
+  ASSERT_EQ(state_set_node_key(state, parent_pin_key->private_key,
+                               parent_pin_key->public_key), CRABS_SUCCESS);
   state->lineage_parent_bound = true;
   strncpy(state->lineage_parent_id, "parent-root", CRABS_MAX_USER_ID - 1);
-  for (int public_byte = 0; public_byte < 33; public_byte++) {
-    state->lineage_parent_public_key[public_byte] = (uint8_t)(public_byte + 0x21);
-  }
+  memcpy(state->lineage_parent_public_key, parent_pin_key->public_key, 33);
+  state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  state->lineage_parent_public_key_len = 33;
   strncpy(state->lineage_self_id, "machine-self-id", CRABS_MAX_USER_ID - 1);
 
   serialized_buffer_t* buf = crabs_serialize_state(state);
@@ -2898,6 +2905,7 @@ TEST(TestSerialization, V11ManifestRoundTrip) {
   EXPECT_STREQ(restored->lineage_self_id, "machine-self-id");
 
   serialized_buffer_destroy(buf);
+  crypto_ecdsa_keypair_destroy(parent_pin_key);
   state_destroy(state);   // frees the fixture's children array
   state_destroy(restored);
 }
@@ -2955,12 +2963,21 @@ TEST(TestSerialization, V11RejectsBadParentBoundFlag) {
   ASSERT_NE(state, nullptr);
   append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
                         60000, 1700000000000);
+  // Snapshot v20: the writer validates the pin — stage a real pair.
+  ecdsa_keypair_t* flag_pin_key = crypto_ecdsa_generate();
+  ASSERT_NE(flag_pin_key, nullptr);
+  ASSERT_EQ(state_set_node_key(state, flag_pin_key->private_key,
+                               flag_pin_key->public_key), CRABS_SUCCESS);
   state->lineage_parent_bound = true;
   strncpy(state->lineage_parent_id, "parent-root", CRABS_MAX_USER_ID - 1);
+  memcpy(state->lineage_parent_public_key, flag_pin_key->public_key, 33);
+  state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  state->lineage_parent_public_key_len = 33;
   strncpy(state->lineage_self_id, "machine-self-id", CRABS_MAX_USER_ID - 1);
 
   serialized_buffer_t* buf = crabs_serialize_state(state);
   ASSERT_NE(buf, nullptr);
+  crypto_ecdsa_keypair_destroy(flag_pin_key);
   state_destroy(state);
 
   const char parent_needle[] = "parent-root";
@@ -3053,11 +3070,17 @@ TEST(TestSerialization, V11SerializationIsByteStableAcrossRoundTrip) {
     state->children[1].genesis_attestation_signature[signature_byte] =
         (uint8_t)(signature_byte * 11 + 3);
   }
+  // Snapshot v20: the pin must be a crypto-valid scheme-tagged key —
+  // generate a real pair and stamp the scheme + exact length on the pin.
+  ecdsa_keypair_t* pin_key = crypto_ecdsa_generate();
+  ASSERT_NE(pin_key, nullptr);
+  ASSERT_EQ(state_set_node_key(state, pin_key->private_key,
+                               pin_key->public_key), CRABS_SUCCESS);
   state->lineage_parent_bound = true;
   strncpy(state->lineage_parent_id, "parent-root", CRABS_MAX_USER_ID - 1);
-  for (int public_byte = 0; public_byte < 33; public_byte++) {
-    state->lineage_parent_public_key[public_byte] = (uint8_t)(public_byte + 0x21);
-  }
+  memcpy(state->lineage_parent_public_key, pin_key->public_key, 33);
+  state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  state->lineage_parent_public_key_len = 33;
   strncpy(state->lineage_self_id, "machine-self-id", CRABS_MAX_USER_ID - 1);
 
   serialized_buffer_t* first = crabs_serialize_state(state);
@@ -3071,6 +3094,7 @@ TEST(TestSerialization, V11SerializationIsByteStableAcrossRoundTrip) {
   EXPECT_EQ(memcmp(first->data, second->data, first->len), 0);
 
   serialized_buffer_destroy(second);
+  crypto_ecdsa_keypair_destroy(pin_key);
   state_destroy(restored);
   serialized_buffer_destroy(first);
   state_destroy(state);
@@ -3085,12 +3109,17 @@ TEST(TestSerialization, V12ParentDissolvedFlagRoundTrips) {
   state_t* state = state_create();
   ASSERT_NE(state, nullptr);
 
+  // Snapshot v20: the pin must be a crypto-valid scheme-tagged key.
+  ecdsa_keypair_t* dissolved_pin_key = crypto_ecdsa_generate();
+  ASSERT_NE(dissolved_pin_key, nullptr);
+  ASSERT_EQ(state_set_node_key(state, dissolved_pin_key->private_key,
+                               dissolved_pin_key->public_key), CRABS_SUCCESS);
   state->lineage_parent_bound = true;
   state->lineage_parent_dissolved = true;
   strncpy(state->lineage_parent_id, "parent-root", CRABS_MAX_USER_ID - 1);
-  for (int public_byte = 0; public_byte < 33; public_byte++) {
-    state->lineage_parent_public_key[public_byte] = (uint8_t)(public_byte + 0x21);
-  }
+  memcpy(state->lineage_parent_public_key, dissolved_pin_key->public_key, 33);
+  state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  state->lineage_parent_public_key_len = 33;
   strncpy(state->lineage_self_id, "machine-self-id", CRABS_MAX_USER_ID - 1);
 
   serialized_buffer_t* buf = crabs_serialize_state(state);
@@ -3107,13 +3136,23 @@ TEST(TestSerialization, V12ParentDissolvedFlagRoundTrips) {
 
   state_destroy(restored);
   serialized_buffer_destroy(buf);
+  crypto_ecdsa_keypair_destroy(dissolved_pin_key);
   state_destroy(state);
 
   // An undissolved binding must round trip false, not come back sticky-true.
   state_t* undissolved = state_create();
   ASSERT_NE(undissolved, nullptr);
+  ecdsa_keypair_t* undissolved_pin_key = crypto_ecdsa_generate();
+  ASSERT_NE(undissolved_pin_key, nullptr);
+  ASSERT_EQ(state_set_node_key(undissolved, undissolved_pin_key->private_key,
+                               undissolved_pin_key->public_key),
+            CRABS_SUCCESS);
   undissolved->lineage_parent_bound = true;
   strncpy(undissolved->lineage_parent_id, "parent-root", CRABS_MAX_USER_ID - 1);
+  memcpy(undissolved->lineage_parent_public_key,
+         undissolved_pin_key->public_key, 33);
+  undissolved->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  undissolved->lineage_parent_public_key_len = 33;
   strncpy(undissolved->lineage_self_id, "machine-self-id", CRABS_MAX_USER_ID - 1);
 
   serialized_buffer_t* plain_buf = crabs_serialize_state(undissolved);
@@ -3127,6 +3166,7 @@ TEST(TestSerialization, V12ParentDissolvedFlagRoundTrips) {
 
   state_destroy(plain_restored);
   serialized_buffer_destroy(plain_buf);
+  crypto_ecdsa_keypair_destroy(undissolved_pin_key);
   state_destroy(undissolved);
 }
 
@@ -3143,9 +3183,18 @@ TEST(TestSerialization, V11BoundBlobWithoutDissolvedByteLoadsFalse) {
   ASSERT_NE(state, nullptr);
   append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
                         60000, 1700000000000);
+  // Snapshot v20: the writer validates the pin — stage a real secp256k1 pair
+  // (the surgery below strips its scheme tag to restore the v11 image).
+  ecdsa_keypair_t* surgery_pin_key = crypto_ecdsa_generate();
+  ASSERT_NE(surgery_pin_key, nullptr);
+  ASSERT_EQ(state_set_node_key(state, surgery_pin_key->private_key,
+                               surgery_pin_key->public_key), CRABS_SUCCESS);
   state->lineage_parent_bound = true;
   state->lineage_parent_dissolved = true;
   strncpy(state->lineage_parent_id, "parent-root", CRABS_MAX_USER_ID - 1);
+  memcpy(state->lineage_parent_public_key, surgery_pin_key->public_key, 33);
+  state->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  state->lineage_parent_public_key_len = 33;
   strncpy(state->lineage_self_id, "machine-self-id", CRABS_MAX_USER_ID - 1);
 
   serialized_buffer_t* buf = crabs_serialize_state(state);
@@ -3170,6 +3219,30 @@ TEST(TestSerialization, V11BoundBlobWithoutDissolvedByteLoadsFalse) {
     }
   }
   ASSERT_TRUE(manifest_found);
+
+  // v20 pin tag strip: the binding block now carries scheme(1)+len(4le)
+  // before the 33-byte key. The v11 reader reads the key at a FIXED offset
+  // (no tag), so remove the tag to restore the v11 image shape. The staged
+  // pin is secp256k1, so the tag is exactly {0x01, 33 as u32le}.
+  const char parent_id_needle[] = "parent-root";
+  bool pin_tag_found = false;
+  for (size_t p_index = 0;
+       p_index + sizeof(parent_id_needle) - 1 + 5 + 33 <= buf->len - CRABS_HASH_SIZE;
+       p_index++) {
+    const uint8_t pin_tag[5] = {0x01, 33, 0x00, 0x00, 0x00};
+    if (memcmp(buf->data + p_index, parent_id_needle,
+               sizeof(parent_id_needle) - 1) == 0 &&
+        memcmp(buf->data + p_index + sizeof(parent_id_needle) - 1, pin_tag, 5)
+            == 0) {
+      size_t pin_tag_offset = p_index + sizeof(parent_id_needle) - 1;
+      memmove(buf->data + pin_tag_offset, buf->data + pin_tag_offset + 5,
+              buf->len - pin_tag_offset - 5);
+      buf->len -= 5;
+      pin_tag_found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(pin_tag_found);
 
   const char self_needle[] = "machine-self-id";
   bool found = false;
@@ -3207,6 +3280,7 @@ TEST(TestSerialization, V11BoundBlobWithoutDissolvedByteLoadsFalse) {
   EXPECT_EQ(restored->child_count, 1u);
   EXPECT_FALSE(restored->lineage_parent_dissolved);
 
+  crypto_ecdsa_keypair_destroy(surgery_pin_key);
   state_destroy(restored);
   serialized_buffer_destroy(buf);
 }
@@ -3255,6 +3329,8 @@ static void keychain_wire_fixture_setup(keychain_wire_fixture_t* fixture) {
   ASSERT_NE(fixture->child_state, nullptr);
   state_t* child = fixture->child_state;
   memcpy(child->lineage_parent_public_key, fixture->k1->public_key, 33);
+  child->lineage_parent_key_scheme = ECDSA_SECP256K1;
+  child->lineage_parent_public_key_len = 33;
   strncpy(child->lineage_parent_id, "parent-red",
           sizeof(child->lineage_parent_id) - 1);
   strncpy(child->lineage_self_id, "child-red",
@@ -3264,6 +3340,8 @@ static void keychain_wire_fixture_setup(keychain_wire_fixture_t* fixture) {
       1, sizeof(lineage_key_chain_entry_t));
   ASSERT_NE(child->lineage_key_chain, nullptr);
   child->lineage_key_chain[0].key_version = CRABS_LINEAGE_KEY_VERSION_START;
+  child->lineage_key_chain[0].sig_scheme = ECDSA_SECP256K1;
+  child->lineage_key_chain[0].public_key_len = 33;
   memcpy(child->lineage_key_chain[0].public_key, fixture->k1->public_key, 33);
   child->lineage_key_chain_count = 1;
 
@@ -3359,6 +3437,11 @@ TEST(LineageKeyChainWire, V12BlobSynthesizesChain) {
   keychain_wire_fixture_t fixture;
   keychain_wire_fixture_setup(&fixture);
 
+  // Capture the spawn pin BEFORE the fixture dies — the surgery matches the
+  // pin's tag + bytes on the blob.
+  uint8_t fixture_parent_pin_bytes[33];
+  memcpy(fixture_parent_pin_bytes, fixture.k1->public_key, 33);
+
   serialized_buffer_t* buf = crabs_serialize_state(fixture.child_state);
   ASSERT_NE(buf, nullptr);
   keychain_wire_fixture_destroy(&fixture);
@@ -3380,6 +3463,26 @@ TEST(LineageKeyChainWire, V12BlobSynthesizesChain) {
     }
   }
   ASSERT_TRUE(found);
+
+  // v20 pin tag strip: the v12 reader reads the binding key at a FIXED
+  // offset (no scheme tag). The staged pin is secp256k1, so the tag is
+  // exactly {0x01, 33 as u32le} right before the key bytes.
+  {
+    const uint8_t pin_tag[5] = {0x01, 33, 0x00, 0x00, 0x00};
+    bool pin_tag_found = false;
+    for (size_t t_index = 0; t_index + 5 + 33 <= buf->len - CRABS_HASH_SIZE;
+         t_index++) {
+      if (memcmp(buf->data + t_index, pin_tag, 5) == 0 &&
+          memcmp(buf->data + t_index + 5, fixture_parent_pin_bytes, 33) == 0) {
+        memmove(buf->data + t_index, buf->data + t_index + 5,
+                buf->len - t_index - 5);
+        buf->len -= 5;
+        pin_tag_found = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(pin_tag_found);
+  }
 
   uint32_t version_value = 12;
   memcpy(buf->data + 4, &version_value, sizeof(version_value));
@@ -3423,8 +3526,10 @@ TEST(LineageKeyChainWire, CorruptChainRejected) {
 
   // Locate the chain section: the self id's last character is followed by
   // the dissolved byte, then the count byte, then entry [0] (u64 version +
-  // 33-byte key), then entry [1], then the parent-side u64 key version and
-  // u32 transition length.
+  // scheme(1)+len(4le) tag + 33-byte key — the snapshot v20 entry form),
+  // then entry [1], then the parent-side u64 key version and u32 transition
+  // length. The fixture pin is secp256k1, so each tag is exactly 5 bytes.
+  static const size_t kV20ChainEntryKeyBytes = 8 + 5 + 33;  // u64 + scheme tag + 33B pk
   const char self_needle[] = "child-red";
   size_t self_end = 0;
   bool found = false;
@@ -3463,16 +3568,16 @@ TEST(LineageKeyChainWire, CorruptChainRejected) {
   // Non-increasing key versions: rewind entry [1] to entry [0]'s version.
   expect_rejected([](uint8_t* blob, size_t pos) {
     size_t e0 = pos + 2;
-    size_t e1_version = e0 + 8 + 33;
+    size_t e1_version = e0 + kV20ChainEntryKeyBytes;
     memcpy(blob + e1_version, blob + e0, 8);
   });
   // Entry [0] public key != the binding block's public key.
   expect_rejected([](uint8_t* blob, size_t pos) {
-    blob[pos + 2 + 8] ^= 0xFF;
+    blob[pos + 2 + 8 + 5] ^= 0xFF;
   });
   // Record length above LINEAGE_KEY_TRANSITION_WIRE_MAX.
   expect_rejected([](uint8_t* blob, size_t pos) {
-    size_t len_off = pos + 2 + 2 * (8 + 33) + 8;
+    size_t len_off = pos + 2 + 2 * kV20ChainEntryKeyBytes + 8;
     uint32_t oversized = (uint32_t)LINEAGE_KEY_TRANSITION_WIRE_MAX + 1;
     memcpy(blob + len_off, &oversized, sizeof(oversized));
   });
@@ -3641,7 +3746,7 @@ TEST(StateSerialize, V14ItemDomainRoundTrip) {
 
   serialized_buffer_t* buf = crabs_serialize_state(original);
   ASSERT_NE(buf, nullptr);
-  ASSERT_EQ((uint32_t)CRABS_SERIAL_VERSION, 19u);   // v19: manifest stamp + retired-keys tail
+  ASSERT_EQ((uint32_t)CRABS_SERIAL_VERSION, 20u);   // v20: scheme-tagged identity + trailer
 
   state_t* restored = crabs_deserialize_state(buf->data, buf->len);
   ASSERT_NE(restored, nullptr);
@@ -4291,8 +4396,12 @@ TEST(StateSerialize, RetiredKeyTailRejectsNonMonotoneVersions) {
       (lineage_key_chain_entry_t*)calloc(2, sizeof(lineage_key_chain_entry_t));
   ASSERT_NE(state->lineage_retired_keys, nullptr);
   state->lineage_retired_keys[0].key_version = 5;
+  state->lineage_retired_keys[0].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[0].public_key_len = 33;
   memcpy(state->lineage_retired_keys[0].public_key, key->public_key, 33);
   state->lineage_retired_keys[1].key_version = 5;   // revisit → reject
+  state->lineage_retired_keys[1].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[1].public_key_len = 33;
   memcpy(state->lineage_retired_keys[1].public_key,
          state->lineage_retired_keys[0].public_key, 33);
 
@@ -4307,6 +4416,9 @@ TEST(StateSerialize, RetiredKeyTailRejectsNonMonotoneVersions) {
 }
 
 TEST(StateSerialize, RetiredKeyTailRejectsOffCurveKeys) {
+  ecdsa_keypair_t* key = crypto_ecdsa_generate();
+  ASSERT_NE(key, nullptr);
+
   state_t* state = state_create();
   state->lineage_key_version = 7;
   state->lineage_retired_keys_count = 1;
@@ -4314,11 +4426,28 @@ TEST(StateSerialize, RetiredKeyTailRejectsOffCurveKeys) {
       (lineage_key_chain_entry_t*)calloc(1, sizeof(lineage_key_chain_entry_t));
   ASSERT_NE(state->lineage_retired_keys, nullptr);
   state->lineage_retired_keys[0].key_version = 5;
-  memset(state->lineage_retired_keys[0].public_key, 0x99, 33);
-  state->lineage_retired_keys[0].public_key[0] = 0x02;
+  state->lineage_retired_keys[0].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[0].public_key_len = 33;
+  memcpy(state->lineage_retired_keys[0].public_key, key->public_key, 33);
 
+  // The v20 writer fail-loud refuses an off-curve retained key, so the
+  // reader-side M-4 gate is exercised by WIRE surgery: corrupt the retiring
+  // entry's key bytes in an otherwise valid blob, recompute the checksum,
+  // and expect the loader to refuse. The retired tail is the LAST section
+  // before the checksum, and its single entry is u64 version + scheme tag
+  // (5) + 33-byte key = 46 bytes.
   serialized_buffer_t* buf = crabs_serialize_state(state);
   ASSERT_NE(buf, nullptr);
+  crypto_ecdsa_keypair_destroy(key);
+  const size_t pk_offset =
+      buf->len - CRABS_HASH_SIZE - (size_t)(8 + 5 + 33);
+  memset(buf->data + pk_offset, 0x99, 33);
+  buf->data[pk_offset] = 0x02;
+  uint8_t off_curve_hash[CRABS_HASH_SIZE];
+  crypto_sha256(buf->data, buf->len - CRABS_HASH_SIZE, off_curve_hash);
+  memcpy(buf->data + buf->len - CRABS_HASH_SIZE, off_curve_hash,
+         CRABS_HASH_SIZE);
+
   EXPECT_EQ(crabs_deserialize_state(buf->data, buf->len), nullptr)
       << "only valid secp256k1 points belong in a key history";
 
@@ -4337,6 +4466,8 @@ TEST(StateSerialize, RetiredKeyTailRejectsCurrentKeyVersion) {
       (lineage_key_chain_entry_t*)calloc(1, sizeof(lineage_key_chain_entry_t));
   ASSERT_NE(state->lineage_retired_keys, nullptr);
   state->lineage_retired_keys[0].key_version = 7;   // the CURRENT version
+  state->lineage_retired_keys[0].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[0].public_key_len = 33;
   memcpy(state->lineage_retired_keys[0].public_key, key->public_key, 33);
 
   serialized_buffer_t* buf = crabs_serialize_state(state);
@@ -4364,8 +4495,12 @@ TEST(StateSerialize, RetiredKeyTailValidHistoryRoundTrips) {
       (lineage_key_chain_entry_t*)calloc(2, sizeof(lineage_key_chain_entry_t));
   ASSERT_NE(state->lineage_retired_keys, nullptr);
   state->lineage_retired_keys[0].key_version = 5;
+  state->lineage_retired_keys[0].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[0].public_key_len = 33;
   memcpy(state->lineage_retired_keys[0].public_key, key_a->public_key, 33);
   state->lineage_retired_keys[1].key_version = 7;
+  state->lineage_retired_keys[1].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[1].public_key_len = 33;
   memcpy(state->lineage_retired_keys[1].public_key, key_b->public_key, 33);
 
   serialized_buffer_t* buf = crabs_serialize_state(state);
@@ -4961,4 +5096,344 @@ TEST(TestSerialization, OperationWireV7SchemeTagMismatchRefused) {
   serialized_buffer_destroy(wire);
   operation_destroy(original);
   crabs_test_env_destroy(&env);
+}
+
+// ============================================================
+// Snapshot v20 (PQ identity): scheme-tagged node identity fields + trailer
+// ============================================================
+
+// v20 signed snapshots sign under the state's OWN identity scheme. A P-384
+// machine's trailer is scheme(1)+len(4le)+sig(96) — the legacy [33] verify
+// API refuses it, the scheme-generic one verifies, and the reloaded state's
+// identity is intact (the wire serializes no secrets, so the reload verifies
+// against the GENERATED key kept in the fixture).
+TEST(TestSerialization, SignedStateV20RoundTripP384NodeKey) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  state->version = 5;
+
+  data_item_t* item =
+      data_item_create("counter1", DATA_TYPE_COUNTER, CRDT_G_COUNTER);
+  ASSERT_NE(item, nullptr);
+  g_counter_t* counter = g_counter_create();
+  ASSERT_EQ(g_counter_increment(counter, "node1", 100), CRABS_SUCCESS);
+  item->value = counter;
+  ASSERT_EQ(state_add_item(state, item), CRABS_SUCCESS);
+
+  // Install a P-384 identity: registry-exact sizes 48/49 through the _ex
+  // setter (the legacy fixed-32/33 setter refuses a P-384 pair by size).
+  uint8_t p384_private_key[CRABS_P384_SK_SIZE];
+  uint8_t p384_public_key[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_public_key, p384_private_key),
+            CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(state, ECDSA_P384,
+                                  p384_private_key, CRABS_P384_SK_SIZE,
+                                  p384_public_key, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_TRUE(state_node_key_is_scheme(state, ECDSA_P384));
+
+  serialized_buffer_t* signed_buf = crabs_serialize_state_signed(state);
+  ASSERT_NE(signed_buf, nullptr);
+  // The trailer is longer than the legacy fixed slot: scheme + len + 96.
+  ASSERT_GT(signed_buf->len, CRABS_SIG_SIZE);
+  crabs_state_signature_view_t view;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(signed_buf->data,
+                                              signed_buf->len, &view));
+  EXPECT_EQ(view.sig_scheme, ECDSA_P384);
+  EXPECT_EQ(view.sig_len, CRABS_P384_SIG_SIZE);
+  EXPECT_EQ(view.payload_len + (size_t)view.sig_len + 5, signed_buf->len);
+
+  // The legacy fixed-size verify API refuses a P-384 trailer (wrong scheme).
+  EXPECT_EQ(crabs_deserialize_state_signed(signed_buf->data, signed_buf->len,
+                                           p384_public_key),
+            nullptr);
+
+  // Scheme-generic verify → reload → the state carries NO identity (secrets
+  // never serialize) but parses fully.
+  state_t* restored = crabs_deserialize_state_signed_ex(
+      signed_buf->data, signed_buf->len, ECDSA_P384,
+      p384_public_key, CRABS_P384_PK_SIZE);
+  ASSERT_NE(restored, nullptr);
+  data_item_t* restored_item = state_find_item(restored, "counter1");
+  ASSERT_NE(restored_item, nullptr);
+  EXPECT_EQ(g_counter_value((g_counter_t*)restored_item->value), (int64_t)100);
+  state_destroy(restored);
+
+  // Tamper → refuse; wrong-key verify → refuse.
+  std::vector<uint8_t> tampered(signed_buf->data,
+                                signed_buf->data + signed_buf->len);
+  tampered[tampered.size() / 2] ^= 0x01;
+  EXPECT_EQ(crabs_deserialize_state_signed_ex(tampered.data(), tampered.size(),
+                                              ECDSA_P384, p384_public_key,
+                                              CRABS_P384_PK_SIZE),
+            nullptr);
+  uint8_t other_public_key[CRABS_P384_PK_SIZE];
+  {
+    uint8_t other_private_key[CRABS_P384_SK_SIZE];
+    ASSERT_EQ(crypto_p384_keypair(other_public_key, other_private_key),
+              CRABS_SUCCESS);
+    OPENSSL_cleanse(other_private_key, sizeof(other_private_key));
+  }
+  EXPECT_EQ(crabs_deserialize_state_signed_ex(signed_buf->data, signed_buf->len,
+                                              ECDSA_P384, other_public_key,
+                                              CRABS_P384_PK_SIZE),
+            nullptr);
+
+  serialized_buffer_destroy(signed_buf);
+  OPENSSL_cleanse(p384_private_key, sizeof(p384_private_key));
+  state_destroy(state);
+}
+
+// The MAX-size identity fits the fixed ceilings: an ML-DSA-65 node key
+// (4032-byte secret, 1952-byte public, 3309-byte signature) drives the full
+// v20 signed round trip — the trailer view resolves the giant sig, and the
+// scheme-generic verify accepts it while the legacy fixed-slot APIs refuse.
+TEST(TestSerialization, SignedStateV20RoundTripMlDsa65NodeKey) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+
+  uint8_t mldsa_private_key[CRABS_MLDSA65_SK_SIZE];
+  uint8_t mldsa_public_key[CRABS_MLDSA65_PK_SIZE];
+  uint32_t mldsa_public_key_len = 0;
+  uint32_t mldsa_private_key_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(DILITHIUM_3,
+                                   mldsa_public_key, sizeof(mldsa_public_key),
+                                   &mldsa_public_key_len,
+                                   mldsa_private_key, sizeof(mldsa_private_key),
+                                   &mldsa_private_key_len),
+            CRABS_SUCCESS);
+  ASSERT_EQ(mldsa_public_key_len, CRABS_MLDSA65_PK_SIZE);
+  ASSERT_EQ(mldsa_private_key_len, CRABS_MLDSA65_SK_SIZE);
+  ASSERT_EQ(state_set_node_key_ex(state, DILITHIUM_3,
+                                  mldsa_private_key, CRABS_MLDSA65_SK_SIZE,
+                                  mldsa_public_key, CRABS_MLDSA65_PK_SIZE),
+            CRABS_SUCCESS);
+  ASSERT_TRUE(state_node_key_is_scheme(state, DILITHIUM_3));
+
+  serialized_buffer_t* signed_buf = crabs_serialize_state_signed(state);
+  ASSERT_NE(signed_buf, nullptr);
+  crabs_state_signature_view_t view;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(signed_buf->data,
+                                              signed_buf->len, &view));
+  EXPECT_EQ(view.sig_scheme, DILITHIUM_3);
+  EXPECT_EQ(view.sig_len, CRABS_MLDSA65_SIG_SIZE);
+  EXPECT_EQ(view.payload_len + (size_t)view.sig_len + 5, signed_buf->len);
+
+  // Legacy fixed-slot verification refuses an ML-DSA trailer...
+  EXPECT_EQ(crabs_deserialize_state_signed(signed_buf->data, signed_buf->len,
+                                           mldsa_public_key),
+            nullptr);
+  // ...while the scheme-generic trailer verifies and reloads the payload.
+  state_t* restored = crabs_deserialize_state_signed_ex(
+      signed_buf->data, signed_buf->len, DILITHIUM_3,
+      mldsa_public_key, CRABS_MLDSA65_PK_SIZE);
+  ASSERT_NE(restored, nullptr);
+  state_destroy(restored);
+
+  serialized_buffer_destroy(signed_buf);
+  OPENSSL_cleanse(mldsa_private_key, sizeof(mldsa_private_key));
+  state_destroy(state);
+}
+
+// v19 read path: a byte-for-byte v19 snapshot (fixed 33-byte binding pin +
+// fixed 33-byte chain entries, no scheme tags) still loads and maps the
+// identity fields onto ECDSA_SECP256K1. Crafted by surgery from the current
+// writer's v20 blob: strip the pin's scheme tag, strip each chain entry's
+// tag, patch the version byte back to 19, recompute the checksum.
+TEST(TestSerialization, SnapshotV19FixtureStillLoads) {
+  keychain_wire_fixture_t fixture;
+  keychain_wire_fixture_setup(&fixture);
+
+  serialized_buffer_t* buf = crabs_serialize_state(fixture.child_state);
+  ASSERT_NE(buf, nullptr);
+  // The spawn pin bytes survive the snapshot (public halves serialize).
+  uint8_t pin_secp_bytes[33];
+  memcpy(pin_secp_bytes, fixture.k1->public_key, 33);
+  uint8_t rotated_secp_bytes[33];
+  memcpy(rotated_secp_bytes, fixture.k2->public_key, 33);
+  keychain_wire_fixture_destroy(&fixture);
+
+  auto rechecksum = [](std::vector<uint8_t>* blob) {
+    uint8_t checksum[CRABS_HASH_SIZE];
+    SHA256(blob->data(), blob->size() - CRABS_HASH_SIZE, checksum);
+    memcpy(blob->data() + blob->size() - CRABS_HASH_SIZE, checksum,
+           CRABS_HASH_SIZE);
+  };
+
+  std::vector<uint8_t> v19_bytes(buf->data, buf->data + buf->len);
+  serialized_buffer_destroy(buf);
+
+  // (a) Binding pin tag: [u16 len]["parent-red"][scheme(1)+len(4le)][33B key]
+  //     — strip the 5 tag bytes: the binding pin directly follows the
+  //     parent-id string16 inside the binding block.
+  {
+    const uint8_t pin_tag[5] = {(uint8_t)ECDSA_SECP256K1, 33, 0, 0, 0};
+    bool stripped = false;
+    for (size_t tag_index = 0; tag_index + 5 + 33 < v19_bytes.size();
+         tag_index++) {
+      if (memcmp(v19_bytes.data() + tag_index, pin_tag, 5) == 0 &&
+          memcmp(v19_bytes.data() + tag_index + 5, pin_secp_bytes, 33) == 0) {
+        v19_bytes.erase(v19_bytes.begin() + (long)tag_index,
+                        v19_bytes.begin() + (long)(tag_index + 5));
+        stripped = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(stripped);
+  }
+
+  // (b) Chain entry tags: entry [0] is the pin key, entry [1] the rotated
+  //     key; both carry the same tag shape before the 33-byte key.
+  for (int entry_index = 0; entry_index < 2; entry_index++) {
+    const uint8_t* entry_pk =
+        entry_index == 0 ? pin_secp_bytes : rotated_secp_bytes;
+    const uint8_t entry_tag[5] = {(uint8_t)ECDSA_SECP256K1, 33, 0, 0, 0};
+    bool stripped = false;
+    for (size_t tag_index = 0; tag_index + 5 + 33 < v19_bytes.size();
+         tag_index++) {
+      if (memcmp(v19_bytes.data() + tag_index, entry_tag, 5) == 0 &&
+          memcmp(v19_bytes.data() + tag_index + 5, entry_pk, 33) == 0) {
+        v19_bytes.erase(v19_bytes.begin() + (long)tag_index,
+                        v19_bytes.begin() + (long)(tag_index + 5));
+        stripped = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(stripped) << "chain entry " << entry_index;
+  }
+
+  // (c) Patch the version field back to 19 and recompute the checksum.
+  uint32_t v19_version = 19;
+  memcpy(v19_bytes.data() + 4, &v19_version, sizeof(v19_version));
+  rechecksum(&v19_bytes);
+
+  state_t* restored =
+      crabs_deserialize_state(v19_bytes.data(), v19_bytes.size());
+  ASSERT_NE(restored, nullptr);
+  // The v19 reader maps the fixed slots onto ECDSA_SECP256K1 identities.
+  EXPECT_TRUE(restored->lineage_parent_bound);
+  EXPECT_EQ(restored->lineage_parent_key_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(restored->lineage_parent_public_key_len, 33u);
+  EXPECT_EQ(memcmp(restored->lineage_parent_public_key, pin_secp_bytes, 33),
+            0);
+  ASSERT_EQ(restored->lineage_key_chain_count, 2u);
+  EXPECT_EQ(restored->lineage_key_chain[0].sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(restored->lineage_key_chain[0].public_key_len, 33u);
+  EXPECT_EQ(memcmp(restored->lineage_key_chain[0].public_key, pin_secp_bytes,
+                   33), 0);
+  EXPECT_EQ(restored->lineage_key_chain[1].key_version,
+            (uint64_t)CRABS_LINEAGE_KEY_VERSION_START + 1);
+  EXPECT_EQ(memcmp(restored->lineage_key_chain[1].public_key,
+                   rotated_secp_bytes, 33), 0);
+  state_destroy(restored);
+
+  // The same surgery MUST NOT survive at v20 (unknown/unvalidated shape):
+  // a v19-shaped blob stamped as v20 still reads correctly actually — the
+  // v20 reader would misparse the untagged slots. Refuse loudly instead of
+  // guessing: craft that blob and expect NULL.
+  std::vector<uint8_t> v20_mispatched(v19_bytes);
+  uint32_t v20_version = 20;
+  memcpy(v20_mispatched.data() + 4, &v20_version, sizeof(v20_version));
+  rechecksum(&v20_mispatched);
+  EXPECT_EQ(crabs_deserialize_state(v20_mispatched.data(), v20_mispatched.size()),
+            nullptr)
+      << "untagged identity bytes re-labeled as v20 must fail closed";
+}
+
+// v20 retired-key gates: a valid secp256k1 retained entry carries its scheme
+// through reload; an entry with a TRUNCATED key (length tag shrunk) refuses.
+TEST(StateSerialize, RetiredKeySchemeValidation) {
+  ecdsa_keypair_t* key = crypto_ecdsa_generate();
+  ASSERT_NE(key, nullptr);
+  uint8_t key_bytes[33];
+  memcpy(key_bytes, key->public_key, 33);
+
+  state_t* state = state_create();
+  state->lineage_key_version = 8;
+  state->lineage_retired_keys_count = 1;
+  state->lineage_retired_keys =
+      (lineage_key_chain_entry_t*)calloc(1, sizeof(lineage_key_chain_entry_t));
+  ASSERT_NE(state->lineage_retired_keys, nullptr);
+  state->lineage_retired_keys[0].key_version = 5;
+  state->lineage_retired_keys[0].sig_scheme = ECDSA_SECP256K1;
+  state->lineage_retired_keys[0].public_key_len = 33;
+  memcpy(state->lineage_retired_keys[0].public_key, key->public_key, 33);
+
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+  crypto_ecdsa_keypair_destroy(key);
+
+  // The valid v20 entry round-trips WITH its scheme tag.
+  state_t* restored = crabs_deserialize_state(buf->data, buf->len);
+  ASSERT_NE(restored, nullptr);
+  ASSERT_EQ(restored->lineage_retired_keys_count, 1u);
+  EXPECT_EQ(restored->lineage_retired_keys[0].sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(restored->lineage_retired_keys[0].public_key_len, 33u);
+  EXPECT_EQ(memcmp(restored->lineage_retired_keys[0].public_key, key_bytes,
+                   33), 0);
+  state_destroy(restored);
+  serialized_buffer_destroy(buf);
+
+  // Truncated retained key: the tag claims 32 bytes (one short) and one key
+  // byte is removed before the checksum position — the length must equal the
+  // registry size for the declared scheme, so the loader refuses.
+  serialized_buffer_t* truncated_buf = crabs_serialize_state(state);
+  ASSERT_NE(truncated_buf, nullptr);
+  state_destroy(state);
+  const size_t entry_wire_bytes = 8 + 5 + 33;
+  const size_t tag_offset = truncated_buf->len - CRABS_HASH_SIZE - entry_wire_bytes + 8;
+  ASSERT_EQ(truncated_buf->data[tag_offset], (uint8_t)ECDSA_SECP256K1);
+  truncated_buf->data[tag_offset + 1] = 32;  // 33 → 32 (one byte short)
+  // Slide everything after the removed byte down: the entry's LAST key byte
+  // (at tag_offset + 5 + 32) is dropped; the checksum region follows.
+  size_t key_end = tag_offset + 5 + 33;
+  memmove(truncated_buf->data + key_end - 1,
+          truncated_buf->data + key_end,
+          truncated_buf->len - key_end);
+  truncated_buf->len -= 1;
+  uint8_t truncated_hash[CRABS_HASH_SIZE];
+  SHA256(truncated_buf->data, truncated_buf->len - CRABS_HASH_SIZE,
+         truncated_hash);
+  memcpy(truncated_buf->data + truncated_buf->len - CRABS_HASH_SIZE,
+         truncated_hash, CRABS_HASH_SIZE);
+  EXPECT_EQ(crabs_deserialize_state(truncated_buf->data, truncated_buf->len),
+            nullptr)
+      << "a truncated scheme-tagged retained key must fail closed";
+  serialized_buffer_destroy(truncated_buf);
+}
+
+// Truncation sweep over a bound state's v20 identity regions: every cut of
+// the payload before its checksum is a refusal (full-consumption gate), and
+// the full blob loads.
+TEST(TestSerialization, V20IdentityRegionTruncationSweep) {
+  keychain_wire_fixture_t fixture;
+  keychain_wire_fixture_setup(&fixture);
+
+  std::vector<uint8_t> good_bytes;
+  serialized_buffer_t* buf = crabs_serialize_state(fixture.child_state);
+  ASSERT_NE(buf, nullptr);
+  good_bytes.assign(buf->data, buf->data + buf->len);
+  serialized_buffer_destroy(buf);
+  keychain_wire_fixture_destroy(&fixture);
+
+  // Bound state baseline: the full payload parses.
+  state_t* intact = crabs_deserialize_state(good_bytes.data(), good_bytes.size());
+  ASSERT_NE(intact, nullptr);
+  state_destroy(intact);
+
+  // Payload length (everything before the trailing checksum): the identity
+  // regions (pin tag+key, both chain entry keys) sit inside this window.
+  const size_t payload_len = good_bytes.size() - CRABS_HASH_SIZE;
+  // Sweep cuts of 1 up to (pin 38 + two entries 2*46) + margin bytes.
+  const size_t max_identity_region_bytes = (size_t)(5 + 33) + 2 * (8 + 5 + 33);
+  for (size_t cut = 1; cut <= max_identity_region_bytes + 4; cut++) {
+    std::vector<uint8_t> truncated(good_bytes.begin(),
+                                   good_bytes.end() - (long)cut);
+    EXPECT_EQ(crabs_deserialize_state(truncated.data(), truncated.size()),
+              nullptr)
+        << "cut=" << cut;
+  }
 }

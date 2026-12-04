@@ -959,7 +959,8 @@ TEST_F(TestStateMachine, TestRefreshKey) {
   EXPECT_STREQ(env->user_id, "alice");
 
   // Envelope should be verifiable with node's public key
-  EXPECT_TRUE(crypto_key_envelope_verify(state->node_public_key, env, 5000));
+  EXPECT_TRUE(crypto_key_envelope_verify(
+      state_node_public_key(state, nullptr), env, 5000));
 
   operation_destroy(op);
 }

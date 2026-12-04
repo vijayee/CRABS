@@ -64,7 +64,12 @@ typedef struct {
   // Saving is refused while verification is pending.
   uint8_t*             state_sig_payload;   // owned copy of the signed payload
   size_t               state_sig_payload_len;
-  uint8_t              state_sig_signature[CRABS_SIG_SIZE];
+  // Snapshot v20: the trailer is scheme-tagged (scheme(1) + len(4le) + sig),
+  // so the pending signature carries its scheme id and heap-owned bytes —
+  // the legacy fixed 64-byte slot could only hold an ECDSA_SECP256K1 sig.
+  uint8_t*             state_sig_signature; // owned copy of the trailer signature
+  uint32_t             state_sig_signature_len;
+  uint8_t              state_sig_scheme;    // signature_scheme_e id
   bool                 state_sig_pending;
   // Audit: an UNSIGNED snapshot carries no node-key signature, so its
   // provenance is unauthenticated. cli_node_save refuses to re-sign it (the

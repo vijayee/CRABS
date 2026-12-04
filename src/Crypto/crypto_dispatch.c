@@ -4,7 +4,10 @@
 //
 
 #include "crypto_dispatch.h"
+#include "crypto.h"
+#include "pqc.h"
 #include <stdint.h>
+#include <string.h>
 
 // ============================================================
 // Per-scheme exact sizes (registry properties)
@@ -146,4 +149,33 @@ crabs_error_e crypto_dispatch_verify(signature_scheme_e scheme,
   }
   return vtable->verify(pk, pk_len, message, (uint32_t)message_len,
                         sig, sig_len);
+}
+
+// ============================================================
+// Scheme-generic public-key validation seam
+// ============================================================
+// Snapshot v20 gates every wire-carried identity public key here before it
+// reaches a trust surface. The registry property check refuses wrong-size
+// bytes uniformly; the native check is the scheme's own N-3 discipline.
+// EC schemes carry a point structure (decode + on-curve + not-infinity);
+// ML-DSA public keys have no native point structure, so the exact-size
+// check against the registry property is the whole validation there.
+
+bool crypto_dispatch_validate_public_key(signature_scheme_e scheme,
+                                         const uint8_t* pk, uint32_t pk_len) {
+  if (pk == NULL) return false;
+  switch (scheme) {
+    case ECDSA_SECP256K1:
+      if (pk_len != crypto_dispatch_public_key_size(scheme)) return false;
+      return crypto_ecdsa_validate_public_key(pk);
+    case ECDSA_P384:
+      if (pk_len != crypto_dispatch_public_key_size(scheme)) return false;
+      return crypto_p384_validate_public_key(pk);
+    case DILITHIUM_3:  // ML-DSA-65 in the registry (no point structure)
+      return pk_len == crypto_dispatch_public_key_size(scheme) &&
+             crypto_dispatch_public_key_size(scheme) > 0;
+    default:
+      // Unknown or unimplemented scheme: never validate to true.
+      return false;
+  }
 }

@@ -395,8 +395,8 @@ TEST(TestDurability, LineageSurvivesRestartWithManifestSignatureVerified) {
 
   state_t* reloaded_parent = &reloaded->attr_machine->base_state;
   EXPECT_TRUE(reloaded_parent->node_key_valid);
-  EXPECT_EQ(memcmp(reloaded_parent->node_public_key, parent_pub_snapshot, 33),
-            0);
+  EXPECT_EQ(memcmp(state_node_public_key(reloaded_parent, nullptr),
+                   parent_pub_snapshot, 33), 0);
 
   // ------------------------------------------------------------------
   // 7. Manifest integrity: the v11 child manifest came through the sealed
@@ -460,11 +460,16 @@ TEST(TestDurability, LineageSurvivesRestartWithManifestSignatureVerified) {
 
   // The signed trailer is the last CRABS_SIG_SIZE bytes; verify it against
   // the child's node public key BEFORE parsing.
-  ASSERT_GT(child_bytes.size(), (size_t)CRABS_SIG_SIZE);
-  size_t child_payload_len = child_bytes.size() - CRABS_SIG_SIZE;
+  // Snapshot v20: the trailer is scheme-tagged — resolve the payload split
+  // from the blob (the secp256k1 identity keeps ECDSA verification).
+  crabs_state_signature_view_t child_trailer_view;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(
+      child_bytes.data(), child_bytes.size(), &child_trailer_view));
+  ASSERT_EQ(child_trailer_view.sig_scheme, ECDSA_SECP256K1);
+  size_t child_payload_len = child_trailer_view.payload_len;
   EXPECT_TRUE(crypto_ecdsa_verify(child_node_key_snapshot.public_key,
                                   child_bytes.data(), child_payload_len,
-                                  child_bytes.data() + child_payload_len));
+                                  child_trailer_view.sig));
 
   bool authority_restored = false;
   bool msk_section_present = false;
@@ -730,8 +735,8 @@ TEST(TestDurability, LineageSurfacesEndToEnd) {
 
   state_t* reloaded_parent = &reloaded->attr_machine->base_state;
   EXPECT_TRUE(reloaded_parent->node_key_valid);
-  EXPECT_EQ(memcmp(reloaded_parent->node_public_key, parent_pub_snapshot, 33),
-            0);
+  EXPECT_EQ(memcmp(state_node_public_key(reloaded_parent, nullptr),
+                   parent_pub_snapshot, 33), 0);
 
   // ------------------------------------------------------------------
   // 7. `machine children` through dispatch on the RELOADED parent; the
@@ -799,11 +804,16 @@ TEST(TestDurability, LineageSurfacesEndToEnd) {
   std::vector<uint8_t> child_bytes;
   ASSERT_TRUE(test_read_saved_bytes(child_path, child_bytes));
   ASSERT_EQ(child_bytes.size(), child_blob_len);
-  ASSERT_GT(child_bytes.size(), (size_t)CRABS_SIG_SIZE);
-  size_t child_payload_len = child_bytes.size() - CRABS_SIG_SIZE;
+  // Snapshot v20: the trailer is scheme-tagged — resolve the payload split
+  // from the blob (the secp256k1 identity keeps ECDSA verification).
+  crabs_state_signature_view_t child_trailer_view;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(
+      child_bytes.data(), child_bytes.size(), &child_trailer_view));
+  ASSERT_EQ(child_trailer_view.sig_scheme, ECDSA_SECP256K1);
+  size_t child_payload_len = child_trailer_view.payload_len;
   EXPECT_TRUE(crypto_ecdsa_verify(child_node_key_snapshot.public_key,
                                   child_bytes.data(), child_payload_len,
-                                  child_bytes.data() + child_payload_len));
+                                  child_trailer_view.sig));
 
   bool authority_restored = false;
   bool msk_section_present = false;

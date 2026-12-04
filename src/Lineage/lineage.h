@@ -232,6 +232,12 @@ machine_blueprint_t* blueprint_deserialize(const uint8_t* buf, size_t len);
 // Full record = body + signature(64) over the body, made with the old_pk
 // private key (continuity proof: only the superseded key may retire itself).
 // string16 = u16le byte length + bytes WITHOUT the trailing NUL.
+// Snapshot v20: a secp256k1-only rotation keeps minting EXACTLY this 'PKT'
+// record (the v19 wire, byte-identical — legacy stashes and in-flight
+// records stay verifiable). Any other scheme pairing mints the scheme-tagged
+// 'P','K','S' record: same field order, but each pk and the signature carry
+// their own scheme(1) + len(4le) tag (see lineage_key_rotate_ex below). The
+// accept gate parses both tags.
 //
 // Why parent_id and not child_id: replay of the same record across many
 // children is the FEATURE — the parent mints ONE record and broadcasts it;
@@ -248,6 +254,22 @@ machine_blueprint_t* blueprint_deserialize(const uint8_t* buf, size_t len);
   (3 + 8 + 33 + 33 + 2 + CRABS_MAX_USER_ID + 8)
 #define LINEAGE_KEY_TRANSITION_WIRE_MAX \
   (LINEAGE_KEY_TRANSITION_BODY_MAX + CRABS_SIG_SIZE)
+// Snapshot v20: the scheme-tagged record form ('P','K','S' tag — see the
+// layout note below). Every parent/new key and the signature carry their own
+// scheme(1) + len(4le) tag; the tag length prefix is shared, so one constant
+// covers pk tags and the sig tag.
+#define LINEAGE_KEY_TRANSITION_TAG_BYTES (1 + sizeof(uint32_t))
+#define LINEAGE_KEY_TRANSITION_BODY_MAX_V20 \
+  (3 + 8 + 2 * (LINEAGE_KEY_TRANSITION_TAG_BYTES + CRABS_MAX_PUBLIC_KEY) + \
+   2 + CRABS_MAX_USER_ID + 8)
+#define LINEAGE_KEY_TRANSITION_WIRE_MAX_V20 \
+  (LINEAGE_KEY_TRANSITION_BODY_MAX_V20 + \
+   LINEAGE_KEY_TRANSITION_TAG_BYTES + CRABS_MAX_SIG_SIZE)
+// The largest record the accept gate accepts: either form.
+#define LINEAGE_KEY_TRANSITION_WIRE_MAX_ANY \
+  (LINEAGE_KEY_TRANSITION_WIRE_MAX_V20 > LINEAGE_KEY_TRANSITION_WIRE_MAX \
+      ? LINEAGE_KEY_TRANSITION_WIRE_MAX_V20 \
+      : LINEAGE_KEY_TRANSITION_WIRE_MAX)
 
 // Chain bounds. A bounded history caps verification cost and (v13) blob size;
 // overflow is REFUSED rather than silently truncating the spawn pin.
@@ -288,6 +310,28 @@ crabs_error_e lineage_key_rotate(state_t* parent_state,
                                  uint64_t now_ms,
                                  uint8_t** transition_out,
                                  size_t* transition_len);
+
+// Snapshot v20: scheme-generic rotation. The record the parent signs depends
+// on the scheme pair: a secp256k1-to-secp256k1 rotation on a secp256k1
+// parent (the only case the legacy API above can express) keeps emitting the
+// legacy 'PKT' record (fixed 33-byte pks + 64-byte sig — the exact v19 wire);
+// any other scheme pairing emits the scheme-tagged 'PKS' record — the same
+// field order with scheme(1) + len(4le) tags on both public keys and the
+// signature, sizes registry-exact and keys validator-checked. The signature
+// is made with the parent's CURRENT node identity (its own scheme), whatever
+// that is. Accept (lineage_child_accept_key_transition) parses both tags.
+// sk/pk consistency is proven scheme-generically: a probe message signed
+// with the new secret must verify under the new public key (the secp-only
+// derive_public_key check cannot reach other schemes).
+crabs_error_e lineage_key_rotate_ex(state_t* parent_state,
+                                    signature_scheme_e new_sig_scheme,
+                                    const uint8_t* new_private_key,
+                                    uint32_t new_private_key_len,
+                                    const uint8_t* new_public_key,
+                                    uint32_t new_public_key_len,
+                                    uint64_t now_ms,
+                                    uint8_t** transition_out,
+                                    size_t* transition_len);
 
 // Child side: ingest a transition record (wire bytes; see the layout above).
 // Refusals (fail-closed, no partial mutation):

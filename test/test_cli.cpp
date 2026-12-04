@@ -622,8 +622,13 @@ TEST_F(TestCLI, KeyImportRejectsRechecksummedTamperedState) {
 
   // An attacker with file-write access can recompute the SHA-256 integrity
   // checksum, so flip a payload byte and repair the checksum. Only the
-  // node-key signature can catch this.
-  size_t payload_len = file_bytes.size() - CRABS_SIG_SIZE;
+  // node-key signature can catch this. Snapshot v20: the trailer is
+  // scheme-tagged, so the payload split resolves through the trailer view
+  // (a legacy fixed-64 trailer resolves identically).
+  crabs_state_signature_view_t tamper_view;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(file_bytes.data(), file_bytes.size(),
+                                              &tamper_view));
+  size_t payload_len = tamper_view.payload_len;
   file_bytes[payload_len / 2] ^= 0x01;
   std::vector<uint8_t> checksum(CRABS_HASH_SIZE);
   SHA256(file_bytes.data(), payload_len - CRABS_HASH_SIZE, checksum.data());

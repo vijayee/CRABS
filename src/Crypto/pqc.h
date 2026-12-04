@@ -54,6 +54,12 @@ crabs_error_e crypto_p384_sign(const uint8_t sk[CRABS_P384_SK_SIZE],
 bool crypto_p384_verify(const uint8_t pk[CRABS_P384_PK_SIZE],
                         const uint8_t* message, size_t message_len,
                         const uint8_t sig[CRABS_P384_SIG_SIZE]);
+// N-3 audit discipline: validate that a compressed P-384 public key decodes
+// to a point that is on the curve and is not the point at infinity. The
+// counterpart to crypto_ecdsa_validate_public_key (secp256k1, crypto.h) —
+// called wherever a P-384 public key enters the trust surface (identity
+// registration, snapshot load) so invalid keys never verify anything.
+bool crypto_p384_validate_public_key(const uint8_t pk[CRABS_P384_PK_SIZE]);
 
 crabs_error_e crypto_mlkem768_keypair(uint8_t pk[CRABS_MLKEM768_PK_SIZE],
                                       uint8_t sk[CRABS_MLKEM768_SK_SIZE]);

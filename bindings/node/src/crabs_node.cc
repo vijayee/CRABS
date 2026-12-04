@@ -40,6 +40,7 @@ extern "C" {
 #include "StateMachine/state_machine.h"
 #include "Crypto/crypto.h"
 #include "Crypto/sig_scheme.h"
+#include "Crypto/crypto_dispatch.h"
 #include "Serialization/serialization.h"
 #include "HLC/hlc.h"
 #include "CRDT/crdt_merge.h"
@@ -5340,10 +5341,13 @@ private:
     if (!state_get_time_ms(&am_->base_state, &now_ms))
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
 
+    // Snapshot v20: the node identity is scheme-tagged heap material — the
+    // envelope wire is the fixed secp256k1 v3 constructor, so the signing
+    // secret borrows from the identity through the accessor.
     key_envelope_t* envelope = crypto_key_envelope_create(
         (const abe_master_key_t*)am_->base_state.abe_mk,
-        am_->base_state.node_private_key, user, am_->base_state.version,
-        now_ms, expires_at);
+        state_node_private_key(&am_->base_state, nullptr), user,
+        am_->base_state.version, now_ms, expires_at);
     if (!envelope)
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
     uint8_t wire[CRABS_KEY_ENVELOPE_MAX_SIZE];
@@ -5423,7 +5427,7 @@ private:
         OPENSSL_cleanse(private_hex.data(), private_hex.size());
         throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "decryptKeyEnvelope");
       }
-      verify_pub = am_->base_state.node_public_key;
+      verify_pub = state_node_public_key(&am_->base_state, nullptr);
     }
 
     auto wire = info[0].As<Napi::Buffer<uint8_t>>();
@@ -5685,11 +5689,23 @@ private:
       if (len <= CRABS_SIG_SIZE)
         throw Napi::Error::New(env,
             "deserialize: signed snapshot too short to carry a signature");
-      body_len = len - CRABS_SIG_SIZE;
-      if (!crypto_ecdsa_verify(am_->base_state.node_public_key, data, body_len,
-                               data + body_len))
+      // Snapshot v20: the trailer is scheme-tagged (scheme(1)+len(4le)+sig)
+      // while pre-v20 blobs keep the fixed 64-byte slot; the shape resolves
+      // from the payload's serial version and verifies under this machine's
+      // identity scheme.
+      crabs_state_signature_view_t view;
+      const uint8_t* verify_pub = state_node_public_key(&am_->base_state, nullptr);
+      if (verify_pub == nullptr ||
+          !crabs_state_signed_trailer_view(data, len, &view) ||
+          view.sig_scheme != state_node_sig_scheme(&am_->base_state) ||
+          crypto_dispatch_verify((signature_scheme_e)view.sig_scheme,
+                                 verify_pub,
+                                 am_->base_state.node_identity.public_key_len,
+                                 data, view.payload_len, view.sig, view.sig_len)
+              != CRABS_SUCCESS)
         throw Napi::Error::New(env,
             "deserialize: snapshot signature verification failed");
+      body_len = view.payload_len;
     }
 
     uint8_t seal_key[32];

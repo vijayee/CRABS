@@ -2888,8 +2888,10 @@ crabs_error_e state_machine_op_register_key(state_t* state, operation_t* op) {
   bool signer_is_bootstrap_admin =
       state->config.bootstrap_admin[0] != '\0' &&
       strcmp(op->signer_id, state->config.bootstrap_admin) == 0;
-  if (state->node_key_valid && !signer_is_bootstrap_admin && pk_len == 33 &&
-      memcmp(state->node_public_key, pk_data, 33) == 0) {
+  if (state->node_key_valid && !signer_is_bootstrap_admin &&
+      state->node_identity.public_key != NULL &&
+      pk_len == state->node_identity.public_key_len &&
+      memcmp(state->node_identity.public_key, pk_data, pk_len) == 0) {
     return CRABS_ERR_INVALID_PARAM;
   }
   if (!signer_is_bootstrap_admin &&
@@ -3112,8 +3114,10 @@ crabs_error_e state_machine_op_rotate_key(state_t* state, operation_t* op) {
   bool rotator_is_bootstrap_admin =
       state->config.bootstrap_admin[0] != '\0' &&
       strcmp(op->signer_id, state->config.bootstrap_admin) == 0;
-  if (state->node_key_valid && !rotator_is_bootstrap_admin && pk_len == 33 &&
-      memcmp(state->node_public_key, pk_data, 33) == 0) {
+  if (state->node_key_valid && !rotator_is_bootstrap_admin &&
+      state->node_identity.public_key != NULL &&
+      pk_len == state->node_identity.public_key_len &&
+      memcmp(state->node_identity.public_key, pk_data, pk_len) == 0) {
     return CRABS_ERR_INVALID_PARAM;
   }
   if (!rotator_is_bootstrap_admin &&
@@ -3132,7 +3136,14 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
                                             refresh_key_response_t* response) {
   if (state == NULL || op == NULL) return CRABS_ERR_INVALID_PARAM;
   if (state->attr_machine == NULL) return CRABS_ERR_UNAUTHORIZED;
-  if (!state->node_key_valid) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  // The key-envelope wire (§11.3) is the fixed secp256k1 v3 constructor — the
+  // envelope creator signs with the node's 32-byte secp256k1 secret. A
+  // v20 scheme-tagged identity of any other scheme refuses fail-closed until
+  // the envelope wire grows its own scheme tag (config-driven identity
+  // signing is the follow-up plan task).
+  if (!state_node_key_is_scheme(state, ECDSA_SECP256K1)) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
 
   // Find the requesting user
   user_t* user = attribute_machine_find_user(state->attr_machine, op->signer_id);
@@ -3160,8 +3171,15 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
   if (!state_get_time_ms(state, &now_ms)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
+  uint32_t envelope_signing_key_len = 0;
+  const uint8_t* envelope_signing_key =
+      state_node_private_key(state, &envelope_signing_key_len);
+  if (envelope_signing_key == NULL || envelope_signing_key_len != 32) {
+    // Defensive complement to the secp256k1 gate above.
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
   key_envelope_t* envelope = crypto_key_envelope_create(
-      (abe_master_key_t*)state->abe_mk, state->node_private_key, user,
+      (abe_master_key_t*)state->abe_mk, envelope_signing_key, user,
       state->version, now_ms, 0);
 
   if (envelope == NULL) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;

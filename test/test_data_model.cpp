@@ -270,8 +270,15 @@ TEST(TestDataModel, StateSetNodeKeySetsValid) {
   crabs_error_e rc = state_set_node_key(state, key->private_key, key->public_key);
   EXPECT_EQ(rc, CRABS_SUCCESS);
   EXPECT_EQ(state->node_key_valid, true);
-  EXPECT_EQ(memcmp(state->node_private_key, key->private_key, 32), 0);
-  EXPECT_EQ(memcmp(state->node_public_key, key->public_key, 33), 0);
+  uint32_t stored_private_key_len = 0;
+  uint32_t stored_public_key_len = 0;
+  EXPECT_EQ(memcmp(state_node_private_key(state, &stored_private_key_len),
+                   key->private_key, 32), 0);
+  EXPECT_EQ(stored_private_key_len, 32u);
+  EXPECT_EQ(memcmp(state_node_public_key(state, &stored_public_key_len),
+                   key->public_key, 33), 0);
+  EXPECT_EQ(stored_public_key_len, 33u);
+  EXPECT_EQ(state_node_sig_scheme(state), ECDSA_SECP256K1);
 
   crypto_ecdsa_keypair_destroy(key);
   state_destroy(state);
@@ -289,8 +296,10 @@ TEST(TestDataModel, StateSetNodeKeyOverwrite) {
 
   state_set_node_key(state, key2->private_key, key2->public_key);
   EXPECT_EQ(state->node_key_valid, true);
-  EXPECT_EQ(memcmp(state->node_private_key, key2->private_key, 32), 0);
-  EXPECT_EQ(memcmp(state->node_public_key, key2->public_key, 33), 0);
+  EXPECT_EQ(memcmp(state_node_private_key(state, nullptr),
+                   key2->private_key, 32), 0);
+  EXPECT_EQ(memcmp(state_node_public_key(state, nullptr),
+                   key2->public_key, 33), 0);
 
   crypto_ecdsa_keypair_destroy(key1);
   crypto_ecdsa_keypair_destroy(key2);
@@ -822,9 +831,10 @@ TEST(TestDataModel, StateDestroyCleansesNodeKey) {
   state_t* state = state_create();
   ecdsa_keypair_t* key = crypto_ecdsa_generate();
   state_set_node_key(state, key->private_key, key->public_key);
-  // Save the key bytes before destroy
+  // Save the key bytes before destroy (snapshot v20: the identity is
+  // heap-owned — the accessor returns the borrowed buffer).
   uint8_t saved_priv[32];
-  memcpy(saved_priv, state->node_private_key, 32);
+  memcpy(saved_priv, state_node_private_key(state, nullptr), 32);
   crypto_ecdsa_keypair_destroy(key);
   state_destroy(state);
   // Can't directly verify OPENSSL_cleanse ran (memory is freed),

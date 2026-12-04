@@ -484,6 +484,29 @@ bool crypto_p384_verify(const uint8_t pk[CRABS_P384_PK_SIZE],
   return verified;
 }
 
+// N-3 discipline for the P-384 identity surface: decode the compressed key,
+// then re-check explicitly that the point is (a) not the point at infinity
+// and (b) on the curve. _p384_eckey_from_pk's decode success alone is never
+// trusted (mirrors crypto_ecdsa_validate_public_key in crypto.c and the
+// crypto_p384_ecdh peer gate above; secp384r1 has cofactor 1, so
+// small-subgroup attacks do not apply, but the infinity check stays — ECDH
+// with infinity yields a predictable zero secret).
+bool crypto_p384_validate_public_key(const uint8_t pk[CRABS_P384_PK_SIZE]) {
+  if (!pk) return false;
+  EC_KEY* eckey = _p384_eckey_from_pk(pk);
+  if (!eckey) return false;
+  const EC_GROUP* group = EC_KEY_get0_group(eckey);
+  const EC_POINT* point = EC_KEY_get0_public_key(eckey);
+  bool valid = false;
+  if (group != NULL && point != NULL) {
+    if (!EC_POINT_is_at_infinity(group, point)) {
+      valid = (EC_POINT_is_on_curve(group, point, NULL) == 1);
+    }
+  }
+  EC_KEY_free(eckey);
+  return valid;
+}
+
 // ============================================================
 // ECIES-P-384 (envelope transport, enc_alg 0x01 plumbing layer).
 // Sealed layout: eph_pub(49) + iv(12) + ciphertext + tag(16).

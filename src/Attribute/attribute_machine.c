@@ -429,7 +429,10 @@ void attribute_machine_destroy(attribute_machine_t* am) {
   if (am->base_state.abe_mk != NULL && !am->base_state.abe_mk_borrowed) {
     crypto_abe_master_key_destroy(am->base_state.abe_mk);
   }
-  if (am->base_state.node_key_valid) OPENSSL_cleanse(am->base_state.node_private_key, 32);
+  // Snapshot v20: the node identity is heap-owned — cleanse the private half
+  // and free both halves (mirrors state_destroy's teardown, this being the
+  // independently-owned-machine destroy path).
+  state_node_identity_cleanse(&am->base_state.node_identity);
   if (am->base_state.triggers != NULL) {
     for (uint32_t i = 0; i < am->base_state.trigger_count; i++) {
       if (am->base_state.triggers[i].condition_ast != NULL) {
@@ -515,8 +518,16 @@ crabs_error_e attribute_machine_register_user(attribute_machine_t* am, const cha
   bool registering_bootstrap_admin =
       am->base_state.config.bootstrap_admin[0] != '\0' &&
       strcmp(user_id, am->base_state.config.bootstrap_admin) == 0;
+  // Snapshot v20: the node's identity is a scheme-tagged heap buffer. This
+  // registration surface is itself the fixed 33-byte secp256k1 form, so the
+  // byte compare only guards 33-byte identities — a P-384/PQ node identity
+  // (different length) can never compare equal to a 33-byte registration.
+  const uint32_t node_public_key_len =
+      am->base_state.node_identity.public_key_len;
   if (am->base_state.node_key_valid && !registering_bootstrap_admin &&
-      memcmp(am->base_state.node_public_key, public_key, 33) == 0) {
+      am->base_state.node_identity.public_key != NULL &&
+      node_public_key_len == 33 &&
+      memcmp(am->base_state.node_identity.public_key, public_key, 33) == 0) {
     return CRABS_ERR_INVALID_PARAM;
   }
   if (!registering_bootstrap_admin &&

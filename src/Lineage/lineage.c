@@ -149,6 +149,24 @@ static size_t _attestation_write_canonical_body(const attestation_t* attestation
   return offset;
 }
 
+// ============================================================
+// Scheme-aware lineage key helpers (snapshot v20)
+// ============================================================
+
+// Exact-byte equality for two scheme-tagged lineage keys: equal scheme, equal
+// length, equal bytes. Both gates precede the compare — a length mismatch can
+// never truncate-alias and a cross-scheme byte coincidence can never match.
+static bool _lineage_public_key_equal(uint8_t sig_scheme_a,
+                                      const uint8_t* public_key_a,
+                                      uint32_t public_key_len_a,
+                                      uint8_t sig_scheme_b,
+                                      const uint8_t* public_key_b,
+                                      uint32_t public_key_len_b) {
+  if (sig_scheme_a != sig_scheme_b) return false;
+  if (public_key_len_a != public_key_len_b) return false;
+  return memcmp(public_key_a, public_key_b, public_key_len_a) == 0;
+}
+
 crabs_error_e attestation_create(state_t* parent,
                                  attestation_t* attestation_out,
                                  const char* parent_id, const char* child_id,
@@ -168,8 +186,12 @@ crabs_error_e attestation_create(state_t* parent,
   }
   if (expires_at < now_ms) return CRABS_ERR_INVALID_PARAM;
 
-  if (!parent->node_key_valid ||
-      !crypto_ecdsa_validate_public_key(parent->node_public_key)) {
+  // The attestation wire is the fixed secp256k1 form (CRABS_SIG_SIZE slot,
+  // ECDSA verification): snapshot v20 grew scheme-tagged identities, so a
+  // non-secp256k1 node key refuses here — fail closed rather than sign a
+  // P-384/PQ secret into a secp256k1 slot (scheme-tagged attestations are the
+  // follow-up wire task).
+  if (!state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
 
@@ -198,7 +220,13 @@ crabs_error_e attestation_create(state_t* parent,
   size_t body_len = _attestation_write_canonical_body(
       attestation_out, canonical_body, sizeof(canonical_body));
   if (body_len == 0) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
-  if (crypto_ecdsa_sign(parent->node_private_key, canonical_body, body_len,
+  uint32_t signing_key_len = 0;
+  const uint8_t* signing_key =
+      state_node_private_key(parent, &signing_key_len);
+  if (signing_key == NULL || signing_key_len != 32) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (crypto_ecdsa_sign(signing_key, canonical_body, body_len,
                         attestation_out->signature) != CRABS_SUCCESS) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
@@ -252,6 +280,15 @@ bool attestation_verify_by_lineage_key(const state_t* child_state,
       &child_state->lineage_key_chain[
           child_state->lineage_key_chain_count - 1];
   if (attestation->parent_key_version != tip_entry->key_version) {
+    return false;
+  }
+  // Snapshot v20: chain keys are scheme-tagged; the attestation wire itself
+  // is the fixed secp256k1 form, so only a secp256k1 tip can verify one. A
+  // P-384/PQ tip (a parent that rotated onto the new identity wire) refuses
+  // fail-closed — its attestations are re-issued once the attestation wire
+  // grows its own scheme tag.
+  if (tip_entry->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
+      tip_entry->public_key_len != 33) {
     return false;
   }
   return attestation_verify(tip_entry->public_key,
@@ -1466,8 +1503,11 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
   if (status != CRABS_SUCCESS) return status;
 
   // Genesis provenance is a parent ECDSA signature — a machine that cannot
-  // sign cannot mint.
-  if (!parent->node_key_valid) {
+  // sign cannot mint. Snapshot v20: the genesis signature slot (and the
+  // genesis admin registration below) is the fixed secp256k1 form, so a
+  // non-secp256k1 parent identity refuses fail-closed here — PQ parent
+  // spawning is the follow-up wire task, never a silent wrong-scheme sign.
+  if (!state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
 
@@ -1529,8 +1569,9 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
     // the child vouches for its genesis admin, and only it holds the
     // matching private key at this point (the child's own node key is set
     // later, by whoever loads it).
-    child = attribute_machine_create(blueprint->bootstrap_admin,
-                                     parent->node_public_key);
+    child = attribute_machine_create(
+        blueprint->bootstrap_admin,
+        state_node_public_key(parent, NULL));
     if (child == NULL) return CRABS_ERR_OOM;
     child_state = &child->base_state;
     // The child's auth pipeline resolves users through ITS OWN registry.
@@ -1542,7 +1583,17 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
   child_state->lineage_parent_bound = true;
   strncpy(child_state->lineage_parent_id, parent->config.bootstrap_admin,
           CRABS_MAX_USER_ID - 1);
-  memcpy(child_state->lineage_parent_public_key, parent->node_public_key, 33);
+  // Snapshot v20: the pin is the parent's scheme-tagged identity — copy the
+  // scheme and exact length alongside the key bytes (the parent identity is
+  // secp256k1 here by the gate above).
+  uint32_t parent_public_key_len = 0;
+  const uint8_t* parent_public_key =
+      state_node_public_key(parent, &parent_public_key_len);
+  child_state->lineage_parent_key_scheme =
+      state_node_sig_scheme(parent);
+  child_state->lineage_parent_public_key_len = parent_public_key_len;
+  memcpy(child_state->lineage_parent_public_key, parent_public_key,
+         parent_public_key_len);
   strncpy(child_state->lineage_self_id, blueprint->child_id,
           CRABS_MAX_USER_ID - 1);
   // A10-M6: chain entry [0] is the spawn pin — the parent's CURRENT node key
@@ -1569,8 +1620,13 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
   child_state->lineage_key_chain[0].key_version = parent->lineage_key_version
       != 0 ? parent->lineage_key_version
            : (uint64_t)CRABS_LINEAGE_KEY_VERSION_START;
+  child_state->lineage_key_chain[0].sig_scheme =
+      child_state->lineage_parent_key_scheme;
+  child_state->lineage_key_chain[0].public_key_len =
+      child_state->lineage_parent_public_key_len;
   memcpy(child_state->lineage_key_chain[0].public_key,
-         parent->node_public_key, 33);
+         child_state->lineage_parent_public_key,
+         child_state->lineage_parent_public_key_len);
   child_state->lineage_key_chain_count = 1;
 
   // Ordering continuity: a spawned machine is a first-class machine and
@@ -1619,9 +1675,17 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
       status = crypto_sha256(genesis_blob->data, genesis_blob->len,
                              genesis_hash);
       if (status == CRABS_SUCCESS) {
-        status = crypto_ecdsa_sign(parent->node_private_key,
-                                   genesis_blob->data, genesis_blob->len,
-                                   genesis_signature);
+        uint32_t signing_key_len = 0;
+        const uint8_t* signing_key =
+            state_node_private_key(parent, &signing_key_len);
+        if (signing_key == NULL || signing_key_len != 32) {
+          // Defensive complement to the secp256k1 spawn gate.
+          status = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+        } else {
+          status = crypto_ecdsa_sign(signing_key,
+                                     genesis_blob->data, genesis_blob->len,
+                                     genesis_signature);
+        }
       }
       if (status == CRABS_SUCCESS) {
         // Runtime resident-child registry FIRST (fail-safe): a registry
@@ -1800,26 +1864,63 @@ crabs_error_e lineage_verify_child_provenance(const state_t* parent_state,
       parent_state->lineage_key_version != 0
           ? parent_state->lineage_key_version
           : (uint64_t)CRABS_LINEAGE_KEY_VERSION_START;
-  const uint8_t* provenance_key = NULL;
+  // Snapshot v20: the resolved provenance key is scheme-tagged (current
+  // identity or a retired entry). The genesis attestation signature slot is
+  // the fixed secp256k1 form, so only a ECDSA_SECP256K1 provenance key can
+  // verify one — any other scheme refuses fail-closed (a P-384 retiree can
+  // never have signed a secp-slot genesis digest; trying it "as" a secp key
+  // is exactly the wrong-scheme verify this gate prevents).
+  const lineage_key_chain_entry_t* provenance_entry = NULL;
+  lineage_key_chain_entry_t current_as_entry;
+  memset(&current_as_entry, 0, sizeof(current_as_entry));
   if (manifest_entry->key_version_at_spawn == 0 ||
       manifest_entry->key_version_at_spawn == current_key_version) {
-    provenance_key = parent_state->node_public_key;
+    // Stage the heap-owned node identity into the inline scratch entry so
+    // both resolution arms share one shape.
+    if (parent_state->node_identity.public_key == NULL ||
+        parent_state->node_identity.public_key_len > CRABS_MAX_PUBLIC_KEY) {
+      return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    }
+    current_as_entry.sig_scheme = parent_state->node_identity.sig_scheme;
+    current_as_entry.public_key_len =
+        parent_state->node_identity.public_key_len;
+    memcpy(current_as_entry.public_key, parent_state->node_identity.public_key,
+           parent_state->node_identity.public_key_len);
+    provenance_entry = &current_as_entry;
   } else {
     for (uint32_t retired_index = 0;
          retired_index < parent_state->lineage_retired_keys_count;
          retired_index++) {
       if (parent_state->lineage_retired_keys[retired_index].key_version ==
           manifest_entry->key_version_at_spawn) {
-        provenance_key = parent_state->lineage_retired_keys[retired_index].public_key;
+        provenance_entry =
+            &parent_state->lineage_retired_keys[retired_index];
         break;
       }
     }
-    if (provenance_key == NULL) {
-      provenance_key = parent_state->node_public_key;
+    if (provenance_entry == NULL) {
+      // Unknown spawn version: fall back to the CURRENT key (the pre-v19
+      // behavior — an honest false negative at worst; see the block comment).
+      if (parent_state->node_identity.public_key == NULL ||
+          parent_state->node_identity.public_key_len > CRABS_MAX_PUBLIC_KEY) {
+        return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+      }
+      current_as_entry.sig_scheme = parent_state->node_identity.sig_scheme;
+      current_as_entry.public_key_len =
+          parent_state->node_identity.public_key_len;
+      memcpy(current_as_entry.public_key,
+             parent_state->node_identity.public_key,
+             parent_state->node_identity.public_key_len);
+      provenance_entry = &current_as_entry;
     }
   }
+  if (provenance_entry == NULL ||
+      provenance_entry->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
+      provenance_entry->public_key_len != 33) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
   return crypto_ecdsa_verify_digest(
-             provenance_key,
+             provenance_entry->public_key,
              manifest_entry->genesis_snapshot_hash,
              manifest_entry->genesis_attestation_signature)
              ? CRABS_SUCCESS
@@ -2059,7 +2160,12 @@ static crabs_error_e _lineage_dissolved_entry(state_t* parent,
   if (manifest_entry->status != LINEAGE_DISSOLVED) {
     return CRABS_ERR_UNAUTHORIZED;
   }
-  if (!parent->node_key_valid) return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  // The tombstone wire is the fixed secp256k1 form (CRABS_SIG_SIZE slot) — a
+  // non-secp256k1 node identity refuses fail-closed (same discipline as
+  // attestation_create; scheme-tagged tombstones are the follow-up wire task).
+  if (!state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
   return CRABS_SUCCESS;
 }
 
@@ -2088,7 +2194,12 @@ crabs_error_e lineage_sign_dissolution(state_t* parent, const char* child_id,
                                      parent_key_version)) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  if (crypto_ecdsa_sign(parent->node_private_key, tombstone, tombstone_len,
+  uint32_t signing_key_len = 0;
+  const uint8_t* signing_key = state_node_private_key(parent, &signing_key_len);
+  if (signing_key == NULL || signing_key_len != 32) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (crypto_ecdsa_sign(signing_key, tombstone, tombstone_len,
                         signature_out) != CRABS_SUCCESS) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
@@ -2117,7 +2228,13 @@ crabs_error_e lineage_dissolution_serialize(state_t* parent,
       buf_len - body_len < CRABS_SIG_SIZE) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  if (crypto_ecdsa_sign(parent->node_private_key, out_buf, body_len,
+  uint32_t serialize_signing_key_len = 0;
+  const uint8_t* serialize_signing_key =
+      state_node_private_key(parent, &serialize_signing_key_len);
+  if (serialize_signing_key == NULL || serialize_signing_key_len != 32) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (crypto_ecdsa_sign(serialize_signing_key, out_buf, body_len,
                         out_buf + body_len) != CRABS_SUCCESS) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
@@ -2189,6 +2306,13 @@ crabs_error_e lineage_op_receive_dissolution(state_t* state, operation_t* op) {
   }
   const lineage_key_chain_entry_t* tip_entry =
       &state->lineage_key_chain[state->lineage_key_chain_count - 1];
+  // Snapshot v20: tombstone verification runs under the chain TIP's key —
+  // the tombstone wire is the fixed secp256k1 form, so a secp256k1 tip key
+  // is a structural precondition (a P-384/PQ tip cannot have signed one).
+  if (tip_entry->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
+      tip_entry->public_key_len != 33) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
   if (tombstone_parent_key_version != tip_entry->key_version ||
       !crypto_ecdsa_verify(tip_entry->public_key, op->payload, body_len,
                            signature)) {
@@ -2205,9 +2329,11 @@ crabs_error_e lineage_op_receive_dissolution(state_t* state, operation_t* op) {
 
 crabs_error_e lineage_op_parent_key_update(state_t* state, operation_t* op) {
   // Belt-and-braces payload cap alongside the accept gate's own size window:
-  // an oversized payload is structural garbage before it is a record.
+  // an oversized payload is structural garbage before it is a record. v20
+  // widens the window for the scheme-tagged 'PKS' records (the legacy 'PKT'
+  // cap still applies to fixed-form records on read).
   if (state == NULL || op == NULL || op->payload == NULL ||
-      op->payload_size > LINEAGE_KEY_TRANSITION_WIRE_MAX) {
+      op->payload_size > LINEAGE_KEY_TRANSITION_WIRE_MAX_ANY) {
     return CRABS_ERR_INVALID_PARAM;
   }
   // The record's embedded parent signature is the authority — the accept
@@ -2265,6 +2391,9 @@ crabs_error_e crabs_issue_attestation(state_t* parent,
 // and verified bytes can never drift (lineage.h documents the layout):
 //   'P','K','T' + u64le new_key_version + new_pk(33) + old_pk(33)
 //   + string16 parent_id + u64le created_at
+// The secp256k1-only legacy form (snapshot v20 keeps it byte-identical so
+// legacy stashes and in-flight records stay verifiable); the scheme-tagged
+// 'PKS' form is written by _lineage_key_transition_write_body_scheme_tagged.
 // Returns bytes written, or 0 when cap is too small — true at EVERY stage,
 // including the trailing created_at — or when parent_id is not NUL-terminated
 // within CRABS_MAX_USER_ID (strnlen-bounded, like the attestation writer).
@@ -2302,15 +2431,126 @@ static size_t _lineage_key_transition_write_body(uint64_t new_key_version,
   return offset;
 }
 
-// Reads the new_pk of a key transition record: it sits at a FIXED offset in
-// the canonical body — tag(3) + u64le new_version(8) = byte 11. Bounds-checked
-// so a truncated stash can never read out of bounds. Returns NULL when the
-// record is too short to carry a new_pk.
-static const uint8_t* _lineage_key_transition_new_pk(const uint8_t* record,
-                                                     size_t record_len) {
-  const size_t new_pk_offset = 3 + 8; // tag(3) + new_key_version(8)
-  if (record == NULL || record_len < new_pk_offset + 33) return NULL;
-  return record + new_pk_offset;
+// scheme(1) + len(4le) tag writer — one shape for pk tags and the sig tag.
+static void _lineage_key_transition_tag_write(uint8_t* out, size_t* offset,
+                                              uint8_t sig_scheme,
+                                              uint32_t key_len) {
+  out[(*offset)++] = sig_scheme;
+  out[(*offset)++] = (uint8_t)(key_len & 0xFF);
+  out[(*offset)++] = (uint8_t)((key_len >> 8) & 0xFF);
+  out[(*offset)++] = (uint8_t)((key_len >> 16) & 0xFF);
+  out[(*offset)++] = (uint8_t)((key_len >> 24) & 0xFF);
+}
+
+// Snapshot v20: the scheme-tagged body ('P','K','S'), same field order as the
+// legacy form but each pk carries its scheme tag:
+//   'P','K','S' + u64le new_key_version + new_pk(scheme+len+bytes)
+//   + old_pk(scheme+len+bytes) + string16 parent_id + u64le created_at
+// The caller validates sizes against the registry before calling.
+static size_t _lineage_key_transition_write_body_scheme_tagged(
+    uint64_t new_key_version,
+    uint8_t new_sig_scheme, const uint8_t* new_pk, uint32_t new_pk_len,
+    uint8_t old_sig_scheme, const uint8_t* old_pk, uint32_t old_pk_len,
+    const char* parent_id, uint64_t created_at,
+    uint8_t* out, size_t cap) {
+  if (out == NULL) return 0;
+  size_t offset = 0;
+  if (cap < LINEAGE_KEY_TRANSITION_BODY_MIN) return 0;
+  out[offset++] = 'P';
+  out[offset++] = 'K';
+  out[offset++] = 'S';
+  _lineage_u64le_write(out + offset, new_key_version);
+  offset += 8;
+  if (offset + LINEAGE_KEY_TRANSITION_TAG_BYTES + new_pk_len > cap) return 0;
+  _lineage_key_transition_tag_write(out, &offset, new_sig_scheme, new_pk_len);
+  memcpy(out + offset, new_pk, new_pk_len);
+  offset += new_pk_len;
+  if (offset + LINEAGE_KEY_TRANSITION_TAG_BYTES + old_pk_len > cap) return 0;
+  _lineage_key_transition_tag_write(out, &offset, old_sig_scheme, old_pk_len);
+  memcpy(out + offset, old_pk, old_pk_len);
+  offset += old_pk_len;
+  if (!_lineage_string16_write(out, cap, &offset, parent_id,
+                               CRABS_MAX_USER_ID)) {
+    return 0;
+  }
+  if (offset + 8 > cap) return 0;
+  _lineage_u64le_write(out + offset, created_at);
+  offset += 8;
+  return offset;
+}
+
+// Reads the NEW pk of a key transition record (either form). The legacy 'PKT'
+// body carries it at a FIXED offset — tag(3) + u64le new_version(8) = byte 11,
+// 33 secp256k1 bytes; the v20 'PKS' body carries a scheme(1)+len(4le) tag at
+// the same offset. Bounds-checked so a truncated stash can never read out of
+// bounds. Returns false when the record is too short or carries an unknown
+// tag.
+static bool _lineage_key_transition_new_pk_of(const uint8_t* record,
+                                              size_t record_len,
+                                              uint8_t* sig_scheme_out,
+                                              const uint8_t** public_key_out,
+                                              uint32_t* public_key_len_out) {
+  const size_t new_pk_offset = 3 + 8;  // tag(3) + new_key_version(8)
+  if (record == NULL || public_key_out == NULL ||
+      sig_scheme_out == NULL || public_key_len_out == NULL) {
+    return false;
+  }
+  if (record_len >= new_pk_offset + 33 &&
+      record[0] == 'P' && record[1] == 'K' && record[2] == 'T') {
+    *sig_scheme_out = (uint8_t)ECDSA_SECP256K1;
+    *public_key_out = record + new_pk_offset;
+    *public_key_len_out = 33;
+    return true;
+  }
+  // 'PKS': the tag names the new pk's scheme and length; the bytes follow.
+  if (record_len >= new_pk_offset + LINEAGE_KEY_TRANSITION_TAG_BYTES + 1 &&
+      record[0] == 'P' && record[1] == 'K' && record[2] == 'S') {
+    size_t offset = new_pk_offset;
+    uint32_t pk_len = (uint32_t)record[offset + 1] |
+                      ((uint32_t)record[offset + 2] << 8) |
+                      ((uint32_t)record[offset + 3] << 16) |
+                      ((uint32_t)record[offset + 4] << 24);
+    if ((size_t)pk_len >
+        record_len - new_pk_offset - LINEAGE_KEY_TRANSITION_TAG_BYTES) {
+      return false;
+    }
+    *sig_scheme_out = record[offset];
+    *public_key_out = record + offset + LINEAGE_KEY_TRANSITION_TAG_BYTES;
+    *public_key_len_out = pk_len;
+    return true;
+  }
+  return false;
+}
+
+// Probe-consistency check shared by the rotation gates: the new private half
+// must be able to sign under the advertised public half. Scheme-generic —
+// sign a fixed probe with the new secret and verify it under the new public
+// key through the dispatcher (the legacy secp256k1-only
+// crypto_ecdsa_derive_public_key check cannot reach other schemes, and a
+// sign-and-verify probe proves exactly the same pairing).
+static const char _LINEAGE_KEYPAIR_PROBE_MESSAGE[] =
+    "crabs-lineage-keypair-consistency-v1";
+
+static bool _lineage_keypair_consistent(signature_scheme_e sig_scheme,
+                                        const uint8_t* private_key,
+                                        uint32_t private_key_len,
+                                        const uint8_t* public_key,
+                                        uint32_t public_key_len) {
+  uint8_t probe_sig[CRABS_MAX_SIG_SIZE];
+  uint32_t probe_sig_len = 0;
+  crabs_error_e rc = crypto_dispatch_sign(
+      sig_scheme, private_key, private_key_len,
+      _LINEAGE_KEYPAIR_PROBE_MESSAGE,
+      sizeof(_LINEAGE_KEYPAIR_PROBE_MESSAGE) - 1,
+      probe_sig, sizeof(probe_sig), &probe_sig_len);
+  if (rc == CRABS_SUCCESS) {
+    rc = crypto_dispatch_verify(sig_scheme, public_key, public_key_len,
+                                _LINEAGE_KEYPAIR_PROBE_MESSAGE,
+                                sizeof(_LINEAGE_KEYPAIR_PROBE_MESSAGE) - 1,
+                                probe_sig, probe_sig_len);
+  }
+  OPENSSL_cleanse(probe_sig, sizeof(probe_sig));
+  return rc == CRABS_SUCCESS;
 }
 
 crabs_error_e lineage_key_rotate(state_t* parent_state,
@@ -2324,45 +2564,90 @@ crabs_error_e lineage_key_rotate(state_t* parent_state,
       transition_len == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
+  return lineage_key_rotate_ex(parent_state, ECDSA_SECP256K1,
+                               new_private_key, 32,
+                               new_public_key, 33,
+                               now_ms, transition_out, transition_len);
+}
+
+crabs_error_e lineage_key_rotate_ex(state_t* parent_state,
+                                    signature_scheme_e new_sig_scheme,
+                                    const uint8_t* new_private_key,
+                                    uint32_t new_private_key_len,
+                                    const uint8_t* new_public_key,
+                                    uint32_t new_public_key_len,
+                                    uint64_t now_ms,
+                                    uint8_t** transition_out,
+                                    size_t* transition_len) {
+  if (parent_state == NULL || new_private_key == NULL ||
+      new_public_key == NULL || transition_out == NULL ||
+      transition_len == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
   *transition_out = NULL;
   *transition_len = 0;
+
+  // The signing scheme is the parent's CURRENT node identity — the record's
+  // signature tag follows the signer, never the new key.
+  const uint8_t signer_scheme = state_node_sig_scheme(parent_state);
+  uint32_t signer_private_len = 0;
+  uint32_t signer_public_len = 0;
+  const uint8_t* signer_private =
+      state_node_private_key(parent_state, &signer_private_len);
+  const uint8_t* signer_public =
+      state_node_public_key(parent_state, &signer_public_len);
 
   // A11-5: refuse to mint a new transition while the previous rotation's key
   // was never installed — an uninstalled rotation wedges every child's chain
   // (tip-gate + version-gap rejections are permanent in-band). The stashed
   // record's new_pk must equal the CURRENTLY-INSTALLED node key, i.e. the
-  // caller paired the last rotate with state_set_node_key.
+  // caller paired the last rotate with state_set_node_key[_ex]. Both record
+  // forms parse here (legacy 'PKT' stashes from pre-v20 states included).
   if (parent_state->lineage_last_key_transition != NULL) {
-    const uint8_t* prior_new_pk = _lineage_key_transition_new_pk(
-        parent_state->lineage_last_key_transition,
-        parent_state->lineage_last_key_transition_len);
-    if (prior_new_pk == NULL ||
-        memcmp(prior_new_pk, parent_state->node_public_key, 33) != 0) {
+    uint8_t prior_sig_scheme = SCHEME_UNSPECIFIED;
+    const uint8_t* prior_new_pk = NULL;
+    uint32_t prior_public_len = 0;
+    if (!_lineage_key_transition_new_pk_of(
+            parent_state->lineage_last_key_transition,
+            parent_state->lineage_last_key_transition_len,
+            &prior_sig_scheme, &prior_new_pk, &prior_public_len) ||
+        signer_public == NULL ||
+        !_lineage_public_key_equal(prior_sig_scheme, prior_new_pk,
+                                   prior_public_len,
+                                   signer_scheme, signer_public,
+                                   signer_public_len)) {
       return CRABS_ERR_INVALID_PARAM;
     }
   }
 
   // Validate first, mutate LAST: every refusal below leaves the lineage
   // version and the stashed transition untouched.
-  if (!parent_state->node_key_valid ||
-      !crypto_ecdsa_validate_public_key(parent_state->node_public_key)) {
+  if (!state_node_key_is_scheme(parent_state,
+                                (signature_scheme_e)signer_scheme)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  if (!crypto_ecdsa_validate_public_key(new_public_key)) {
+  if (new_public_key_len !=
+          crypto_dispatch_public_key_size(new_sig_scheme) ||
+      new_private_key_len !=
+          crypto_dispatch_secret_key_size(new_sig_scheme) ||
+      !crypto_dispatch_validate_public_key(new_sig_scheme, new_public_key,
+                                           new_public_key_len)) {
     return CRABS_ERR_INVALID_PARAM;
   }
   // The private half must match the advertised new public key — stashing a
   // transition toward a key the caller cannot wield would brick the next
   // rotation and every tombstone the new key should have signed.
-  uint8_t derived_public_key[33];
-  if (crypto_ecdsa_derive_public_key(new_private_key, derived_public_key)
-          != CRABS_SUCCESS ||
-      memcmp(derived_public_key, new_public_key, 33) != 0) {
+  if (!_lineage_keypair_consistent(new_sig_scheme,
+                                   new_private_key, new_private_key_len,
+                                   new_public_key, new_public_key_len)) {
     return CRABS_ERR_INVALID_PARAM;
   }
   // Forward-only: "rotating" to the CURRENT key is not a rotation (the chain
   // side would refuse it as a known key anyway; refuse before signing).
-  if (memcmp(new_public_key, parent_state->node_public_key, 33) == 0) {
+  if (_lineage_public_key_equal((uint8_t)new_sig_scheme,
+                                new_public_key, new_public_key_len,
+                                signer_scheme, signer_public,
+                                signer_public_len)) {
     return CRABS_ERR_INVALID_PARAM;
   }
 
@@ -2381,21 +2666,85 @@ crabs_error_e lineage_key_rotate(state_t* parent_state,
   const char* parent_id = parent_state->lineage_self_id[0] != '\0'
       ? parent_state->lineage_self_id
       : parent_state->config.bootstrap_admin;
-  uint8_t body[LINEAGE_KEY_TRANSITION_BODY_MAX];
-  size_t body_len = _lineage_key_transition_write_body(
-      new_key_version, new_public_key, parent_state->node_public_key,
-      parent_id, now_ms, body, sizeof(body));
-  if (body_len == 0) return CRABS_ERR_INVALID_PARAM;
 
-  size_t record_len = body_len + CRABS_SIG_SIZE;
-  uint8_t* record = get_clear_memory(record_len);
-  if (record == NULL) return CRABS_ERR_OOM;
-  memcpy(record, body, body_len);
-  if (crypto_sign_operation(parent_state->node_private_key, body, body_len,
-                            record + body_len) != CRABS_SUCCESS) {
-    free(record);
+  // Record form selection (lineage.h): a fully-secp256k1 rotation keeps the
+  // legacy 'PKT' wire byte-identical; every other scheme pairing mints the
+  // scheme-tagged 'PKS' record.
+  const bool legacy_form =
+      new_sig_scheme == ECDSA_SECP256K1 &&
+      signer_scheme == (uint8_t)ECDSA_SECP256K1;
+
+  // The signed body is built first (legacy writer for 'PKT', tagged writer
+  // for 'PKS'); the signature tag + bytes follow it in the record.
+  uint8_t legacy_body[LINEAGE_KEY_TRANSITION_BODY_MAX];
+  uint8_t* tagged_body = NULL;
+  size_t body_len = 0;
+  if (legacy_form) {
+    body_len = _lineage_key_transition_write_body(
+        new_key_version, new_public_key, signer_public,
+        parent_id, now_ms, legacy_body, sizeof(legacy_body));
+    if (body_len == 0) return CRABS_ERR_INVALID_PARAM;
+  } else {
+    tagged_body = get_clear_memory(LINEAGE_KEY_TRANSITION_BODY_MAX_V20);
+    if (tagged_body == NULL) return CRABS_ERR_OOM;
+    body_len = _lineage_key_transition_write_body_scheme_tagged(
+        new_key_version,
+        (uint8_t)new_sig_scheme, new_public_key, new_public_key_len,
+        signer_scheme, signer_public, signer_public_len,
+        parent_id, now_ms, tagged_body,
+        LINEAGE_KEY_TRANSITION_BODY_MAX_V20);
+    if (body_len == 0) {
+      free(tagged_body);
+      return CRABS_ERR_INVALID_PARAM;
+    }
+  }
+
+  // Sign the body with the parent's CURRENT node identity (its own scheme —
+  // the continuity proof of the record; the sig tag carries that scheme).
+  uint8_t transition_sig[CRABS_MAX_SIG_SIZE];
+  uint32_t transition_sig_len = 0;
+  crabs_error_e sign_status = crypto_dispatch_sign(
+      (signature_scheme_e)signer_scheme,
+      signer_private, signer_private_len,
+      legacy_form ? (const uint8_t*)legacy_body : tagged_body,
+      body_len,
+      transition_sig, sizeof(transition_sig), &transition_sig_len);
+  if (sign_status == CRABS_SUCCESS &&
+      transition_sig_len !=
+          crypto_dispatch_signature_size((signature_scheme_e)signer_scheme)) {
+    // Defensive post-condition: the trailer layout depends on the registry
+    // size (legacy form books exactly CRABS_SIG_SIZE bytes for it).
+    sign_status = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (sign_status != CRABS_SUCCESS) {
+    OPENSSL_cleanse(transition_sig, sizeof(transition_sig));
+    if (tagged_body != NULL) free(tagged_body);
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
+  const size_t record_len =
+      legacy_form
+          ? body_len + CRABS_SIG_SIZE
+          : body_len + LINEAGE_KEY_TRANSITION_TAG_BYTES + transition_sig_len;
+  uint8_t* record = get_clear_memory(record_len);
+  if (record == NULL) {
+    OPENSSL_cleanse(transition_sig, sizeof(transition_sig));
+    free(tagged_body);
+    return CRABS_ERR_OOM;
+  }
+  memcpy(record, legacy_form ? (const uint8_t*)legacy_body : tagged_body,
+         body_len);
+  if (legacy_form) {
+    // Legacy 'PKT': the signature rides untagged at the CRABS_SIG_SIZE slot.
+    memcpy(record + body_len, transition_sig, transition_sig_len);
+  } else {
+    size_t record_offset = body_len;
+    _lineage_key_transition_tag_write(record, &record_offset,
+                                      signer_scheme, transition_sig_len);
+    memcpy(record + record_offset, transition_sig, transition_sig_len);
+  }
+  OPENSSL_cleanse(transition_sig, sizeof(transition_sig));
+  free(tagged_body);
+
   // Stash a second copy for re-emission; the stash swap and the version bump
   // are the ONLY mutations, and both fallible steps above (allocation,
   // signing) preceded them.
@@ -2430,7 +2779,9 @@ crabs_error_e lineage_key_rotate(state_t* parent_state,
   lineage_key_chain_entry_t* retired_entry =
       &parent_state->lineage_retired_keys[parent_state->lineage_retired_keys_count];
   retired_entry->key_version = current_key_version;
-  memcpy(retired_entry->public_key, parent_state->node_public_key, 33);
+  retired_entry->sig_scheme = signer_scheme;
+  retired_entry->public_key_len = signer_public_len;
+  memcpy(retired_entry->public_key, signer_public, signer_public_len);
   parent_state->lineage_retired_keys_count++;
   if (parent_state->lineage_last_key_transition != NULL) {
     free(parent_state->lineage_last_key_transition);
@@ -2443,6 +2794,7 @@ crabs_error_e lineage_key_rotate(state_t* parent_state,
   return CRABS_SUCCESS;
 }
 
+
 crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
                                                   const uint8_t* record,
                                                   size_t record_len) {
@@ -2452,7 +2804,7 @@ crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
   // the cap keeps a hostile payload from making the parser walk unbounded
   // bytes.
   if (record_len < LINEAGE_KEY_TRANSITION_BODY_MIN + CRABS_SIG_SIZE ||
-      record_len > LINEAGE_KEY_TRANSITION_WIRE_MAX) {
+      record_len > LINEAGE_KEY_TRANSITION_WIRE_MAX_ANY) {
     return CRABS_ERR_INVALID_PARAM;
   }
   // Lifecycle gates (cheapest first): an unbound machine has no chain to
@@ -2465,43 +2817,147 @@ crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
     return CRABS_ERR_UNAUTHORIZED;
   }
 
-  size_t body_len = record_len - CRABS_SIG_SIZE;
-  const uint8_t* signature = record + body_len;
-  if (record[0] != 'P' || record[1] != 'K' || record[2] != 'T') {
+  // Tag dispatch: 'PKT' is the legacy fixed-form record (33-byte secp256k1
+  // pks, untagged 64-byte signature); 'PKS' is the snapshot-v20 scheme-tagged
+  // form. The parsed fields converge below — both forms express exactly one
+  // new pk, one old pk, one parent_id, and one signature.
+  const bool legacy_record =
+      record[0] == 'P' && record[1] == 'K' && record[2] == 'T';
+  const bool tagged_record =
+      record[0] == 'P' && record[1] == 'K' && record[2] == 'S';
+  if (!legacy_record && !tagged_record) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  size_t offset = 3;
+
+  uint8_t new_sig_scheme = SCHEME_UNSPECIFIED;
+  uint8_t old_sig_scheme = SCHEME_UNSPECIFIED;
+  uint8_t record_sig_scheme = SCHEME_UNSPECIFIED;
+  const uint8_t* new_public_key = NULL;
+  const uint8_t* old_public_key = NULL;
+  const uint8_t* signature = NULL;
+  uint32_t new_public_key_len = 0;
+  uint32_t old_public_key_len = 0;
+  uint32_t record_sig_len = 0;
   uint64_t new_key_version = 0;
-  if (!_lineage_u64le_read(record, body_len, &offset, &new_key_version)) {
-    return CRABS_ERR_INVALID_PARAM;
+  size_t body_len = 0;
+
+  if (legacy_record) {
+    body_len = record_len - CRABS_SIG_SIZE;
+    signature = record + body_len;
+    record_sig_len = CRABS_SIG_SIZE;
+    new_sig_scheme = old_sig_scheme = record_sig_scheme =
+        (uint8_t)ECDSA_SECP256K1;
+    size_t offset = 3;
+    if (!_lineage_u64le_read(record, body_len, &offset, &new_key_version)) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    new_public_key = record + offset;
+    new_public_key_len = 33;
+    offset += 33;
+    old_public_key = record + offset;
+    old_public_key_len = 33;
+    offset += 33;
+    char legacy_parent_id[CRABS_MAX_USER_ID];
+    uint64_t created_at = 0;
+    // Full-consumption parse: trailing garbage could smuggle aliasing bytes
+    // past the signature surface. The trailing created_at is informational
+    // only (never fed into the accept gates — the version is the ordering
+    // authority); it lands here so a future surface can read it without
+    // re-canonicalizing.
+    if (!_lineage_string16_read(record, body_len, &offset, legacy_parent_id,
+                                sizeof(legacy_parent_id)) ||
+        !_lineage_u64le_read(record, body_len, &offset, &created_at) ||
+        offset != body_len) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    (void)created_at;
+    // The record names the PARENT this machine is bound to — refuse records
+    // minted by/for a different parent before spending verification work
+    // (mirrors the tombstone child_id gate). One record serves every child of
+    // the named parent, so this is an identity check, not a per-record target.
+    if (strcmp(legacy_parent_id, child_state->lineage_parent_id) != 0) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+  } else {
+    // Tagged form: the signature tag rides at the tail as scheme(1) +
+    // len(4le) + sig bytes — the sig LENGTH is not a back-offset field (the
+    // sig bytes are last). The sig length is registry-determined by the
+    // SIGNER's scheme, and the signer is the chain tip this record retires,
+    // so the tail resolves against the tip's own scheme (deterministic; no
+    // candidate scan, and the scheme-continuity gate holds structurally).
+    const lineage_key_chain_entry_t* tail_tip_entry = NULL;
+    if (child_state->lineage_key_chain_count == 0) {
+      return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    }
+    tail_tip_entry = &child_state->lineage_key_chain[
+        child_state->lineage_key_chain_count - 1];
+    const uint32_t tail_tip_sig_size = crypto_dispatch_signature_size(
+        (signature_scheme_e)tail_tip_entry->sig_scheme);
+    if (tail_tip_sig_size == 0 ||
+        record_len <
+            (size_t)tail_tip_sig_size + LINEAGE_KEY_TRANSITION_TAG_BYTES + 1) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    record_sig_scheme = record[record_len - tail_tip_sig_size -
+                               LINEAGE_KEY_TRANSITION_TAG_BYTES];
+    if (record_sig_scheme != tail_tip_entry->sig_scheme) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    record_sig_len = tail_tip_sig_size;
+    signature = record + record_len - record_sig_len;
+    body_len = record_len - LINEAGE_KEY_TRANSITION_TAG_BYTES - record_sig_len;
+    size_t offset = 3;
+    if (!_lineage_u64le_read(record, body_len, &offset, &new_key_version)) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    // scheme(1) + len(4le) + bytes, bounded by the body region and the
+    // inline pk ceiling; the registry-exact size is enforced by the shared
+    // validator after the parse.
+    new_sig_scheme = record[offset];
+    new_public_key_len = (uint32_t)record[offset + 1] |
+                         ((uint32_t)record[offset + 2] << 8) |
+                         ((uint32_t)record[offset + 3] << 16) |
+                         ((uint32_t)record[offset + 4] << 24);
+    offset += LINEAGE_KEY_TRANSITION_TAG_BYTES;
+    if (new_public_key_len == 0 ||
+        new_public_key_len > CRABS_MAX_PUBLIC_KEY ||
+        offset + new_public_key_len > body_len) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    new_public_key = record + offset;
+    offset += new_public_key_len;
+    old_sig_scheme = record[offset];
+    old_public_key_len = (uint32_t)record[offset + 1] |
+                         ((uint32_t)record[offset + 2] << 8) |
+                         ((uint32_t)record[offset + 3] << 16) |
+                         ((uint32_t)record[offset + 4] << 24);
+    offset += LINEAGE_KEY_TRANSITION_TAG_BYTES;
+    if (old_public_key_len == 0 ||
+        old_public_key_len > CRABS_MAX_PUBLIC_KEY ||
+        offset + old_public_key_len > body_len) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    old_public_key = record + offset;
+    offset += old_public_key_len;
+    char tagged_parent_id[CRABS_MAX_USER_ID];
+    uint64_t created_at = 0;
+    if (!_lineage_string16_read(record, body_len, &offset, tagged_parent_id,
+                                sizeof(tagged_parent_id)) ||
+        !_lineage_u64le_read(record, body_len, &offset, &created_at) ||
+        offset != body_len) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    (void)created_at;
+    if (strcmp(tagged_parent_id, child_state->lineage_parent_id) != 0) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
   }
-  const uint8_t* new_public_key = record + offset;
-  offset += 33;
-  const uint8_t* old_public_key = record + offset;
-  offset += 33;
-  char record_parent_id[CRABS_MAX_USER_ID];
-  uint64_t created_at = 0;
-  // Full-consumption parse: trailing garbage could smuggle aliasing bytes
-  // past the signature surface. The trailing created_at is informational
-  // only (never fed into the accept gates — the version is the ordering
-  // authority); it lands here so a future surface can read it without
-  // re-canonicalizing.
-  if (!_lineage_string16_read(record, body_len, &offset, record_parent_id,
-                              sizeof(record_parent_id)) ||
-      !_lineage_u64le_read(record, body_len, &offset, &created_at) ||
-      offset != body_len) {
-    return CRABS_ERR_INVALID_PARAM;
-  }
-  (void)created_at;
-  // The record names the PARENT this machine is bound to — refuse records
-  // minted by/for a different parent before spending verification work
-  // (mirrors the tombstone child_id gate). One record serves every child of
-  // the named parent, so this is an identity check, not a per-record target.
-  if (strcmp(record_parent_id, child_state->lineage_parent_id) != 0) {
-    return CRABS_ERR_INVALID_PARAM;
-  }
-  // Never install an off-curve key into the verification surface.
-  if (!crypto_ecdsa_validate_public_key(new_public_key)) {
+
+  // Never install a key the identity validator refuses (off-curve secp, wrong
+  // size for the scheme, unknown scheme) into the verification surface.
+  if (!crypto_dispatch_validate_public_key((signature_scheme_e)new_sig_scheme,
+                                           new_public_key,
+                                           new_public_key_len)) {
     return CRABS_ERR_INVALID_PARAM;
   }
 
@@ -2527,8 +2983,11 @@ crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
        chain_index < child_state->lineage_key_chain_count; chain_index++) {
     if (child_state->lineage_key_chain[chain_index].key_version ==
             new_key_version &&
-        memcmp(child_state->lineage_key_chain[chain_index].public_key,
-               new_public_key, 33) == 0) {
+        _lineage_public_key_equal(
+            child_state->lineage_key_chain[chain_index].sig_scheme,
+            child_state->lineage_key_chain[chain_index].public_key,
+            child_state->lineage_key_chain[chain_index].public_key_len,
+            new_sig_scheme, new_public_key, new_public_key_len)) {
       return CRABS_ERR_ALREADY_PERFORMED;
     }
   }
@@ -2539,8 +2998,11 @@ crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
   // with a bumped version would otherwise alias an existing signer).
   for (uint32_t chain_index = 0;
        chain_index < child_state->lineage_key_chain_count; chain_index++) {
-    if (memcmp(child_state->lineage_key_chain[chain_index].public_key,
-               new_public_key, 33) == 0) {
+    if (_lineage_public_key_equal(
+            child_state->lineage_key_chain[chain_index].sig_scheme,
+            child_state->lineage_key_chain[chain_index].public_key,
+            child_state->lineage_key_chain[chain_index].public_key_len,
+            new_sig_scheme, new_public_key, new_public_key_len)) {
       return CRABS_ERR_INVALID_PARAM;
     }
   }
@@ -2568,11 +3030,36 @@ crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
   const lineage_key_chain_entry_t* retired_entry =
       &child_state->lineage_key_chain[
           child_state->lineage_key_chain_count - 1];
-  if (memcmp(retired_entry->public_key, old_public_key, 33) != 0) {
+  // The record's old_pk must BE the chain tip — scheme-tagged equality on
+  // both forms (a legacy record's secp256k1 old_pk cannot equal a P-384 tip,
+  // and a tagged record must declare the tip's scheme and bytes to pass).
+  if (!_lineage_public_key_equal(retired_entry->sig_scheme,
+                                 retired_entry->public_key,
+                                 retired_entry->public_key_len,
+                                 old_sig_scheme, old_public_key,
+                                 old_public_key_len)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  if (!crypto_verify_operation(retired_entry->public_key, record, body_len,
-                               signature)) {
+  // The signer scheme must match the tip it retires — the record is signed
+  // with the OLD key's private half, whose scheme is the tip's.
+  if (record_sig_scheme != retired_entry->sig_scheme) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  bool transition_verified = false;
+  if (legacy_record) {
+    // Legacy 'PKT': the untagged fixed 64-byte ECDSA verification surface.
+    transition_verified = crypto_verify_operation(retired_entry->public_key,
+                                                  record, body_len,
+                                                  signature);
+  } else {
+    transition_verified =
+        crypto_dispatch_verify((signature_scheme_e)record_sig_scheme,
+                               retired_entry->public_key,
+                               retired_entry->public_key_len,
+                               record, body_len, signature,
+                               record_sig_len) == CRABS_SUCCESS;
+  }
+  if (!transition_verified) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
 
@@ -2584,8 +3071,11 @@ crabs_error_e lineage_child_accept_key_transition(state_t* child_state,
           sizeof(lineage_key_chain_entry_t));
   if (grown == NULL) return CRABS_ERR_OOM;
   grown[child_state->lineage_key_chain_count].key_version = new_key_version;
+  grown[child_state->lineage_key_chain_count].sig_scheme = new_sig_scheme;
+  grown[child_state->lineage_key_chain_count].public_key_len =
+      new_public_key_len;
   memcpy(grown[child_state->lineage_key_chain_count].public_key,
-         new_public_key, 33);
+         new_public_key, new_public_key_len);
   child_state->lineage_key_chain = grown;
   child_state->lineage_key_chain_count += 1;
   return CRABS_SUCCESS;

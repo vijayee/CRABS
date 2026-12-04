@@ -339,14 +339,28 @@ state_t* state_create(void) {
   // begins retiring; serialized in the v19 tail section.
   state->lineage_retired_keys = NULL;
   state->lineage_retired_keys_count = 0;
+  // Snapshot v20 node identity: get_clear_memory already zeroed the struct
+  // (SCHEME_UNSPECIFIED = 0); the explicit pins document the contract that an
+  // identity only exists after a state_set_node_key[_ex] call.
+  state->node_identity.private_key = NULL;
+  state->node_identity.private_key_len = 0;
+  state->node_identity.public_key = NULL;
+  state->node_identity.public_key_len = 0;
+  state->node_identity.sig_scheme = SCHEME_UNSPECIFIED;
+  state->node_key_valid = false;
+  // Snapshot v20 parent-binding key: unbound until spawn stamps the scheme-
+  // tagged pin (lineage_parent_public_key is inline storage — no heap pin).
+  state->lineage_parent_key_scheme = SCHEME_UNSPECIFIED;
+  state->lineage_parent_public_key_len = 0;
   return state;
 }
 
 void state_destroy(state_t* state) {
   if (state == NULL) return;
-  if (state->node_key_valid) {
-    OPENSSL_cleanse(state->node_private_key, 32);
-  }
+  // Snapshot v20: the identity heap material cleanses the private half and
+  // frees both halves, then zeroes the struct (node_key_valid becomes false
+  // with the state itself).
+  state_node_identity_cleanse(&state->node_identity);
   if (state->last_refresh_envelope != NULL) {
     crypto_key_envelope_destroy(state->last_refresh_envelope);
   }
@@ -427,16 +441,115 @@ void state_destroy(state_t* state) {
   free(state);
 }
 
+void state_node_identity_cleanse(node_identity_t* identity) {
+  if (identity == NULL) return;
+  if (identity->private_key != NULL) {
+    OPENSSL_cleanse(identity->private_key, identity->private_key_len);
+    free(identity->private_key);
+  }
+  // The public half cannot forge anything — freed uncleanly on purpose.
+  if (identity->public_key != NULL) {
+    free(identity->public_key);
+  }
+  memset(identity, 0, sizeof(*identity));
+}
+
+crabs_error_e state_set_node_key_ex(state_t* state,
+                                    signature_scheme_e sig_scheme,
+                                    const uint8_t* private_key,
+                                    uint32_t private_key_len,
+                                    const uint8_t* public_key,
+                                    uint32_t public_key_len) {
+  if (state == NULL || private_key == NULL || public_key == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // Registry-exact sizes: an unknown scheme resolves to 0-size properties and
+  // refuses here, so only seeded schemes can ever become an identity.
+  if (private_key_len != crypto_dispatch_secret_key_size(sig_scheme) ||
+      public_key_len != crypto_dispatch_public_key_size(sig_scheme)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (!crypto_dispatch_validate_public_key(sig_scheme, public_key,
+                                           public_key_len)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // Validate first, mutate last: allocate the deep copies before touching the
+  // state, so a rejection (or OOM) leaves the prior identity intact.
+  uint8_t* private_copy = get_memory(private_key_len);
+  uint8_t* public_copy = get_memory(public_key_len);
+  if (private_copy == NULL || public_copy == NULL) {
+    if (private_copy != NULL) {
+      OPENSSL_cleanse(private_copy, private_key_len);
+      free(private_copy);
+    }
+    free(public_copy);
+    return CRABS_ERR_OOM;
+  }
+  memcpy(private_copy, private_key, private_key_len);
+  memcpy(public_copy, public_key, public_key_len);
+  // Replacing an existing identity cleanses its secret material before the
+  // swap (state_set_node_key's re-install path relied on the same overwrite).
+  state_node_identity_cleanse(&state->node_identity);
+  state->node_identity.private_key = private_copy;
+  state->node_identity.private_key_len = private_key_len;
+  state->node_identity.public_key = public_copy;
+  state->node_identity.public_key_len = public_key_len;
+  state->node_identity.sig_scheme = (uint8_t)sig_scheme;
+  state->node_key_valid = true;
+  return CRABS_SUCCESS;
+}
+
 crabs_error_e state_set_node_key(state_t* state,
                                   const uint8_t private_key[32],
                                   const uint8_t public_key[33]) {
   if (state == NULL || private_key == NULL || public_key == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  memcpy(state->node_private_key, private_key, 32);
-  memcpy(state->node_public_key, public_key, 33);
-  state->node_key_valid = true;
-  return CRABS_SUCCESS;
+  // The legacy fixed-size signature maps onto the scheme-generic identity —
+  // 32-byte secrets and compressed 33-byte publics are the ECDSA_SECP256K1
+  // registry sizes, and every other scheme refuses by size mismatch.
+  return state_set_node_key_ex(state,
+                               ECDSA_SECP256K1,
+                               private_key, crypto_dispatch_secret_key_size(ECDSA_SECP256K1),
+                               public_key, crypto_dispatch_public_key_size(ECDSA_SECP256K1));
+}
+
+const uint8_t* state_node_public_key(const state_t* state,
+                                     uint32_t* public_key_len) {
+  if (public_key_len != NULL) *public_key_len = 0;
+  if (state == NULL || !state->node_key_valid ||
+      state->node_identity.public_key == NULL) {
+    return NULL;
+  }
+  if (public_key_len != NULL) *public_key_len = state->node_identity.public_key_len;
+  return state->node_identity.public_key;
+}
+
+const uint8_t* state_node_private_key(const state_t* state,
+                                      uint32_t* private_key_len) {
+  if (private_key_len != NULL) *private_key_len = 0;
+  if (state == NULL || !state->node_key_valid ||
+      state->node_identity.private_key == NULL) {
+    return NULL;
+  }
+  if (private_key_len != NULL) *private_key_len = state->node_identity.private_key_len;
+  return state->node_identity.private_key;
+}
+
+uint8_t state_node_sig_scheme(const state_t* state) {
+  if (state == NULL || !state->node_key_valid) return SCHEME_UNSPECIFIED;
+  return state->node_identity.sig_scheme;
+}
+
+bool state_node_key_is_scheme(const state_t* state, signature_scheme_e sig_scheme) {
+  if (state == NULL || !state->node_key_valid) return false;
+  if (state->node_identity.sig_scheme != (uint8_t)sig_scheme) return false;
+  // Registry-exact sizes on BOTH halves — a scheme id alone is not a promise
+  // the carried bytes fit the registry (hand-built states could diverge).
+  return state->node_identity.private_key_len ==
+             crypto_dispatch_secret_key_size(sig_scheme) &&
+         state->node_identity.public_key_len ==
+             crypto_dispatch_public_key_size(sig_scheme);
 }
 
 void state_set_compaction_config(state_t* state, void* config) {

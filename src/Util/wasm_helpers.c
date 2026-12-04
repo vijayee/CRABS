@@ -19,6 +19,7 @@
 #include "../StateMachine/state_machine.h"
 #include "../Serialization/serialization.h"
 #include "../Crypto/crypto.h"
+#include "../Crypto/crypto_dispatch.h"
 #include "../HLC/hlc.h"
 #include "../CRDT/crdt_merge.h"
 #include "../CRDT/one_shot.h"
@@ -331,15 +332,17 @@ void crabs_wasm_node_destroy(attribute_machine_t* am) {
     am->base_state.tx_manager = NULL;
   }
   // The leaked machine's SECRETS still must not sit in linear memory until the
-  // process dies: cleanse the node private key in place, and strip the
+  // process dies: cleanse the node identity's private half and free its heap
+  // material (snapshot v20: the identity is heap-owned — releasing these two
+  // small buffers never touches the OpenABE context), and strip the
   // recoverable MSK wire images (serialized authority + public params copies)
   // from the heap via crypto_abe_master_key_cleanse_wire_copies — the API
-  // built for exactly this wasm lifetime. NO frees: the OpenABE context
-  // teardown is the crash path documented above, so the context (and only its
-  // live scalars) stays allocated. A borrowed authority pointer belongs to the
-  // lending machine and is left untouched.
-  OPENSSL_cleanse(am->base_state.node_private_key,
-                  sizeof(am->base_state.node_private_key));
+  // built for exactly this wasm lifetime. The machine STRUCT itself stays
+  // allocated (the OpenABE context teardown is the crash path documented
+  // above); a borrowed authority pointer belongs to the lending machine and
+  // is left untouched.
+  state_node_identity_cleanse(&am->base_state.node_identity);
+  am->base_state.node_key_valid = false;
   if (am->base_state.abe_mk != NULL && !am->base_state.abe_mk_borrowed) {
     crypto_abe_master_key_cleanse_wire_copies(
         (abe_master_key_t*)am->base_state.abe_mk);
@@ -487,7 +490,14 @@ crabs_error_e crabs_wasm_sign_operation(attribute_machine_t* am, operation_t* op
 EMSCRIPTEN_KEEPALIVE
 crabs_error_e crabs_wasm_sign_with_node_key(attribute_machine_t* am, operation_t* op) {
   if (!am || !op) return CRABS_ERR_INVALID_PARAM;
-  return crabs_wasm_sign_operation(am, op, am->base_state.node_private_key);
+  // The op-signature wire signs with the secp256k1 32-byte secret (same fixed
+  // surface as the envelope path); other-scheme v20 identities refuse
+  // fail-closed rather than mis-signing with a wrong-size secret.
+  if (!state_node_key_is_scheme(&am->base_state, ECDSA_SECP256K1)) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  return crabs_wasm_sign_operation(
+      am, op, state_node_private_key(&am->base_state, NULL));
 }
 
 // ============================================================
@@ -2752,7 +2762,11 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
 
   if (!am || !user_id || !out_rc) goto stage_fail;
   *out_rc = (int32_t)CRABS_ERR_INTERNAL;
-  if (!am->base_state.node_key_valid || !am->base_state.abe_mk) {
+  // The key-envelope wire is the fixed secp256k1 v3 constructor (same gate
+  // as state_machine_op_refresh_key) — a v20 identity of any other scheme
+  // refuses fail-closed.
+  if (!am->base_state.abe_mk ||
+      !state_node_key_is_scheme(&am->base_state, ECDSA_SECP256K1)) {
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
@@ -2773,7 +2787,8 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
     goto stage_fail;
   }
   envelope = crypto_key_envelope_create(
-      (abe_master_key_t*)am->base_state.abe_mk, am->base_state.node_private_key,
+      (abe_master_key_t*)am->base_state.abe_mk,
+      state_node_private_key(&am->base_state, NULL),
       user, am->base_state.version, now_ms, expires_at);
   if (!envelope) {
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
@@ -2834,10 +2849,10 @@ int32_t crabs_wasm_key_envelope_import(attribute_machine_t* am,
   *out_key = NULL;
   if (!am->base_state.abe_mk) return (int32_t)CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   if (verify_pub == NULL) {
-    if (!am->base_state.node_key_valid) {
+    verify_pub = state_node_public_key(&am->base_state, NULL);
+    if (!am->base_state.node_key_valid || verify_pub == NULL) {
       return (int32_t)CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     }
-    verify_pub = am->base_state.node_public_key;
   }
 
   rc = CRABS_ERR_INTERNAL;
@@ -3040,8 +3055,11 @@ static void _wasm_cleanse_abandoned_machine(attribute_machine_t* machine) {
   if (machine == NULL) return;
   state_set_time_source(&machine->base_state, NULL);
   _time_source_unregister_machine(machine);
-  OPENSSL_cleanse(machine->base_state.node_private_key,
-                  sizeof(machine->base_state.node_private_key));
+  // Snapshot v20: the node identity's private half cleanses before its heap
+  // release (state_node_identity_cleanse), and the identity is marked invalid
+  // so the abandoned machine can never re-read it.
+  state_node_identity_cleanse(&machine->base_state.node_identity);
+  machine->base_state.node_key_valid = false;
   if (machine->base_state.abe_mk != NULL && !machine->base_state.abe_mk_borrowed &&
       machine->base_state.resident_child_count == 0) {
     crypto_abe_master_key_cleanse_wire_copies(
@@ -3088,16 +3106,34 @@ attribute_machine_t* crabs_wasm_deserialize_state(
   size_t body_len = len;
   if (verify_signed != 0) {
     // R7-03: the signature is checked by the node public key BEFORE any
-    // parse. The trailer is appended after the checksummed body, so the
-    // signed verify path looks at data[0 .. len-64) and the 64-byte
-    // trailer at the end.
-    if (previous == NULL || !previous->base_state.node_key_valid ||
-        !crypto_ecdsa_verify(previous->base_state.node_public_key, data,
-                             body_len - CRABS_SIG_SIZE,
-                             data + body_len - CRABS_SIG_SIZE)) {
+    // parse. Snapshot v20: the trailer is scheme-tagged (scheme(1) +
+    // len(4le) + sig) while v19 and earlier blobs keep the fixed 64-byte
+    // ECDSA slot — crabs_state_signed_trailer_view resolves the shape from
+    // the payload's serial version byte, so a legacy blob verifies exactly
+    // as before and a v20 blob verifies under the restoring machine's own
+    // identity scheme.
+    if (previous == NULL) return NULL;
+    crabs_state_signature_view_t wasm_trailer_view;
+    uint32_t previous_public_key_len = 0;
+    const uint8_t* previous_public_key = NULL;
+    if (!previous->base_state.node_key_valid) {
       return NULL;
     }
-    body_len -= CRABS_SIG_SIZE;
+    previous_public_key =
+        state_node_public_key(&previous->base_state, &previous_public_key_len);
+    if (previous_public_key == NULL ||
+        !crabs_state_signed_trailer_view(data, len, &wasm_trailer_view) ||
+        wasm_trailer_view.sig_scheme !=
+            state_node_sig_scheme(&previous->base_state) ||
+        crypto_dispatch_verify(
+            (signature_scheme_e)wasm_trailer_view.sig_scheme,
+            previous_public_key, previous_public_key_len,
+            data, wasm_trailer_view.payload_len,
+            wasm_trailer_view.sig, wasm_trailer_view.sig_len)
+            != CRABS_SUCCESS) {
+      return NULL;
+    }
+    body_len = wasm_trailer_view.payload_len;
   }
 
   bool authority_restored = false;
@@ -3136,11 +3172,19 @@ attribute_machine_t* crabs_wasm_deserialize_state(
 
   if (previous != NULL) {
     // The restored state carries no node key (secrets never serialize);
-    // re-apply the wrapper's identity so signing keeps working.
+    // re-apply the wrapper's identity so signing keeps working. Snapshot v20:
+    // the identity is scheme-tagged, so the copy carries the scheme and exact
+    // key lengths through state_set_node_key_ex (deep copies of the borrowed
+    // previous-machine buffers).
     if (previous->base_state.node_key_valid) {
-      state_set_node_key(&restored_machine->base_state,
-                         previous->base_state.node_private_key,
-                         previous->base_state.node_public_key);
+      state_set_node_key_ex(&restored_machine->base_state,
+                            (signature_scheme_e)state_node_sig_scheme(
+                                &previous->base_state),
+                            state_node_private_key(&previous->base_state,
+                                                   NULL),
+                            previous->base_state.node_identity.private_key_len,
+                            state_node_public_key(&previous->base_state, NULL),
+                            previous->base_state.node_identity.public_key_len);
     }
     // The wrapper-owned raft module migrates to the restored machine; the
     // attach call imports the restored state's runtime-only module snapshot

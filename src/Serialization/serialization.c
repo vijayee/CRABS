@@ -64,9 +64,18 @@
 // status (1) = 116 bytes.
 #define CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES 116
 // v13: wire size of one lineage key-chain entry: u64 key version + a 33-byte
-// compressed public key. Bounds the attacker-controlled chain count against
+// compressed public key. v20: the key became scheme(1) + len(4le) + bytes —
+// 33 bytes is still the smallest seeded scheme's pk, so the floor drops by
+// the 5 tag bytes. Bounds the attacker-controlled chain count against
 // the remaining buffer (same audit A-3/A-5 pattern as the sections above).
 #define CRABS_DESER_LINEAGE_CHAIN_ENTRY_WIRE_BYTES (sizeof(uint64_t) + 33)
+#define CRABS_DESER_LINEAGE_CHAIN_ENTRY_WIRE_BYTES_V20 \
+  (sizeof(uint64_t) + 1 + sizeof(uint32_t) + 33)
+// v19 fixed retired-key entry: u64 version + 33-byte key. v20 floors at
+// u64 version + scheme(1) + len(4le) (the pk bytes ride on top).
+#define CRABS_DESER_RETIRED_KEY_ENTRY_WIRE_BYTES (sizeof(uint64_t) + 33)
+#define CRABS_DESER_RETIRED_KEY_ENTRY_WIRE_BYTES_V20 \
+  (sizeof(uint64_t) + 1 + sizeof(uint32_t))
 // v14: minimum wire size of one sovereign fork-evidence entry: an empty
 // string16 writer (2) + a 32-byte evidence digest. Bounds the
 // attacker-controlled fork count against the remaining buffer (same audit
@@ -162,6 +171,32 @@ static void _write_bool8(write_buf_t* buf, bool val) {
 }
 
 // ============================================================
+// Scheme-tagged identity encoding (snapshot v20)
+// ============================================================
+// Every node-identity public key field writes scheme(1) + len(4le) + bytes.
+// Before the first byte is emitted the key is validated against the registry
+// (exact length + scheme-native N-3 check), so the writer can never emit a
+// blob its own reader would refuse — the fail-loud discipline shared by the
+// other sections. v19 and earlier carried fixed 33-byte secp256k1 slots and
+// stay readable as the ECDSA_SECP256K1 identity.
+
+// Writer: validate-and-emit. Returns false when the key is not a
+// registry-exact, scheme-valid public key (the caller aborts the serialize).
+static bool _write_scheme_tagged_public_key(write_buf_t* buf,
+                                            uint8_t sig_scheme,
+                                            const uint8_t* public_key,
+                                            uint32_t public_key_len) {
+  signature_scheme_e scheme = (signature_scheme_e)sig_scheme;
+  if (!crypto_dispatch_validate_public_key(scheme, public_key, public_key_len)) {
+    return false;
+  }
+  _write_uint8(buf, sig_scheme);
+  _write_uint32_le(buf, public_key_len);
+  _write_bytes(buf, public_key, public_key_len);
+  return true;
+}
+
+// ============================================================
 // Read buffer helper
 // ============================================================
 typedef struct {
@@ -244,6 +279,46 @@ static bool _read_bytes32(read_buf_t* buf, uint8_t** out, uint32_t* out_len) {
     *out = NULL;
   }
   return true;
+}
+
+// Reader: parse scheme(1) + len(4le) + bytes into a CRABS_MAX_PUBLIC_KEY
+// inline slot. The length must be the registry-exact pk size for the scheme
+// AND the bytes must pass the scheme-native validation — a blob may never
+// install a key that state_set_node_key_ex would refuse.
+static bool _read_scheme_tagged_public_key(
+    read_buf_t* buf,
+    uint8_t* sig_scheme_out,
+    uint32_t* public_key_len_out,
+    uint8_t* out_key /* capacity: CRABS_MAX_PUBLIC_KEY */) {
+  uint8_t sig_scheme;
+  uint32_t public_key_len;
+  if (!_read_uint8(buf, &sig_scheme) || !_read_uint32_le(buf, &public_key_len)) {
+    return false;
+  }
+  const signature_scheme_e scheme = (signature_scheme_e)sig_scheme;
+  if (public_key_len > CRABS_MAX_PUBLIC_KEY ||
+      public_key_len != crypto_dispatch_public_key_size(scheme)) {
+    return false;
+  }
+  if (!_read_bytes(buf, out_key, public_key_len)) return false;
+  if (!crypto_dispatch_validate_public_key(scheme, out_key, public_key_len)) {
+    return false;
+  }
+  *sig_scheme_out = sig_scheme;
+  *public_key_len_out = public_key_len;
+  return true;
+}
+
+// Scheme-aware exact-byte equality for two encoded keys: equal scheme, equal
+// length, equal bytes. Gating memcmp on the length keeps a short/long tail
+// from truncation-aliasing a compare, and gating on the scheme keeps a
+// cross-scheme byte coincidence from ever comparing equal.
+static bool _scheme_tagged_public_key_equal(
+    uint8_t sig_scheme_a, const uint8_t* public_key_a, uint32_t public_key_len_a,
+    uint8_t sig_scheme_b, const uint8_t* public_key_b, uint32_t public_key_len_b) {
+  if (sig_scheme_a != sig_scheme_b) return false;
+  if (public_key_len_a != public_key_len_b) return false;
+  return memcmp(public_key_a, public_key_b, public_key_len_a) == 0;
 }
 
 // ============================================================
@@ -2242,51 +2317,80 @@ static serialized_buffer_t* _serialize_state_internal(const state_t* state,
 
   // parent binding (v11): present only for spawned children. lineage_self_id
   // travels WITH the binding (required) — it is the child_id the machine's
-  // genesis attestation names, so endorsement checks survive restart.
+  // genesis attestation names, so endorsement checks survive restart. v20:
+  // the parent pin is scheme(1) + len(4le) + bytes, validated before the
+  // first byte is emitted so the writer never produces a blob its reader
+  // refuses.
   _write_uint8(buf, state->lineage_parent_bound ? 1 : 0);
   if (state->lineage_parent_bound) {
+    // v20: the whole binding block is validated BEFORE the chain writes — the
+    // failure shape (free buf, NULL) matches the other fail-loud sections.
     _write_string16(buf, state->lineage_parent_id);
-    _write_bytes(buf, state->lineage_parent_public_key, 33);
-    _write_string16(buf, state->lineage_self_id);
-    // v12: the dissolve tombstone flag rides at the END of the binding block
-    // (v11 tail position). A v11 reader stops before this byte and leaves the
-    // runtime default — the flag is additive, not a layout change.
-    _write_uint8(buf, state->lineage_parent_dissolved ? 1 : 0);
-    // v13 (A10-M6): child-side parent key chain, count >= 1 (entry [0] is
-    // the spawn pin == the binding block's public key). A bound state whose
-    // chain was never stamped (hand-built, or bound before chains existed)
-    // writes the synthetic single-entry pin chain — entry [0] derives from
-    // the binding block's own key, so the reader's pin-equality gate cannot
-    // refuse it. A stamped chain is validated before writing so the writer
-    // never emits a blob its own reader would reject.
-    if (state->lineage_key_chain_count > 0) {
-      if (state->lineage_key_chain_count > CRABS_MAX_LINEAGE_KEY_CHAIN ||
-          state->lineage_key_chain == NULL ||
-          memcmp(state->lineage_key_chain[0].public_key,
-                 state->lineage_parent_public_key, 33) != 0) {
-        free(buf->data);
-        free(buf);
-        return NULL;
-      }
-      for (uint32_t chain_index = 1;
-           chain_index < state->lineage_key_chain_count; chain_index++) {
-        if (state->lineage_key_chain[chain_index].key_version <=
-            state->lineage_key_chain[chain_index - 1].key_version) {
-          free(buf->data);
-          free(buf);
-          return NULL;
+    bool binding_ok = _write_scheme_tagged_public_key(
+        buf, state->lineage_parent_key_scheme,
+        state->lineage_parent_public_key,
+        state->lineage_parent_public_key_len);
+    if (binding_ok) {
+      _write_string16(buf, state->lineage_self_id);
+      // v12: the dissolve tombstone flag rides at the END of the binding block
+      // (v11 tail position). A v11 reader stops before this byte and leaves the
+      // runtime default — the flag is additive, not a layout change.
+      _write_uint8(buf, state->lineage_parent_dissolved ? 1 : 0);
+      // v13 (A10-M6): child-side parent key chain, count >= 1 (entry [0] is
+      // the spawn pin == the binding block's public key). A bound state whose
+      // chain was never stamped (hand-built, or bound before chains existed)
+      // writes the synthetic single-entry pin chain — entry [0] derives from
+      // the binding block's own key, so the reader's pin-equality gate cannot
+      // refuse it. A stamped chain is validated before writing so the writer
+      // never emits a blob its own reader would reject. v20: entries are
+      // scheme-tagged — every key re-validated against the registry here.
+      if (state->lineage_key_chain_count > 0) {
+        if (state->lineage_key_chain_count > CRABS_MAX_LINEAGE_KEY_CHAIN ||
+            state->lineage_key_chain == NULL ||
+            !_scheme_tagged_public_key_equal(
+                state->lineage_key_chain[0].sig_scheme,
+                state->lineage_key_chain[0].public_key,
+                state->lineage_key_chain[0].public_key_len,
+                state->lineage_parent_key_scheme,
+                state->lineage_parent_public_key,
+                state->lineage_parent_public_key_len)) {
+          binding_ok = false;
+        }
+        for (uint32_t chain_index = 1;
+             binding_ok && chain_index < state->lineage_key_chain_count;
+             chain_index++) {
+          if (state->lineage_key_chain[chain_index].key_version <=
+              state->lineage_key_chain[chain_index - 1].key_version) {
+            binding_ok = false;
+          }
         }
       }
-      _write_uint8(buf, (uint8_t)state->lineage_key_chain_count);
-      for (uint32_t chain_index = 0;
-           chain_index < state->lineage_key_chain_count; chain_index++) {
-        _write_uint64_le(buf, state->lineage_key_chain[chain_index].key_version);
-        _write_bytes(buf, state->lineage_key_chain[chain_index].public_key, 33);
+      if (binding_ok && state->lineage_key_chain_count > 0) {
+        _write_uint8(buf, (uint8_t)state->lineage_key_chain_count);
+        for (uint32_t chain_index = 0;
+             chain_index < state->lineage_key_chain_count; chain_index++) {
+          _write_uint64_le(buf, state->lineage_key_chain[chain_index].key_version);
+          if (!_write_scheme_tagged_public_key(
+                  buf, state->lineage_key_chain[chain_index].sig_scheme,
+                  state->lineage_key_chain[chain_index].public_key,
+                  state->lineage_key_chain[chain_index].public_key_len)) {
+            binding_ok = false;
+            break;
+          }
+        }
+      } else if (binding_ok) {
+        _write_uint8(buf, 1);
+        _write_uint64_le(buf, CRABS_LINEAGE_KEY_VERSION_START);
+        binding_ok = _write_scheme_tagged_public_key(
+            buf, state->lineage_parent_key_scheme,
+            state->lineage_parent_public_key,
+            state->lineage_parent_public_key_len);
       }
-    } else {
-      _write_uint8(buf, 1);
-      _write_uint64_le(buf, CRABS_LINEAGE_KEY_VERSION_START);
-      _write_bytes(buf, state->lineage_parent_public_key, 33);
+    }
+    if (!binding_ok) {
+      free(buf->data);
+      free(buf);
+      return NULL;
     }
   }
   // v13 (A10-M6): parent-side lineage key version + last signed transition.
@@ -2430,7 +2534,9 @@ static serialized_buffer_t* _serialize_state_internal(const state_t* state,
   // public halves of keys lineage_key_rotate has retired, so historical
   // child-manifest attestations (stamped key_version_at_spawn) stay
   // verifiable after rotation. Bounded by the same cap as the child key
-  // chain; fail loud rather than emit a blob the reader would refuse.
+  // chain; v20 gates every entry through the scheme-tagged validator before
+  // the first byte is written — fail loud rather than emit a blob the reader
+  // would refuse.
   if (state->lineage_retired_keys_count > CRABS_MAX_LINEAGE_KEY_CHAIN ||
       (state->lineage_retired_keys_count > 0 &&
        state->lineage_retired_keys == NULL)) {
@@ -2438,11 +2544,23 @@ static serialized_buffer_t* _serialize_state_internal(const state_t* state,
     free(buf);
     return NULL;
   }
+  bool retired_ok = true;
   _write_uint32_le(buf, state->lineage_retired_keys_count);
   for (uint32_t retired_index = 0; retired_index < state->lineage_retired_keys_count;
        retired_index++) {
     _write_uint64_le(buf, state->lineage_retired_keys[retired_index].key_version);
-    _write_bytes(buf, state->lineage_retired_keys[retired_index].public_key, 33);
+    if (!_write_scheme_tagged_public_key(
+            buf, state->lineage_retired_keys[retired_index].sig_scheme,
+            state->lineage_retired_keys[retired_index].public_key,
+            state->lineage_retired_keys[retired_index].public_key_len)) {
+      retired_ok = false;
+      break;
+    }
+  }
+  if (!retired_ok) {
+    free(buf->data);
+    free(buf);
+    return NULL;
   }
 
   // Checksum: SHA-256 of all preceding bytes.
@@ -2932,8 +3050,10 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
 
       // parent binding (v11): the flag is boolean on the wire — strictly
       // 0 or 1. When set, all three binding fields are required: parent id,
-      // the parent's 33-byte public key, and THIS machine's id. It is read
-      // even when the manifest is empty — a spawned child may have no
+      // the parent's public key, and THIS machine's id. v20 carries the pin
+      // scheme-tagged; v19 and earlier carried the fixed 33-byte secp256k1
+      // slot, which the reader maps to the ECDSA_SECP256K1 identity. It is
+      // read even when the manifest is empty — a spawned child may have no
       // children of its own but still carry its binding.
       uint8_t parent_bound;
       if (!_read_uint8(&buf, &parent_bound)) goto fail;
@@ -2943,7 +3063,20 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
                             CRABS_MAX_USER_ID)) {
           goto fail;
         }
-        if (!_read_bytes(&buf, state->lineage_parent_public_key, 33)) goto fail;
+        if (version >= 20) {
+          if (!_read_scheme_tagged_public_key(
+                  &buf, &state->lineage_parent_key_scheme,
+                  &state->lineage_parent_public_key_len,
+                  state->lineage_parent_public_key)) {
+            goto fail;
+          }
+        } else {
+          // v19 and earlier: the fixed 33-byte compressed secp256k1 slot is
+          // the ECDSA_SECP256K1 identity by definition.
+          if (!_read_bytes(&buf, state->lineage_parent_public_key, 33)) goto fail;
+          state->lineage_parent_key_scheme = (uint8_t)ECDSA_SECP256K1;
+          state->lineage_parent_public_key_len = 33;
+        }
         if (!_read_string16(&buf, state->lineage_self_id,
                             CRABS_MAX_USER_ID)) {
           goto fail;
@@ -2982,9 +3115,12 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
           if (chain_count == 0 || chain_count > CRABS_MAX_LINEAGE_KEY_CHAIN) {
             goto fail;
           }
-          if (chain_count >
-              (buf.len - buf.offset) /
-                  CRABS_DESER_LINEAGE_CHAIN_ENTRY_WIRE_BYTES) {
+          // v20 entries are scheme-tagged, so the per-entry floor drops to
+          // u64 version + scheme(1) + len(4le) + smallest seeded scheme pk.
+          const size_t chain_entry_wire_floor =
+              version >= 20 ? CRABS_DESER_LINEAGE_CHAIN_ENTRY_WIRE_BYTES_V20
+                            : CRABS_DESER_LINEAGE_CHAIN_ENTRY_WIRE_BYTES;
+          if (chain_count > (buf.len - buf.offset) / chain_entry_wire_floor) {
             goto fail;
           }
           state->lineage_key_chain = get_clear_memory(
@@ -2996,14 +3132,31 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
             lineage_key_chain_entry_t* chain_entry =
                 &state->lineage_key_chain[chain_index];
             if (!_read_uint64_le(&buf, &chain_entry->key_version)) goto fail;
-            if (!_read_bytes(&buf, chain_entry->public_key, 33)) goto fail;
+            if (version >= 20) {
+              if (!_read_scheme_tagged_public_key(
+                      &buf, &chain_entry->sig_scheme,
+                      &chain_entry->public_key_len,
+                      chain_entry->public_key)) {
+                goto fail;
+              }
+            } else {
+              // v19 and earlier: fixed 33-byte compressed secp256k1 slot.
+              if (!_read_bytes(&buf, chain_entry->public_key, 33)) goto fail;
+              chain_entry->sig_scheme = (uint8_t)ECDSA_SECP256K1;
+              chain_entry->public_key_len = 33;
+            }
             if (chain_index > 0 &&
                 chain_entry->key_version <= chain_entry[-1].key_version) {
               goto fail;
             }
           }
-          if (memcmp(state->lineage_key_chain[0].public_key,
-                     state->lineage_parent_public_key, 33) != 0) {
+          if (!_scheme_tagged_public_key_equal(
+                  state->lineage_key_chain[0].sig_scheme,
+                  state->lineage_key_chain[0].public_key,
+                  state->lineage_key_chain[0].public_key_len,
+                  state->lineage_parent_key_scheme,
+                  state->lineage_parent_public_key,
+                  state->lineage_parent_public_key_len)) {
             goto fail;
           }
         } else {
@@ -3016,8 +3169,16 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
           if (state->lineage_key_chain == NULL) goto fail;
           state->lineage_key_chain[0].key_version =
               CRABS_LINEAGE_KEY_VERSION_START;
+          state->lineage_key_chain[0].sig_scheme =
+              state->lineage_parent_key_scheme;
+          state->lineage_key_chain[0].public_key_len =
+              state->lineage_parent_public_key_len;
+          if (state->lineage_parent_public_key_len > CRABS_MAX_PUBLIC_KEY) {
+            goto fail;
+          }
           memcpy(state->lineage_key_chain[0].public_key,
-                 state->lineage_parent_public_key, 33);
+                 state->lineage_parent_public_key,
+                 state->lineage_parent_public_key_len);
           state->lineage_key_chain_count = 1;
         }
       }
@@ -3239,7 +3400,8 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
   // Retired lineage keys (v19, audit M-8): {key_version, public_key} pairs
   // retained by lineage_key_rotate so stamped manifest attestations stay
   // verifiable after rotation. Pre-v19 blobs carry none (the fields stay at
-  // their state_create defaults).
+  // their state_create defaults). v20 keys are scheme-tagged and validated
+  // against the registry on read.
   if (version >= 19) {
     uint32_t retired_keys_count = 0;
     if (!_read_uint32_le(&buf, &retired_keys_count)) goto fail;
@@ -3248,13 +3410,17 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
     // skip-back a version, which also rejects duplicates), the CURRENT
     // installed key version must never appear (a key is retired only after
     // it stops being current), and every stored public key is re-validated
-    // on-curve. Without these, an attacker-written blob could inject a
-    // fabricated "retired" foreign key and then legitimize it inside stamped
-    // manifest provenance. Entry wire is a u64 version + 33-byte key = 41
-    // bytes minimum.
+    // (v20: per-scheme; v19: on-curve secp256k1). Without these, an
+    // attacker-written blob could inject a fabricated "retired" foreign key
+    // and then legitimize it inside stamped manifest provenance.
+    // v19 entry wire is a u64 version + 33-byte key = 41 bytes minimum; the
+    // v20 floor drops to u64 version + scheme(1) + len(4le) (the pk bytes
+    // ride on top and re-validate individually).
+    const size_t retired_entry_wire_floor =
+        version >= 20 ? CRABS_DESER_RETIRED_KEY_ENTRY_WIRE_BYTES_V20
+                      : CRABS_DESER_RETIRED_KEY_ENTRY_WIRE_BYTES;
     if (retired_keys_count > CRABS_MAX_LINEAGE_KEY_CHAIN ||
-        (size_t)retired_keys_count >
-            (buf.len - buf.offset) / (8 + 33)) {
+        (size_t)retired_keys_count > (buf.len - buf.offset) / retired_entry_wire_floor) {
       goto fail;
     }
     if (retired_keys_count > 0) {
@@ -3267,9 +3433,19 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
            retired_index++) {
         lineage_key_chain_entry_t* retired_entry =
             &state->lineage_retired_keys[retired_index];
-        if (!_read_uint64_le(&buf, &retired_entry->key_version) ||
-            !_read_bytes(&buf, retired_entry->public_key, 33)) {
-          goto fail;
+        if (!_read_uint64_le(&buf, &retired_entry->key_version)) goto fail;
+        if (version >= 20) {
+          if (!_read_scheme_tagged_public_key(
+                  &buf, &retired_entry->sig_scheme,
+                  &retired_entry->public_key_len,
+                  retired_entry->public_key)) {
+            goto fail;
+          }
+        } else {
+          // v19 and earlier: fixed 33-byte compressed secp256k1 slot.
+          if (!_read_bytes(&buf, retired_entry->public_key, 33)) goto fail;
+          retired_entry->sig_scheme = (uint8_t)ECDSA_SECP256K1;
+          retired_entry->public_key_len = 33;
         }
         if (retired_index > 0 &&
             retired_entry->key_version <= retired_entry[-1].key_version) {
@@ -3278,20 +3454,31 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
         if (retired_entry->key_version == state->lineage_key_version) {
           goto fail;
         }
-        if (!crypto_ecdsa_validate_public_key(retired_entry->public_key)) {
+        if (!crypto_dispatch_validate_public_key(
+                (signature_scheme_e)retired_entry->sig_scheme,
+                retired_entry->public_key,
+                retired_entry->public_key_len)) {
           goto fail;
         }
       }
       // Audit M-4 (byte-level complement to the version check): the machine's
       // current public key can never co-occur in the retired tail — a blob
       // claiming "the installed key is retired" is self-contradictory.
-      // node_public_key is host-injected AFTER parse on most load paths, so
+      // node_identity is host-injected AFTER parse on most load paths, so
       // this fires only where the deserializer embeds it (keys variants
       // restore it inside the same payload); harmless no-op otherwise.
       for (uint32_t retired_index = 0; retired_index < retired_keys_count;
            retired_index++) {
-        if (memcmp(state->lineage_retired_keys[retired_index].public_key,
-                   state->node_public_key, 33) == 0) {
+        // Against a host-injected identity (public_key NULL, len 0) the
+        // scheme+length gate short-circuits before the byte compare — the
+        // gate only fires where the deserializer embedded the identity.
+        if (_scheme_tagged_public_key_equal(
+                state->lineage_retired_keys[retired_index].sig_scheme,
+                state->lineage_retired_keys[retired_index].public_key,
+                state->lineage_retired_keys[retired_index].public_key_len,
+                state->node_identity.sig_scheme,
+                state->node_identity.public_key,
+                state->node_identity.public_key_len)) {
           goto fail;
         }
       }
@@ -3330,32 +3517,72 @@ state_t* crabs_deserialize_state_keys_reported(const uint8_t* data, size_t len,
                                      msk_section_present);
 }
 
-// R7-03: append the node-key ECDSA trailer over the whole blob. The bare
-// SHA-256 is not authentication — an attacker who can write the state file can
-// recompute it. Returns NULL without touching the blob when the state has no
-// valid node key.
+// R7-03: append the node-key trailer over the whole blob. The bare SHA-256 is
+// not authentication — an attacker who can write the state file can recompute
+// it. v20 encodes scheme(1) + len(4le) + sig (the v19-and-earlier blobs kept
+// the fixed 64-byte ECDSA slot — still readable); the signing scheme is the
+// state's own node identity, so P-384 (and later PQ) identities sign under
+// their registry sizes through the generic dispatcher. Returns NULL without
+// touching the blob when the state has no valid node key.
 static serialized_buffer_t* _append_state_signature(
     serialized_buffer_t* blob, const state_t* state) {
   if (blob == NULL || state == NULL) return NULL;
   if (!state->node_key_valid) return NULL;
 
-  serialized_buffer_t* result =
-      serialized_buffer_create(blob->len + CRABS_SIG_SIZE);
-  if (result == NULL) return NULL;
-  memcpy(result->data, blob->data, blob->len);
-  result->len = blob->len + CRABS_SIG_SIZE;
-
-  if (crypto_ecdsa_sign(state->node_private_key, blob->data, blob->len,
-                        result->data + blob->len) != CRABS_SUCCESS) {
-    serialized_buffer_destroy(result);
+  const signature_scheme_e sig_scheme =
+      (signature_scheme_e)state->node_identity.sig_scheme;
+  const uint32_t signature_size =
+      crypto_dispatch_signature_size(sig_scheme);
+  if (state->node_identity.private_key == NULL ||
+      state->node_identity.private_key_len !=
+          crypto_dispatch_secret_key_size(sig_scheme) ||
+      signature_size == 0) {
+    // An identity whose sizes diverge from the registry must never sign a
+    // blob (the verifier would refuse the trailer anyway — refuse loudly).
     return NULL;
   }
+
+  // Trailer = scheme(1) + len(4le) + sig bytes.
+  const size_t trailer_len = 1 + sizeof(uint32_t) + signature_size;
+  serialized_buffer_t* result =
+      serialized_buffer_create(blob->len + trailer_len);
+  if (result == NULL) return NULL;
+  memcpy(result->data, blob->data, blob->len);
+
+  uint8_t trailer_sig[CRABS_MAX_SIG_SIZE];
+  uint32_t trailer_sig_len = 0;
+  crabs_error_e rc = crypto_dispatch_sign(
+      sig_scheme,
+      state->node_identity.private_key, state->node_identity.private_key_len,
+      blob->data, blob->len,
+      trailer_sig, sizeof(trailer_sig), &trailer_sig_len);
+  if (rc == CRABS_SUCCESS) {
+    // Defensive post-condition: the dispatcher guarantees the exact registry
+    // size, and the trailer layout depends on it.
+    if (trailer_sig_len != signature_size) {
+      rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    }
+  }
+  if (rc == CRABS_SUCCESS) {
+    uint8_t* trailer = result->data + blob->len;
+    trailer[0] = (uint8_t)sig_scheme;
+    trailer[1] = (uint8_t)(signature_size & 0xFF);
+    trailer[2] = (uint8_t)((signature_size >> 8) & 0xFF);
+    trailer[3] = (uint8_t)((signature_size >> 16) & 0xFF);
+    trailer[4] = (uint8_t)((signature_size >> 24) & 0xFF);
+    memcpy(trailer + 5, trailer_sig, signature_size);
+    result->len = blob->len + trailer_len;
+  } else {
+    serialized_buffer_destroy(result);
+    result = NULL;
+  }
+  OPENSSL_cleanse(trailer_sig, sizeof(trailer_sig));
   return result;
 }
 
 // R7-03: authenticated state snapshot. Serializes the state (with its SHA-256
-// corruption checksum) and appends an ECDSA signature over the whole blob from
-// the node's private key.
+// corruption checksum) and appends a node-key signature over the whole blob
+// from the state's node identity.
 serialized_buffer_t* crabs_serialize_state_signed(const state_t* state) {
   if (state == NULL) return NULL;
   if (!state->node_key_valid) return NULL;
@@ -3394,20 +3621,140 @@ serialized_buffer_t* crabs_serialize_state_sealed_signed(
   return result;
 }
 
+// Trailer shape resolution for one known scheme: the sig_len is registry-
+// determined, so the scheme byte's position is computable (the sig bytes are
+// last, the scheme(1)+len(4le) tag sits directly before them). The byte at
+// that position must BE the scheme id. A payload must carry at least its
+// magic + version header past the trailer.
+static bool _state_trailer_shape_for_scheme(
+    const uint8_t* data, size_t file_len, uint8_t sig_scheme, uint32_t sig_size,
+    crabs_state_signature_view_t* view_out) {
+  if (view_out == NULL || sig_size == 0 ||
+      file_len < 5 + (size_t)sig_size + 8) {
+    return false;
+  }
+  if (data[file_len - 5 - sig_size] != sig_scheme) {
+    return false;
+  }
+  view_out->payload_len = file_len - 5 - sig_size;
+  view_out->sig_scheme = sig_scheme;
+  view_out->sig = data + file_len - sig_size;
+  view_out->sig_len = sig_size;
+  return true;
+}
+
+// Resolve the trailer shape of a signed snapshot blob: the trailer sits after
+// the checksummed payload, and its layout follows the PAYLOAD's serial
+// version — v20 and later carry scheme(1) + len(4le) + sig, v19 and earlier
+// the fixed CRABS_SIG_SIZE ECDSA slot. The reader peeks the version field at
+// bytes 4..8 (magic precedes it). The v20 sig length is registry-determined
+// (not a back-offset field — the sig bytes are last), so the shape resolves
+// over the seeded scheme candidates and exactly one can match an honest blob.
+// Returns false when the blob is too short for even a header + trailer or no
+// candidate's shape fits — an unsigned blob reports that shape, never a
+// fabricated view.
+static bool _state_signed_trailer_view(const uint8_t* data, size_t file_len,
+                                       crabs_state_signature_view_t* view_out) {
+  if (view_out != NULL) {
+    view_out->payload_len = 0;
+    view_out->sig_scheme = SCHEME_UNSPECIFIED;
+    view_out->sig = NULL;
+    view_out->sig_len = 0;
+  }
+  if (data == NULL || file_len < 8 + CRABS_SIG_SIZE || view_out == NULL) {
+    return false;
+  }
+  // bytes 0..4 are the magic; 4..8 the serial version (u32le).
+  uint32_t serial_version = (uint32_t)data[4] |
+                            ((uint32_t)data[5] << 8) |
+                            ((uint32_t)data[6] << 16) |
+                            ((uint32_t)data[7] << 24);
+  if (serial_version >= 20) {
+    signature_scheme_e registered_schemes[CRABS_MAX_REGISTERED_SCHEMES];
+    uint32_t registered_count = crypto_sig_scheme_list(
+        registered_schemes, CRABS_MAX_REGISTERED_SCHEMES);
+    for (uint32_t scheme_index = 0; scheme_index < registered_count;
+         scheme_index++) {
+      const uint8_t candidate_scheme = (uint8_t)registered_schemes[scheme_index];
+      const uint32_t candidate_sig_size = crypto_dispatch_signature_size(
+          registered_schemes[scheme_index]);
+      if (candidate_sig_size == 0) continue;
+      if (_state_trailer_shape_for_scheme(data, file_len, candidate_scheme,
+                                          candidate_sig_size, view_out)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // v19 and earlier: the fixed 64-byte ECDSA trailer, ECDSA_SECP256K1.
+  view_out->payload_len = file_len - CRABS_SIG_SIZE;
+  view_out->sig_scheme = (uint8_t)ECDSA_SECP256K1;
+  view_out->sig = data + file_len - CRABS_SIG_SIZE;
+  view_out->sig_len = CRABS_SIG_SIZE;
+  return true;
+}
+
+bool crabs_state_signed_trailer_view(const uint8_t* data, size_t file_len,
+                                     crabs_state_signature_view_t* view_out) {
+  return _state_signed_trailer_view(data, file_len, view_out);
+}
+
 // R7-03: verify the node-key signature over the blob BEFORE parsing, then
 // delegate to the plain deserializer (which checks the SHA-256 corruption
-// checksum). Returns NULL on any verification or parse failure.
+// checksum). The (scheme, pk, pk_len) triple must match the trailer's
+// encoded scheme and registry-exact sizes — verification runs through the
+// scheme's own dispatcher. The trailer shape resolves from the EXPECTED
+// scheme (registry-determined sig size, not a candidate scan) so the verify
+// is deterministic; a blob whose trailer does not fit that shape refuses.
+// Returns NULL on any verification or parse failure.
+state_t* crabs_deserialize_state_signed_ex(const uint8_t* data, size_t len,
+                                           signature_scheme_e sig_scheme,
+                                           const uint8_t* node_public_key,
+                                           uint32_t node_public_key_len) {
+  if (data == NULL || node_public_key == NULL) return NULL;
+  const uint32_t expected_sig_size = crypto_dispatch_signature_size(sig_scheme);
+  const uint32_t expected_pk_size = crypto_dispatch_public_key_size(sig_scheme);
+  if (expected_sig_size == 0 || expected_pk_size == 0 ||
+      node_public_key_len != expected_pk_size) {
+    return NULL;
+  }
+  // bytes 0..4 are the magic; 4..8 the serial version (u32le). Pre-v20
+  // blobs carry the fixed 64-byte ECDSA trailer and verify only under
+  // ECDSA_SECP256K1.
+  if (len < 8 + expected_sig_size) return NULL;
+  const uint32_t serial_version = (uint32_t)data[4] |
+                                  ((uint32_t)data[5] << 8) |
+                                  ((uint32_t)data[6] << 16) |
+                                  ((uint32_t)data[7] << 24);
+  crabs_state_signature_view_t view;
+  if (serial_version >= 20) {
+    if (!_state_trailer_shape_for_scheme(data, len, (uint8_t)sig_scheme,
+                                         expected_sig_size, &view)) {
+      return NULL;
+    }
+  } else {
+    if (sig_scheme != ECDSA_SECP256K1 || len <= CRABS_SIG_SIZE) return NULL;
+    view.payload_len = len - CRABS_SIG_SIZE;
+    view.sig = data + len - CRABS_SIG_SIZE;
+    view.sig_len = CRABS_SIG_SIZE;
+    view.sig_scheme = (uint8_t)ECDSA_SECP256K1;
+  }
+  if (crypto_dispatch_verify(sig_scheme, node_public_key, node_public_key_len,
+                             data, view.payload_len, view.sig, view.sig_len)
+          != CRABS_SUCCESS) {
+    return NULL;
+  }
+  return crabs_deserialize_state(data, view.payload_len);
+}
+
+// Legacy fixed-size verification surface: ECDSA_SECP256K1 only. A v20 blob
+// whose trailer names another scheme refuses here (the trailer genuinely was
+// not made by a secp256k1 key).
 state_t* crabs_deserialize_state_signed(const uint8_t* data, size_t len,
                                          const uint8_t node_public_key[33]) {
   if (data == NULL || node_public_key == NULL) return NULL;
-  if (len <= CRABS_SIG_SIZE) return NULL;
-
-  size_t payload_len = len - CRABS_SIG_SIZE;
-  if (!crypto_ecdsa_verify(node_public_key, data, payload_len,
-                           data + payload_len)) {
-    return NULL;
-  }
-  return crabs_deserialize_state(data, payload_len);
+  return crabs_deserialize_state_signed_ex(data, len, ECDSA_SECP256K1,
+                                           node_public_key, 33);
 }
 
 // ============================================================

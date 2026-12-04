@@ -60,7 +60,10 @@ typedef enum {
 // ============================================================
 #define CRABS_MAX_KEY_ID       64
 #define CRABS_MAX_KEY_LABEL    128
-#define CRABS_MAX_PUBLIC_KEY   512   // Max public key size across all schemes
+// CRABS_MAX_PUBLIC_KEY is NOT redefined here: the single source of truth is
+// crypto_dispatch.h (2048 — the ML-DSA-65 public key fits; the previous
+// local 512 redefinition collided across include orders and could never hold
+// a seeded PQ scheme's key).
 #define CRABS_MAX_KEYS_PER_USER 8
 
 typedef struct user_key_t {

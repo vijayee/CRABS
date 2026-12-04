@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include "crabs.h"
 #include "../Crypto/sig_scheme.h"
+#include "../Crypto/crypto_dispatch.h"  // CRABS_MAX_PUBLIC_KEY (identity wire ceilings)
 #include "../HLC/hlc.h"
 
 // Forward declarations
@@ -445,10 +446,28 @@ typedef struct {
 // rotates its node key. Lives here (not lineage.h) because state_t embeds a
 // pointer to it and data_model.h cannot include lineage.h (lineage.h
 // includes data_model.h).
+// Snapshot v20: the fixed 33-byte slot became scheme-tagged — every entry
+// carries its signature scheme id and the EXACT public-key length for that
+// scheme (validated against the registry on write/read), inline at the
+// CRABS_MAX_PUBLIC_KEY ceiling so the whole array stays wholesale-freeable.
 typedef struct {
   uint64_t key_version;
-  uint8_t  public_key[33];
+  uint8_t  sig_scheme;   // signature_scheme_e id
+  uint32_t public_key_len;
+  uint8_t  public_key[CRABS_MAX_PUBLIC_KEY];
 } lineage_key_chain_entry_t;
+
+// Scheme-tagged identity key material (snapshot v20). Heap-owned; state_destroy
+// cleanses + frees; copies deep-copy. v20 snapshots encode scheme(1)+len(4le)+
+// bytes; v19 encodes legacy fixed 33-byte secp256k1 public keys (read as the
+// ECDSA_SECP256K1 identity).
+typedef struct node_identity_t {
+  uint8_t* private_key;      // scheme-raw secret key (32 secp256k1 | 48 P-384)
+  uint32_t private_key_len;
+  uint8_t* public_key;       // scheme-raw public key (33 | 49)
+  uint32_t public_key_len;
+  uint8_t  sig_scheme;       // signature_scheme_e id
+} node_identity_t;
 
 // ============================================================
 // Log Entry (§7.4 step 9)
@@ -517,8 +536,11 @@ typedef struct state_t {
   crabs_change_hook_fn change_hook;
   void*                change_hook_user_data;
   attribute_machine_t* attr_machine;  // For key verification and policy evaluation
-  uint8_t node_private_key[32];       // Node ECDSA private key for envelope signing (§11)
-  uint8_t node_public_key[33];        // Node ECDSA public key
+  // Snapshot v20: the node's scheme-tagged identity keypair. The legacy fixed
+  // 32-byte private / 33-byte public secp256k1 slots (and their
+  // state_set_node_key entry point) survive behind the heap identity — read
+  // through the state_node_* accessors, never by struct-field reach-in.
+  node_identity_t node_identity;      // scheme-raw keys; heap-owned (cleanse+free on destroy)
   bool    node_key_valid;             // Whether node keys are initialized
   void*   last_refresh_envelope;      // Last key refresh envelope (key_envelope_t*, §11.3)
   // v1.4: Operation type definitions (§7)
@@ -534,7 +556,12 @@ typedef struct state_t {
   uint32_t                child_count;
   // This machine's parent binding (present only for spawned children).
   char    lineage_parent_id[CRABS_MAX_USER_ID];
-  uint8_t lineage_parent_public_key[33];
+  // Snapshot v20: the parent's PUBLIC key at spawn — scheme-tagged inline
+  // (was a fixed 33-byte secp256k1 slot). The length is always the exact
+  // registry size for the scheme.
+  uint8_t  lineage_parent_key_scheme;      // signature_scheme_e id
+  uint32_t lineage_parent_public_key_len;
+  uint8_t  lineage_parent_public_key[CRABS_MAX_PUBLIC_KEY];
   bool    lineage_parent_bound;
   // A10-M6 (v13, runtime + wire): bounded chain of node keys this machine
   // accepts for parent attestations/tombstones. Entry [0] is the spawn pin
@@ -777,10 +804,43 @@ crabs_ordering_config_t* state_get_ordering_config(state_t* state);
 // ops — the caller must keep it alive and destroy it after state_destroy.
 void         state_set_time_source(state_t* state, void* time_source_ops);
 
-// Initialize node ECDSA keypair for envelope signing (§11)
+// Initialize node ECDSA keypair for envelope signing (§11). Legacy fixed-size
+// secp256k1 entry point — deep-copies the 32/33-byte pair into the state's
+// node identity with scheme ECDSA_SECP256K1. Replaces any prior identity.
 crabs_error_e state_set_node_key(state_t* state,
                                   const uint8_t private_key[32],
                                   const uint8_t public_key[33]);
+
+// Snapshot v20: scheme-generic node identity install. Both buffers must be
+// the EXACT registry sizes for the scheme (crypto_dispatch_*_size) and the
+// public key must pass crypto_dispatch_validate_public_key. Deep-copies both
+// buffers into heap-owned identity material; replacing an existing identity
+// cleanses + frees the old one. Rejection leaves the prior identity intact.
+crabs_error_e state_set_node_key_ex(state_t* state,
+                                    signature_scheme_e sig_scheme,
+                                    const uint8_t* private_key,
+                                    uint32_t private_key_len,
+                                    const uint8_t* public_key,
+                                    uint32_t public_key_len);
+
+// Scheme-generic accessors over the node identity (the accessor pattern for
+// every reader of the former embedded key slots). These return a BORROWED
+// pointer into the state's heap (never a copy) and NULL together with a
+// zeroed *len when the state carries no valid node key.
+const uint8_t* state_node_public_key(const state_t* state, uint32_t* public_key_len);
+const uint8_t* state_node_private_key(const state_t* state, uint32_t* private_key_len);
+uint8_t        state_node_sig_scheme(const state_t* state);
+// Scheme-independent validity helper: the node key is installed AND matches
+// the queried scheme with registry-exact key sizes (crypto.h fixed-size
+// envelope/attestation seams gate on ECDSA_SECP256K1 here until those wire
+// formats grow their own scheme tags).
+bool state_node_key_is_scheme(const state_t* state, signature_scheme_e sig_scheme);
+
+// Cleanse + free a node identity's heap material (NULL-tolerant no-op): the
+// private half is OPENSSL_cleanse'd before free, the public half only freed
+// (public keys cannot forge anything), and the struct zeroed so the invalid
+// identity can never be re-read after destroy.
+void state_node_identity_cleanse(node_identity_t* identity);
 
 // ============================================================
 // State query helpers

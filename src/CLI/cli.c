@@ -171,6 +171,13 @@ void cli_node_destroy(cli_node_t* node) {
     node->state_sig_payload_len = 0;
     node->state_sig_pending = false;
   }
+  if (node->state_sig_signature != NULL) {
+    OPENSSL_cleanse(node->state_sig_signature, node->state_sig_signature_len);
+    free(node->state_sig_signature);
+    node->state_sig_signature = NULL;
+    node->state_sig_signature_len = 0;
+    node->state_sig_scheme = SCHEME_UNSPECIFIED;
+  }
   if (node->attr_machine != NULL) {
     attribute_machine_destroy(node->attr_machine);
   } else if (node->state != NULL) {
@@ -337,7 +344,10 @@ cli_result_e cli_node_load(cli_node_t* node, const char* path) {
     free(node->state_sig_payload);
     node->state_sig_payload = NULL;
     node->state_sig_payload_len = 0;
-    memset(node->state_sig_signature, 0, CRABS_SIG_SIZE);
+    free(node->state_sig_signature);
+    node->state_sig_signature = NULL;
+    node->state_sig_signature_len = 0;
+    node->state_sig_scheme = SCHEME_UNSPECIFIED;
     node->state_sig_pending = false;
   }
 
@@ -377,12 +387,18 @@ cli_result_e cli_node_load(cli_node_t* node, const char* path) {
   node->unauth_warning_shown = false;
   const uint8_t* load_seal_key =
       node->seal_key_valid ? node->seal_key : NULL;
-  if (file_len > CRABS_SIG_SIZE) {
-    size_t payload_len = file_len - CRABS_SIG_SIZE;
+  // Snapshot v20: the trailer shape follows the payload's serial version —
+  // v20 carries scheme(1) + len(4le) + sig; v19 and earlier the fixed 64-byte
+  // ECDSA slot. The trailer view resolves the payload/trailer split for both
+  // shapes (a too-short or inconsistent split reports "no trailer", which
+  // routes the file through the unsigned parse below — the pre-v20
+  // distinguishability contract is unchanged).
+  crabs_state_signature_view_t trailer_view;
+  if (crabs_state_signed_trailer_view(data, file_len, &trailer_view)) {
     bool authority_restored = false;
     bool msk_section_present = false;
     loaded = crabs_deserialize_state_keys_reported(
-        data, payload_len, load_seal_key,
+        data, trailer_view.payload_len, load_seal_key,
         &authority_restored, &msk_section_present);
     if (loaded != NULL && msk_section_present && !authority_restored) {
       fprintf(stderr,
@@ -392,16 +408,23 @@ cli_result_e cli_node_load(cli_node_t* node, const char* path) {
               "signatures against this authority\n");
     }
     if (loaded != NULL) {
-      uint8_t* payload_copy = get_memory(payload_len);
-      if (payload_copy == NULL) {
+      uint8_t* payload_copy = get_memory(trailer_view.payload_len);
+      uint8_t* signature_copy =
+          get_memory(trailer_view.sig_len);
+      if (payload_copy == NULL || signature_copy == NULL) {
+        free(payload_copy);
+        free(signature_copy);
         state_destroy(loaded);
         free(data);
         return CLI_ERR_EXEC;
       }
-      memcpy(payload_copy, data, payload_len);
-      memcpy(node->state_sig_signature, data + payload_len, CRABS_SIG_SIZE);
+      memcpy(payload_copy, data, trailer_view.payload_len);
+      memcpy(signature_copy, trailer_view.sig, trailer_view.sig_len);
       node->state_sig_payload = payload_copy;
-      node->state_sig_payload_len = payload_len;
+      node->state_sig_payload_len = trailer_view.payload_len;
+      node->state_sig_signature = signature_copy;
+      node->state_sig_signature_len = trailer_view.sig_len;
+      node->state_sig_scheme = trailer_view.sig_scheme;
       node->state_sig_pending = true;
       fprintf(stderr,
               "WARNING: state file carries a node-key signature that has NOT "
@@ -590,20 +613,35 @@ cli_result_e cli_node_load_key(cli_node_t* node, const char* private_key_hex) {
   // can retry with the correct key.
   bool signature_verified = false;
   if (node->state_sig_pending) {
-    if (!crypto_ecdsa_verify(pub, node->state_sig_payload,
+    // Snapshot v20: the trailer carries its scheme tag. The imported key is
+    // derived from a 32-byte secp256k1 private half, so only an
+    // ECDSA_SECP256K1 trailer of the exact 64-byte registry size can verify
+    // — any other scheme (a P-384/PQ node signature) fails closed, keeping
+    // the pending verification in place rather than mis-verifying.
+    bool trailer_matches_imported_key =
+        node->state_sig_scheme == (uint8_t)ECDSA_SECP256K1 &&
+        node->state_sig_signature_len == CRABS_SIG_SIZE &&
+        node->state_sig_signature != NULL;
+    if (!trailer_matches_imported_key ||
+        !crypto_ecdsa_verify(pub, node->state_sig_payload,
                              node->state_sig_payload_len,
                              node->state_sig_signature)) {
       OPENSSL_cleanse(priv, 32);
       fprintf(stderr,
               "ERROR: state snapshot signature verification FAILED — the "
-              "imported key did not sign this snapshot; refusing custody\n");
+              "imported key did not sign this snapshot (the trailer scheme "
+              "must match the imported secp256k1 key); refusing custody\n");
       return CLI_ERR_EXEC;
     }
     signature_verified = true;
     free(node->state_sig_payload);
     node->state_sig_payload = NULL;
     node->state_sig_payload_len = 0;
-    memset(node->state_sig_signature, 0, CRABS_SIG_SIZE);
+    OPENSSL_cleanse(node->state_sig_signature, node->state_sig_signature_len);
+    free(node->state_sig_signature);
+    node->state_sig_signature = NULL;
+    node->state_sig_signature_len = 0;
+    node->state_sig_scheme = SCHEME_UNSPECIFIED;
     node->state_sig_pending = false;
     printf("State snapshot signature verified against the imported node key.\n");
     // Audit H-2: the verified trailer attests the snapshot's log, so its
@@ -907,9 +945,8 @@ cli_result_e cli_cmd_machine_migrate(cli_node_t* node) {
     return CLI_ERR_EXEC;
   }
 
-  crabs_error_e err = attribute_machine_register_user(am, admin_id,
-                                                      am->base_state.node_public_key,
-                                                      "");
+  crabs_error_e err = attribute_machine_register_user(
+      am, admin_id, state_node_public_key(&am->base_state, NULL), "");
   if (err != CRABS_SUCCESS) {
     fprintf(stderr, "ERROR: re-enrolling bootstrap admin failed: %s\n",
             cli_error_string(err));
