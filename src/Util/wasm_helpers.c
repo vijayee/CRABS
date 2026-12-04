@@ -3166,7 +3166,8 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
-  // Same mint selection as state_machine_op_refresh_key: sign with the NODE
+  // Same mint selection as state_machine_op_refresh_key, through the shared
+  // composition seam (crypto_key_envelope_mint_compose): sign with the NODE
   // IDENTITY scheme and seal per the recipient capability (recipient
   // capability > config write default; refresh/mint always emits v4).
   uint32_t envelope_signing_key_len = 0;
@@ -3174,25 +3175,24 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
       state_node_private_key(&am->base_state, &envelope_signing_key_len);
   signature_scheme_e node_scheme =
       (signature_scheme_e)state_node_sig_scheme(&am->base_state);
-  crypto_mint_recipient_t mint_recipient;
   if (envelope_signing_key == NULL ||
-      !state_node_key_is_scheme(&am->base_state, node_scheme) ||
-      !crypto_mint_recipient_for_user(user, &mint_recipient)) {
+      !state_node_key_is_scheme(&am->base_state, node_scheme)) {
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
-  crypto_config_t mint_config;
-  {
-    const crypto_config_t* live_config =
-        state_get_crypto_config(&am->base_state);
-    if (!live_config) {
-      rc = CRABS_ERR_INTERNAL;
-      goto stage_fail;
-    }
-    mint_config = *live_config;
+  const crypto_config_t* live_config =
+      state_get_crypto_config(&am->base_state);
+  if (!live_config) {
+    rc = CRABS_ERR_INTERNAL;
+    goto stage_fail;
   }
-  mint_config.envelope_write = mint_recipient.mint_alg;
-  mint_config.sig_write_scheme = node_scheme;
+  crypto_mint_recipient_t mint_recipient;
+  crypto_recipient_pub_t recipient;
+  crypto_config_t mint_config;
+  rc = crypto_key_envelope_mint_compose(user, node_scheme, live_config,
+                                        &mint_config, &mint_recipient,
+                                        &recipient);
+  if (rc != CRABS_SUCCESS) goto stage_fail;
 
   char attribute_string[CRABS_ATTR_STRING_MAX];
   if (crypto_user_attrs_string(user, now_ms, attribute_string,
@@ -3200,10 +3200,6 @@ serialized_buffer_t* crabs_wasm_mint_key_envelope(attribute_machine_t* am,
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     goto stage_fail;
   }
-  crypto_recipient_pub_t recipient;
-  memset(&recipient, 0, sizeof(recipient));
-  recipient.classical_pub = mint_recipient.classical_pub;
-  recipient.classical_pub_len = mint_recipient.classical_pub_len;
   envelope = crypto_key_envelope_create_ex(
       &mint_config, (abe_master_key_t*)am->base_state.abe_mk,
       envelope_signing_key, envelope_signing_key_len, &recipient,

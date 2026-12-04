@@ -2828,6 +2828,45 @@ crabs_error_e crypto_user_attrs_string(const user_t* user, uint64_t now_ms,
   return CRABS_SUCCESS;
 }
 
+// ============================================================
+// Mint composition seam (phase 3b Task 4 — see crypto.h for the shared
+// selection the state machine and both binding mint seams apply)
+// ============================================================
+
+crabs_error_e crypto_key_envelope_mint_compose(
+    const user_t* recipient_user,
+    signature_scheme_e issuer_node_scheme,
+    const crypto_config_t* live_config,
+    crypto_config_t* out_mint_config,
+    crypto_mint_recipient_t* out_mint_recipient,
+    crypto_recipient_pub_t* out_recipient_pub) {
+  if (recipient_user == NULL || live_config == NULL ||
+      out_mint_config == NULL || out_mint_recipient == NULL ||
+      out_recipient_pub == NULL) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // Recipient resolution: the user's registered classical key drives the
+  // seal alg — RECIPIENT CAPABILITY > config write default. No resolvable
+  // classical recipient (e.g. a defaulted PQ key) refuses fail-closed;
+  // minting to a PQ-recipient KEM key is follow-on scope.
+  if (!crypto_mint_recipient_for_user(recipient_user, out_mint_recipient)) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  // Mint selection override (see crypto_key_envelope_create_ex): alg from
+  // the recipient, sig scheme from the node identity.
+  *out_mint_config = *live_config;
+  out_mint_config->envelope_write = out_mint_recipient->mint_alg;
+  out_mint_config->sig_write_scheme = issuer_node_scheme;
+  // User-registered PQ-KEM keys do not exist yet (follow-on scope), so the
+  // hybrid write alg is unreachable through this resolution — the struct
+  // is complete as-is.
+  memset(out_recipient_pub, 0, sizeof(*out_recipient_pub));
+  out_recipient_pub->classical_pub = out_mint_recipient->classical_pub;
+  out_recipient_pub->classical_pub_len =
+      out_mint_recipient->classical_pub_len;
+  return CRABS_SUCCESS;
+}
+
 // Flat envelope layout (network/transport form):
 // format_version(1) + user_id(64) + state_version(8) + attributes_hash(32)
 // + issued_at(8) + expires_at(8) + sk_abe_len(4) + sk_abe(sk_abe_len)

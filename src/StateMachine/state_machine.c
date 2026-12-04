@@ -3253,39 +3253,27 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;   // no live identity to sign with
   }
 
-  // Recipient (phase 3b Task 4): the user's registered classical key drives
-  // the seal alg — RECIPIENT CAPABILITY > config write default. A PQ-signed
-  // mint still serves a secp-only recipient (v4 enc_alg 0x00) or a P-384
-  // registration (enc_alg 0x01). No resolvable classical recipient (e.g. a
-  // defaulted PQ key) refuses fail-closed; minting to a PQ-recipient KEM
-  // key is follow-on scope.
-  crypto_mint_recipient_t mint_recipient;
-  if (!crypto_mint_recipient_for_user(user, &mint_recipient)) {
-    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
-  }
-
-  // Mint selection override (see crypto.h create_ex): alg from the
-  // recipient, sig scheme from the node identity. Refresh ALWAYS emits the
+  // Recipient + mint-config composition runs through the shared seam
+  // (crypto_key_envelope_mint_compose — the identical selection the
+  // wasm/node mintKeyEnvelope seams apply): the user's registered classical
+  // key drives the seal alg (RECIPIENT CAPABILITY > config write default),
+  // the sig scheme comes from the node identity. Refresh ALWAYS emits the
   // v4 wire in phase 3b — the v3 constructor is no longer a mint path.
-  crypto_config_t mint_config = *state_get_crypto_config(state);
-  mint_config.envelope_write = mint_recipient.mint_alg;
-  mint_config.sig_write_scheme = node_scheme;
+  crypto_mint_recipient_t mint_recipient;
+  crypto_recipient_pub_t recipient;
+  crypto_config_t mint_config;
+  crabs_error_e rc = crypto_key_envelope_mint_compose(
+      user, node_scheme, state_get_crypto_config(state),
+      &mint_config, &mint_recipient, &recipient);
+  if (rc != CRABS_SUCCESS) return rc;
 
   // The attribute string the sealed key is minted for: the user's CURRENT
   // attribute set (temporary attributes unexpired at the issuance clock),
   // the exact convention the signed attributes_hash describes.
   char attribute_string[CRABS_ATTR_STRING_MAX];
-  crabs_error_e rc = crypto_user_attrs_string(user, now_ms, attribute_string,
-                                              sizeof(attribute_string));
+  rc = crypto_user_attrs_string(user, now_ms, attribute_string,
+                                sizeof(attribute_string));
   if (rc != CRABS_SUCCESS) return rc;
-
-  // User-registered PQ-KEM keys do not exist yet (follow-on scope), so the
-  // hybrid write alg is unreachable through this resolution — the struct
-  // is complete as-is.
-  crypto_recipient_pub_t recipient;
-  memset(&recipient, 0, sizeof(recipient));
-  recipient.classical_pub = mint_recipient.classical_pub;
-  recipient.classical_pub_len = mint_recipient.classical_pub_len;
 
   key_envelope_t* envelope = crypto_key_envelope_create_ex(
       &mint_config, (abe_master_key_t*)state->abe_mk,
@@ -3308,18 +3296,18 @@ crabs_error_e state_machine_op_refresh_key(state_t* state, operation_t* op,
   // the mint wire changed from v3 to v4 in phase 3b; v3 read paths on this
   // wire were a follow-up break accepted by the plan).
   if (response != NULL) {
-    size_t n = crypto_key_envelope_serialize_v4(envelope,
+    size_t envelope_wire_len = crypto_key_envelope_serialize_v4(envelope,
         response->envelope_data, sizeof(response->envelope_data));
     // Audit M-I: fail the op if the envelope does not fit (previously the
     // op returned SUCCESS with envelope_data_len = 0, delivering an
     // unusable empty envelope).
-    if (n == 0) {
+    if (envelope_wire_len == 0) {
       crypto_key_envelope_destroy(envelope);
       state->last_refresh_envelope = NULL;
       response->envelope_data_len = 0;
       return CRABS_ERR_SERIALIZATION_ERROR;
     }
-    response->envelope_data_len = (uint32_t)n;
+    response->envelope_data_len = (uint32_t)envelope_wire_len;
   }
 
   return CRABS_SUCCESS;

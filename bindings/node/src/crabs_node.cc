@@ -5990,36 +5990,35 @@ private:
 
     // Phase 3b Task 4: the mint ALWAYS emits the unified v4 wire — signed
     // with the node identity's scheme (PQ rekey machines mint through the
-    // same seam) and sealed per the recipient capability
-    // (crypto_mint_recipient_for_user; the exact selection
-    // state_machine_op_refresh_key applies). No resolvable classical
-    // recipient refuses fail-closed.
+    // same seam) and sealed per the recipient capability through the shared
+    // composition seam (crypto_key_envelope_mint_compose; the exact
+    // selection state_machine_op_refresh_key applies). No resolvable
+    // classical recipient refuses fail-closed.
     uint32_t envelope_signing_key_len = 0;
     const uint8_t* envelope_signing_key =
         state_node_private_key(&am_->base_state, &envelope_signing_key_len);
     signature_scheme_e node_scheme =
         (signature_scheme_e)state_node_sig_scheme(&am_->base_state);
-    crypto_mint_recipient_t mint_recipient;
     if (envelope_signing_key == nullptr ||
-        !state_node_key_is_scheme(&am_->base_state, node_scheme) ||
-        !crypto_mint_recipient_for_user(user, &mint_recipient))
+        !state_node_key_is_scheme(&am_->base_state, node_scheme))
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
     const crypto_config_t* live_config =
         state_get_crypto_config(&am_->base_state);
     if (live_config == nullptr)
       throw crabs_error(env, CRABS_ERR_INTERNAL, "mintKeyEnvelope");
-    crypto_config_t mint_config = *live_config;
-    mint_config.envelope_write = mint_recipient.mint_alg;
-    mint_config.sig_write_scheme = node_scheme;
+    crypto_mint_recipient_t mint_recipient;
+    crypto_recipient_pub_t recipient;
+    crypto_config_t mint_config;
+    crabs_error_e compose_rc = crypto_key_envelope_mint_compose(
+        user, node_scheme, live_config, &mint_config, &mint_recipient,
+        &recipient);
+    if (compose_rc != CRABS_SUCCESS)
+      throw crabs_error(env, compose_rc, "mintKeyEnvelope");
 
     char attribute_string[CRABS_ATTR_STRING_MAX];
     if (crypto_user_attrs_string(user, now_ms, attribute_string,
                                  sizeof(attribute_string)) != CRABS_SUCCESS)
       throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, "mintKeyEnvelope");
-    crypto_recipient_pub_t recipient;
-    memset(&recipient, 0, sizeof(recipient));
-    recipient.classical_pub = mint_recipient.classical_pub;
-    recipient.classical_pub_len = mint_recipient.classical_pub_len;
     key_envelope_t* envelope = crypto_key_envelope_create_ex(
         &mint_config, (const abe_master_key_t*)am_->base_state.abe_mk,
         envelope_signing_key, envelope_signing_key_len, &recipient,

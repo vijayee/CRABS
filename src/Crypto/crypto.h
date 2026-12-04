@@ -453,6 +453,31 @@ bool crypto_mint_recipient_for_user(const user_t* user,
 crabs_error_e crypto_user_attrs_string(const user_t* user, uint64_t now_ms,
                                        char* buf, size_t buf_len);
 
+// Mint composition seam (state_machine_op_refresh_key, and the wasm/node
+// mintKeyEnvelope seams — all three share this exact selection): from the
+// recipient user record, the ISSUER's node identity scheme, and the
+// machine's live config, produce BOTH the composed mint config and the
+// filled crypto_key_envelope_create_ex recipient struct. On success:
+//   *out_mint_config      = *live_config with envelope_write <- the
+//                           recipient's mint_alg (RECIPIENT CAPABILITY >
+//                           config write default) and sig_write_scheme <-
+//                           issuer_node_scheme;
+//   *out_mint_recipient   = crypto_mint_recipient_for_user resolution
+//                           (its recipient_key_id feeds create_ex);
+//   *out_recipient_pub    = the create_ex recipient (classical_pub borrows
+//                           from the user record, kem_pub NULL — PQ-KEM
+//                           recipients are follow-on scope).
+// Returns CRABS_ERR_CRYPTOGRAPHIC_ERROR when the user has no resolvable
+// classical recipient, CRABS_ERR_INVALID_PARAM on NULL inputs. The user_id
+// / attribute-string specifics stay at the call sites.
+crabs_error_e crypto_key_envelope_mint_compose(
+    const user_t* recipient_user,
+    signature_scheme_e issuer_node_scheme,
+    const crypto_config_t* live_config,
+    crypto_config_t* out_mint_config,
+    crypto_mint_recipient_t* out_mint_recipient,
+    crypto_recipient_pub_t* out_recipient_pub);
+
 // Create a v4 envelope (alg from config->envelope_write, INCLUSIVE of
 // CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V4 = v4 enc_alg 0x00 for a secp
 // recipient). mk generates the ABE user key for attribute_string;
