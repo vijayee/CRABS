@@ -1,38 +1,94 @@
-# PQ Bindings Parity (Phase 3) Plan — SKELETON
-
-> **SKELETON — expand before execution.** This file pins the Phase-3 bindings-parity scope (goal, architecture, task families) so the commitments deferred from Phase 1a and Phase 2 (see the spec's `§Phase 1/2 execution — deferrals`, `docs/superpowers/specs/2026-12-03-post-quantum-crypto-design.md`) do not get lost. Each task needs step-level detail (failing tests first, file lists, exact export signatures, per-task artifact-rebuild notes) added before any subagent executes it.
+# PQ Bindings Parity (Phase 3a) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Reach crypto-capability parity between the native C core (post Phase 1a + Phase 2) and the wasm + node bindings: hosts can create machines with a live `crypto_config`, mint/use PQ (P-384, ML-DSA-65) and hybrid identities through every seam the core exposes, and the fixed-wire artifact families get scheme-tagged wire versions so a PQ-identity machine is not blocked from attesting, spawning, or restoring custody.
+**Goal:** Reach crypto-capability parity between the native C core (post Phases 1a + 2) and the wasm + node bindings: hosts configure a live `crypto_config` on machine creation, mint/use P-384/ML-DSA-65 identities and hybrid key envelopes through every seam the core exposes, register scheme-tagged users, and interop-KAT the PQ primitives — with every existing binding behavior byte-compatible.
 
-**Architecture:** The wasm surface (`src/wasm_init.c` + `src/Util/wasm_helpers.c`) grows scheme-parameterized helpers over the existing C APIs — no new C capability, only exports; the node binding (`bindings/node/src/crabs_node.cc`, `index.d.ts`, `index.js`) mirrors the same seams on the N-API side while retaining byte-compat for the legacy 65-byte KeyPair and existing op/persistence flows. Every binding change runs the CLAUDE.md artifact pipeline (fork `deps/openabe-c ./build_wasm.sh` → root `OPENABE_DIR=$PWD/deps/openabe-c ./build_wasm.sh` → recopy `examples/video_platform_p2p/public/` + `cookbook/site/dist/assets/wasm/` → rerun both binding suites).
+**Architecture:** No new C capability — exports only. The wasm surface grows scheme-parameterized helpers over existing C APIs (`src/Util/wasm_helpers.c` + `build_wasm.sh` EXPORTED_FUNCTIONS + `bindings/wasm/bindings-core.js` wrappers + `index.d.ts`); the node binding mirrors the same seams in `bindings/node/src/crabs_node.cc` + `index.d.ts` while retaining byte-compat for the legacy 65-byte KeyPair and existing flows. Every C-surface change triggers the CLAUDE.md artifact pipeline before its binding suites run.
+
+**Tech Stack:** C11 exports (EMSCRIPTEN_KEEPALIVE + emcc), N-API (C++ wrappers), JS (Node/ESM) suites, gtest, vendored OpenSSL 3.5.10.
+
+**Conventions:** docs/STYLE_GUIDE.md; no single-letter variables (JS loops included — `entry_index`, `scheme_index`); cleanse secrets; NULL-tolerant; conventional commits, no Co-Authored-By. JS test style follows existing suites (plain `node test/*.js` with assert; d.ts updated with every new export).
 
 **Ground rules:**
-- Existing binding behavioral compat REQUIRED to stay green: `npm --prefix bindings/wasm test`, `npm --prefix bindings/node test`.
-- Default wasm machines keep minting secp256k1 identities (documented byte-compat choice) until a task explicitly changes it; PQ paths are opt-in parameters.
-- Scheme ID source of truth = `src/Crypto/sig_scheme.h` registry; error-code and fail-closed conventions follow `docs/STYLE_GUIDE.md`.
+- Compatibility gate per task: `npm --prefix bindings/wasm test` AND `npm --prefix bindings/node test` stay green; only NEW exports/option objects may be added — no existing export signature/behavior change.
+- Default wasm machines keep minting secp256k1 identities (documented byte-compat choice); PQ paths are opt-in parameters.
+- Scheme IDs from `crypto_dispatch` sizes (`crypto_dispatch_signature_size` etc.); error surfacing follows each binding's existing error convention (`crabsError` in wasm, `crabs_error` throws in node).
+- Wire-break artifacts (attestation/tombstone/genesis/key-envelope-mint/key-import scheme tags) are **Phase 3b** — NOT in this execution (see §Phase 3b below).
 
-**Task list (expand each into full Steps before execution):**
+**Build/test commands:**
+```bash
+cmake --build build -j"$(nproc)" && ctest --test-dir build --output-on-failure
+source /home/victor/emsdk/emsdk_env.sh && (cd deps/openabe-c && ./build_wasm.sh) && OPENABE_DIR="$PWD/deps/openabe-c" ./build_wasm.sh
+npm --prefix bindings/wasm test && npm --prefix bindings/node test
+# recopy after rebuild: examples/video_platform_p2p/public/ + cookbook/site/dist/assets/wasm/ (gitignored, sha256-verify)
+```
 
-- [ ] **Task 1: crypto_config exports + `Node.create` crypto option.** wasm/node surfaces for `state_get_crypto_config`/`state_set_crypto_config`; `Node.create(config)` accepts a `crypto: { envelopeWrite, envelopeAccept, contentWrite, contentAccept, sigWrite, sigAccept }` object mapping to `crypto_config_t` (write enums + accept-mask bit flags); reload/persistence pin: config stays process-local (never serialized), post-reload a host-set config must be re-applied by the host. Tests: create with narrowed `sigAccept` masks → op verify refusals surface to JS exactly as the native seam emits (UNAUTHORIZED family).
+---
 
-- [ ] **Task 2: PQ key-envelope exports.** wasm/node exports for `crypto_key_envelope_create_ex`/`crypto_key_envelope_verify_ex` and the hybrid `decrypt_sk` path (v4 0x04 envelopes, enc_alg ECIES-P384 / HYBRID-MLKEM): full (scheme, format_version, enc_alg, expiry) parameterization instead of the legacy fix-shaped exports. Wire the envelope accept mask to `crypto_config_envelope_accepts`. Tests: v3 byte-compat round trips stay green; P-384 + hybrid round trips; classic-only mask refusal surfaces distinctly (ALG_DISABLED is the documented DECRYPT seam code).
+### Task 1: `crypto_config` exports + `Node.create`/machine-create crypto option
 
-- [ ] **Task 3: Content-container exports.** wasm/node `seal`/`open` over the dual-split sealed content container (`CRABS_CONTENT_ALG_DUAL_SPLIT_SEALED`) with ABE-only legacy compat; honor `crypto_config_content_accepts` on open. Tests: legacy ABE-only roundtrip byte-compat; dual-split roundtrip; ABE-only-mask open refusal.
+**C:** wasm-helpers export `crabs_wasm_get_crypto_config(state) -> bytes (packed crypto_config_t: envelope_write u8, envelope_accept_mask u32le, content_write u8, content_accept_mask u32le, sig_write_scheme u8, sig_accept_mask u32le)` and `crabs_wasm_set_crypto_config(state, packed bytes) -> rc` bound to `state_get_crypto_config`/`state_set_crypto_config`. Node: same via `State.getCryptoConfig()` / `State.setCryptoConfig(packed)` (Buffer/hex — follow the binding's existing blob conventions; check `crabs_node.cc` for the prevailing pattern).
 
-- [ ] **Task 4: Dispatch keygen/sign/verify exports.** Scheme-parameterized `crypto_dispatch_keygen`/`sign`/`verify`/`validate_public_key`/size-query exports for both bindings (hosts mint P-384 / ML-DSA-65 operator keys without hand-rolling), replacing any remaining fixed 32/33/64-byte assumptions in the binding layer (wasm op signing already routes through `crypto_dispatch_sign` — keep that shape).
+**JS API:** in BOTH bindings, machine create accepts an optional `crypto` option object and applies it via the setter AFTER creation: wasm `Node.create(id, { crypto: {...} })` (find the wasm create wrapper in bindings-core.js), node options object likewise — map JS fields `{ envelopeWrite, envelopeAcceptMask, contentWrite, contentAcceptMask, sigWrite: schemeName, sigAcceptMask }` where scheme names are the REGISTRY names (`"ecdsa-secp256k1" | "ecdsa-p384" | "mldsa65"`) and accept masks are `u32` numbers (document the bit positions in d.ts: sig accept bits = secp256k1:0, p384:1, mldsa65:2; envelope bits = v3:0, v4-secp:1, p384:2, hybrid:3).
 
-- [ ] **Task 5: Scheme-aware user surfaces.** wasm/node exports for `register_user_ex` (non-secp bootstrap-key users whose identity lives in the keyring) and the v1.3 keyring ops (register/suspend/activate/rotate) with scheme tags; user record accessors expose the scheme-tagged public key (v20 slot) and keyring entries.
+**Tests:** create machine → op verify refusal surfaces when `sigAcceptMask` clears the machine's scheme (UNAUTHORIZED, exactly the native seam's behavior); create with a write config then reload → config reads back default (process-local; document); setter/getter round trip.
 
-- [ ] **Task 6: node_identity accessors.** wasm/node accessors over the v20 identity block: `nodeScheme`, `nodePublicKey`, key-version, and the no-secret-after-reload boundary (reload never restores the identity secret — hosts re-inject via the new ex-surfaces; document the custody handoff).
+**Gates:** both suites green; native suite green. Commit `feat(bindings): crypto_config surfaces`.
 
-- [ ] **Task 7: Node KeyPair legacy retention + PQ additions.** Keep `KeyPair` byte-exact legacy 65-byte (33-byte compressed secp256k1 point + 32-byte scalar) for every existing caller; add PQ key material as NEW typed surfaces (scheme-tagged hex blobs with per-scheme lengths) rather than mutating KeyPair. Pin both decisions in `index.d.ts`.
+### Task 2: PQ key-envelope exports (`_ex` seams)
 
-- [ ] **Task 8: Artifact pipeline + suite runs.** For every preceding task: fork `build_wasm.sh` rebuild → root build with `OPENABE_DIR` pin → recopy `bindings/wasm/`, `examples/video_platform_p2p/public/`, `cookbook/site/dist/assets/wasm/` → rerun wasm + node suites; node binding native rebuild (`npm --prefix bindings/node run install`) when its C++ surface changes.
+**C exports (wasm + node):** `crypto_key_envelope_create_ex`, `crypto_key_envelope_verify_ex`, `crypto_key_envelope_decrypt_sk_ex`, `crypto_key_envelope_serialize_v4`, `crypto_key_envelope_deserialize_v4` exposed as scheme-parameterized helpers (params: scheme id, signing sk blob, recipient classical pk blob + optional kem pk blob, recipient_key_id 32B, user_id, attribute string, state_version, issued_at, expires_at). Return/parameter blobs are the binding's standard hex/Blob convention. The envelope accept-mask path: wire these through the machine's config where the C seam already does.
+**Tests:** v3 legacy envelope round trip byte-compat (existing suites already pin it); P-384 ECIES round trip; hybrid ML-KEM round trip (P-384 classical + ML-KEM-768 pk); classic-only mask → decrypt surfaces the C seam's error code verbatim; wrong-recipient UNAUTHORIZED.
+**Gates:** suites + native. Commit `feat(bindings): PQ key envelope seams`.
 
-- [ ] **Task 9 (wire family): scheme-tagged fixed-wire artifacts.** The Phase-2 fail-closed gates get versioned wires: attestations (33/64 fixed slots), dissolution tombstones, spawn/genesis signatures, v4 key-envelope + refresh minting, and CLI `key import` scheme tags. This family is a SEPARATE wire-version task set (accepted wire breaks, backward-readable versioning per the plan ground rules) — it unblocks PQ-identity machines from spawning/attesting. Keep it in its own tasks so bindings tasks 1-8 can land before the wire break.
+### Task 3: Content-container exports (dual-split seal/open)
 
-- [ ] **Task 10: interop KATs + property harness.** ML-KEM/ML-DSA interop KATs against the OpenSSL CLI and the dual-split property-harness extension (explicit spec §Phase-1 deferral to the bindings plan).
+**C exports:** `crypto_content_seal`/`crypto_content_open` with config + mk/user-key + seal pk blobs (wasm: `crabs_wasm_content_seal/open`; node: `Content.seal/open` wrappers). Machine-scoped conveniences where the existing ABE surface exposes master/user keys (read how bindings expose `crypto_abe_*` today — `OABE` wrappers in bindings-core.js — and follow).
+**Tests:** ABE-only legacy path byte-compat; dual-split round trip (policy + seal key); ABE-only content mask → open refusal (ALG_DISABLED); non-qualifying key refusal; missing seal secret refusal.
+**Gates + commit** `feat(bindings): dual-split content container seams`.
 
-**Out of scope (recorded):** lattice CP-ABE (openabe-c fork, own plan), per-machine lineage PQ keys (spec optional Phase 3+ idea), SLH-DSA, PQ Raft transport (host-trust-model seam).
+### Task 4: Dispatch keygen/sign/verify exports
+
+**C exports:** `crypto_dispatch_keygen/sign/verify`, the three size queries, and `crypto_dispatch_validate_public_key` as scheme-parameterized helpers taking a scheme id byte + variable blobs. Node gets a `SignatureScheme` namespace or functions on each scheme; keep it minimal (match Task 1's scheme-name mapping).
+**Tests:** round trip per scheme through the JS layer; size queries match C constants; validate_public_key accepts a real P-384 pk and refuses a mutated one.
+**Gates + commit** `feat(bindings): scheme-generic signature dispatch seams`.
+
+### Task 5: Scheme-aware user surfaces
+
+**C exports:** `attribute_machine_register_user_ex` (user + pk blob + scheme + attrs) and the v1.3 keyring ops with scheme tags (register/suspend/activate/rotate via `user_key_register` paths — read what the bindings already expose today and add `_ex` parity; v20 user slot accessor for the scheme-tagged public key).
+**Tests:** P-384 user registers via JS, signs an op through node/wasm op paths, Mode A verify succeeds cross-binding; ML-DSA user keyring registration; legacy secp registration unchanged (existing tests).
+**Gates + commit** `feat(bindings): scheme-aware user identity seams`.
+
+### Task 6: `node_identity` accessors + custody handoff
+
+**C exports:** machine-scope accessors `nodeScheme`, `nodePublicKey` (hex, variable len), node key version, and `setNodeKey(scheme, skHex, pkHex)` (wraps `state_set_node_key_ex`). Reload NEVER restores the secret — document + test the custody handoff (create PQ machine → export ops/snapshot → reload → `nodeScheme`/`nodePublicKey` readable, sign fails fail-closed → `setNodeKey` re-inject → signs again).
+**Gates + commit** `feat(bindings): v20 node identity surfaces`.
+
+### Task 7: KeyPair legacy retention + PQ key material types
+
+**Rule:** `KeyPair` (node) and the wasm KeyPair wrapper stay BYTE-EXACT legacy 65-byte for every existing caller; PQ key material is NEW typed surfaces (scheme-tagged `{ scheme, pkHex, skHex }` objects produced/consumed by Task 4's dispatch exports). Pin both decisions in `bindings/node/index.d.ts` + `bindings/wasm/index.d.ts` with version-doc references.
+**Tests:** existing KeyPair tests untouched-green; PQ mint via new surface; d.ts compiles (`tsc --noEmit` if the repo type-checks — check package.json scripts).
+**Gates + commit** `feat(bindings): PQ key material types (KeyPair frozen)`.
+
+### Task 8: Final artifact pipeline + suites + docs
+
+Full CLAUDE.md pipeline; recopy consumers; both suites; native suite; update `bindings/wasm/README.md` + `bindings/node/README` (if exists) + spec §deferrals (bindings parity landed; Phase 3b remains) + API map docs if the cookbook's api-map references binding seams (check docs/api-map or cookbook recipes for binding tables — update entries for new exports). Commit `docs+build: phase-3a bindings parity pipeline`.
+
+### Task 9: Interop KATs (spec §Phase-1 deferral — lands here)
+
+Generate ML-KEM-768 + ML-DSA-65 known-answer vectors via an INDEPENDENT OpenSSL EVP probe (separate `test/` tool compiled directly against the vendored libcrypto with NO pqc.c involvement; deterministic inputs — for ML-DSA use OpenSSL's deterministic signing context if available, else fixed-message cross-check between probe and `crypto_mldsa65_*`), asserting our primitives agree byte-for-byte on: keypair raw sizes/shape, encapsulate ct+ss, decapsulate ss, sign sig bytes, verify. Store as a gtest that runs the probe inline (test links vendored libcrypto directly + crabs). Commit `test: PQ interop KATs vs independent OpenSSL EVP probe`.
+
+### §Phase 3b — wire-break family (SEPARATE EXECUTION, not this plan's task list)
+
+Scheme-tagged versions of: attestations (33/64 fixed slots), dissolution tombstones, spawn/genesis signatures, v4 key-envelope + refresh minting from PQ identities, CLI `key import` scheme tags. Blocked on this plan's completion; each is a versioned-wire task with vN-readable semantics per the phase-2 conventions (`docs/superpowers/plans/2026-12-03-pq-identity-migration.md` execution notes are the template).
+
+---
+
+### Self-review checklist (fill at execution end)
+
+- [ ] Spec §deferrals updated (bindings parity landed / 3b remains)
+- [ ] d.ts files complete for every new export (wasm + node)
+- [ ] All suites green on fresh artifacts (native + wasm + node)
+- [ ] De-wonk loop run over the phase diff
+- [ ] Plan checkboxes + execution notes
