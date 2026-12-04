@@ -69,7 +69,10 @@ typedef enum {
 // Key id assigned to the bootstrap key that attribute_machine_register_user_ex
 // installs in a fresh user's keyring. Key ids are unique WITHIN a user's
 // keyring (user_key_find walks only that user's list) and ex-registration only
-// runs on an empty keyring, so this id can never collide on the live path.
+// runs on an empty keyring, so installation always succeeds there. A later
+// user_key_register("bootstrap") on the same user is still possible and
+// collides as a CRABS_ERR_DUPLICATE_OPERATION refusal — the id reserved for
+// the bootstrap key, not an unreachable state.
 #define CRABS_USER_BOOTSTRAP_KEY_ID "bootstrap"
 
 typedef struct user_key_t {
@@ -151,7 +154,13 @@ crabs_error_e attribute_machine_register_user(attribute_machine_t* am, const cha
 // mismatch. The key is stored in the user's keyring as their bootstrap default
 // key (CRABS_USER_BOOTSTRAP_KEY_ID, made default per user_key_register's
 // first-key rule). For ECDSA_SECP256K1 the legacy user_t.public_key[33] slot
-// is ALSO filled (byte-compatible with register_user); for every other scheme
+// is ALSO filled with the same identity bytes register_user would install —
+// but the two paths are NOT interchangeable for operation signing: an
+// ex-registered user always carries the bootstrap keyring key, and the legacy
+// op path (R7-04, crypto.c _verify_user_signature) refuses legacy-scheme ops
+// once the keyring is non-empty, so such a user must sign via key_id+scheme
+// where a register_user user can still use the fixed-slot legacy path. This
+// divergence is intentional and fail-closed. For every other scheme
 // the legacy slot stays zero-filled — the non-secp identity lives only in the
 // keyring, which the v1.3 verify path (crypto_verify_operation_auth_v2,
 // key_id + scheme) resolves. Consequence (fail closed): a non-secp user has no

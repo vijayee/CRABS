@@ -2584,6 +2584,126 @@ TEST(TestSerialization, RegistryWriteRefusesInvalidCurvePublicKey) {
   free(writer);
 }
 
+// The v20 keyring write path validates every entry's public key through the
+// dispatch gate BEFORE emitting it — the v19→v20 re-save discipline. A v19
+// snapshot may hold a keyring scheme the v20 reader refuses (SCHNORR_SECP256K1
+// is unregistered in the crypto dispatch table and was previously accepted by
+// the secp-shaped v19 load validation); re-saving such a keyring must not
+// produce a v20 blob the machine's own reader then refuses to load, so the
+// writer aborts the whole serialize. The refusal is scheme-driven, not
+// key-driven: the identical 33-byte secp point writes and round-trips under
+// ECDSA_SECP256K1, and a registered non-secp scheme (ECDSA_P384) survives
+// alongside it in the positive control.
+TEST(TestSerialization, RegistryWriteRefusesUnregisteredSchemeKeyringKey) {
+  uint8_t schnorr_shaped_pk[33];
+  {
+    // A REAL secp256k1 curve point — the writer's refusal must come from the
+    // unregistered scheme id, not from malformed key material.
+    ecdsa_keypair_t* kp = crypto_ecdsa_generate();
+    ASSERT_NE(kp, nullptr);
+    memcpy(schnorr_shaped_pk, kp->public_key, 33);
+    crypto_ecdsa_keypair_destroy(kp);
+  }
+  uint8_t p384_pk[CRABS_P384_PK_SIZE];
+  uint8_t p384_sk[CRABS_P384_SK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_pk, p384_sk), CRABS_SUCCESS);
+  OPENSSL_cleanse(p384_sk, sizeof(p384_sk));
+
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  state->attr_machine = (attribute_machine_t*)get_clear_memory(sizeof(attribute_machine_t));
+  state->attr_machine->base_state = *state;
+
+  user_t* holder = (user_t*)get_clear_memory(sizeof(user_t));
+  strncpy(holder->user_id, "resaver", CRABS_MAX_USER_ID - 1);
+  holder->status = USER_ACTIVE;
+  // One keyring entry: secp-shaped bytes under the UNREGISTERED Schnorr id.
+  user_key_t* schnorr_key = (user_key_t*)get_clear_memory(sizeof(user_key_t));
+  strncpy(schnorr_key->key_id, "schnorr", CRABS_MAX_KEY_ID - 1);
+  schnorr_key->scheme = SCHNORR_SECP256K1;
+  schnorr_key->public_key_len = 33;
+  memcpy(schnorr_key->public_key, schnorr_shaped_pk, 33);
+  schnorr_key->status = KEY_ACTIVE;
+  holder->keys = schnorr_key;
+  holder->key_count = 1;
+  state->attr_machine->users = holder;
+  state->attr_machine->user_count = 1;
+
+  EXPECT_EQ(crabs_serialize_state(state), nullptr);
+
+  // Detach and tear down the refusal fixture.
+  state->attr_machine->users = NULL;
+  state->attr_machine->base_state.attr_machine = NULL;
+  state->attr_machine->base_state.abe_mk = NULL;
+  free(state->attr_machine);
+  state->attr_machine = NULL;
+  state_destroy(state);
+  user_key_destroy_all(holder);
+  free(holder);
+
+  // Positive control: a keyring holding a P-384 entry and a secp entry (the
+  // Schnorr-id bytes now declared under their real scheme) writes and
+  // round-trips with both entries intact.
+  state_t* control = state_create();
+  ASSERT_NE(control, nullptr);
+  control->attr_machine = (attribute_machine_t*)get_clear_memory(sizeof(attribute_machine_t));
+  control->attr_machine->base_state = *control;
+
+  user_t* control_user = (user_t*)get_clear_memory(sizeof(user_t));
+  strncpy(control_user->user_id, "controluser", CRABS_MAX_USER_ID - 1);
+  control_user->status = USER_ACTIVE;
+  user_key_t* secp_key = (user_key_t*)get_clear_memory(sizeof(user_key_t));
+  strncpy(secp_key->key_id, "secp", CRABS_MAX_KEY_ID - 1);
+  secp_key->scheme = ECDSA_SECP256K1;
+  secp_key->public_key_len = 33;
+  memcpy(secp_key->public_key, schnorr_shaped_pk, 33);
+  secp_key->status = KEY_ACTIVE;
+  user_key_t* modern_key = (user_key_t*)get_clear_memory(sizeof(user_key_t));
+  strncpy(modern_key->key_id, "p384", CRABS_MAX_KEY_ID - 1);
+  modern_key->scheme = ECDSA_P384;
+  modern_key->public_key_len = (uint32_t)CRABS_P384_PK_SIZE;
+  memcpy(modern_key->public_key, p384_pk, CRABS_P384_PK_SIZE);
+  modern_key->status = KEY_ACTIVE;
+  secp_key->next = modern_key;
+  control_user->keys = secp_key;
+  control_user->key_count = 2;
+  strncpy(control_user->default_key_id, "p384", CRABS_MAX_KEY_ID - 1);
+  control->attr_machine->users = control_user;
+  control->attr_machine->user_count = 1;
+
+  serialized_buffer_t* control_buf = crabs_serialize_state(control);
+  ASSERT_NE(control_buf, nullptr);
+
+  control->attr_machine->users = NULL;
+  control->attr_machine->base_state.attr_machine = NULL;
+  control->attr_machine->base_state.abe_mk = NULL;
+  free(control->attr_machine);
+  control->attr_machine = NULL;
+  state_destroy(control);
+  user_key_destroy_all(control_user);
+  free(control_user);
+
+  state_t* restored = crabs_deserialize_state(control_buf->data, control_buf->len);
+  serialized_buffer_destroy(control_buf);
+  ASSERT_NE(restored, nullptr);
+  ASSERT_NE(restored->attr_machine, nullptr);
+  user_t* restored_user = attribute_machine_find_user(restored->attr_machine,
+                                                      "controluser");
+  ASSERT_NE(restored_user, nullptr);
+  ASSERT_EQ(restored_user->key_count, 2);
+  EXPECT_STREQ(restored_user->keys->key_id, "secp");
+  EXPECT_EQ(restored_user->keys->scheme, ECDSA_SECP256K1);
+  EXPECT_EQ(memcmp(restored_user->keys->public_key, schnorr_shaped_pk, 33), 0);
+  user_key_t* restored_modern = restored_user->keys->next;
+  ASSERT_NE(restored_modern, nullptr);
+  EXPECT_STREQ(restored_modern->key_id, "p384");
+  EXPECT_EQ(restored_modern->scheme, ECDSA_P384);
+  EXPECT_EQ(restored_modern->public_key_len, (uint32_t)CRABS_P384_PK_SIZE);
+  EXPECT_EQ(memcmp(restored_modern->public_key, p384_pk, CRABS_P384_PK_SIZE), 0);
+
+  state_destroy(restored);
+}
+
 // Duplicate user_ids must be refused at load too: register_user rejects them
 // on the live path, and a crafted two-record snapshot would otherwise shadow
 // Mode B trial order / alias one user through two registry entries.

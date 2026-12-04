@@ -1294,6 +1294,27 @@ TEST_F(TestAttributeMachine, RegisterUserExPerSchemeRefusals) {
                                                SCHEME_UNSPECIFIED,
                                                secp_pk, sizeof(secp_pk), NULL),
             CRABS_ERR_INVALID_PARAM);
+  // SCHNORR_SECP256K1 is pinned refused even though its key shape matches the
+  // frozen 33-byte secp wire form: it is unregistered in the crypto dispatch
+  // table, so it has no dispatch validator. (It was previously accepted by the
+  // secp-shaped keyring validation — now intentionally refused until a real
+  // Schnorr dispatch validator exists; a wire blob carrying it must fail
+  // closed rather than install unverified signing material.) The refusal is
+  // scheme-driven: the identical bytes register as ECDSA_SECP256K1.
+  EXPECT_EQ(attribute_machine_register_user_ex(am, "schnorr", SCHNORR_SECP256K1,
+                                               secp_pk, sizeof(secp_pk), NULL),
+            CRABS_ERR_INVALID_PARAM);
+  EXPECT_EQ(attribute_machine_find_user(am, "schnorr"), nullptr);
+  ASSERT_EQ(attribute_machine_register_user_ex(am, "samebytessecp",
+                                               ECDSA_SECP256K1,
+                                               secp_pk, sizeof(secp_pk), NULL),
+            CRABS_SUCCESS);
+  // Same pin on the keyring surface: user_key_register refuses the scheme too.
+  user_t* samebytes = attribute_machine_find_user(am, "samebytessecp");
+  ASSERT_NE(samebytes, nullptr);
+  EXPECT_EQ(user_key_register(samebytes, "schnorr", SCHNORR_SECP256K1,
+                              secp_pk, sizeof(secp_pk), "schnorr"),
+            CRABS_ERR_INVALID_PARAM);
 
   // Nothing above may have registered a user.
   EXPECT_EQ(attribute_machine_find_user(am, "wronglen"), nullptr);

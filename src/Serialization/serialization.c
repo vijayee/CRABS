@@ -2124,6 +2124,9 @@ static void _serialize_dedup_spec(write_buf_t* buf, const dedup_spec_t* spec) {
 // writes the "absent" marker SCHEME_UNSPECIFIED(1) + len 0(4le). Fail loud:
 // a non-zero slot that is not a crypto-valid secp256k1 key would emit a blob
 // the v20 reader refuses, so the writer aborts the whole serialize instead.
+// The keyring entries get the same gate: each entry's public key is validated
+// before emission so a v19→v20 re-save cannot produce a snapshot its own
+// reader refuses (see the write loop below).
 // Returns false and leaves the buffer mid-write when the user cannot be
 // encoded; the caller must discard the buffer entirely.
 static bool _serialize_user(write_buf_t* buf, const user_t* user) {
@@ -2170,6 +2173,18 @@ static bool _serialize_user(write_buf_t* buf, const user_t* user) {
     wire_key_count++;
   _write_uint32_le(buf, wire_key_count);
   for (const user_key_t* key = user->keys; key != NULL; key = key->next) {
+    // v19→v20 re-save gate: a v19 keyring may hold a scheme the v20 reader
+    // refuses (e.g. SCHNORR_SECP256K1 — unregistered in the dispatch table,
+    // previously accepted by the secp-shaped v19 load validation). Emitting
+    // such an entry would produce a v20 snapshot the machine's own reader
+    // refuses to load, so every entry's public key is validated before a
+    // byte is written and the whole serialize aborts on refusal — the same
+    // fail-loud shape as the legacy slot above: a v19→v20 re-save must never
+    // produce self-unloadable state.
+    if (!crypto_dispatch_validate_public_key(key->scheme, key->public_key,
+                                             key->public_key_len)) {
+      return false;
+    }
     _write_string16(buf, key->key_id);
     _write_uint8(buf, (uint8_t)key->scheme);
     _write_uint32_le(buf, key->public_key_len);
