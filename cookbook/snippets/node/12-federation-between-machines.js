@@ -124,20 +124,27 @@ assert(machineA.lineageResidentChild(childId) === null,
 assert(machineA.lineageChildren()[0].status === 'dissolved',
   'manifest status after dissolve');
 
-// The tombstone: u8 tag LINEAGE_DISSOLVED + string16 child_id + u64le
-// parent_key_version (a fresh parent stamps its spawn generation, 1) + the
-// 64-byte parent ECDSA, no length prefix.
+// The tombstone: tagged form — u8 body version 0x10 + u8 tag
+// LINEAGE_DISSOLVED + string16 child_id + u64le parent_key_version (a fresh
+// parent stamps its spawn generation, 1) + the scheme-tagged signature
+// region sig_scheme(1) + sig_len(4le) + bytes (a secp parent stamps
+// ECDSA_SECP256K1 with the 64-byte slot), no length prefix.
 const tombstone = machineA.lineageTombstone(childId);
-const expectedLength = 3 + childId.length + 8 + CRABS_SIG_SIZE;
+const tombstoneBodyLen = 4 + childId.length + 8;
+const expectedLength = tombstoneBodyLen + 5 + CRABS_SIG_SIZE;
 assert(tombstone.length === expectedLength,
   `tombstone length ${tombstone.length} != ${expectedLength}`);
-assert(tombstone[0] === LINEAGE_DISSOLVED_TAG, 'tombstone tag mismatch');
-const tombstoneIdLength = tombstone.readUInt16LE(1);
+assert(tombstone[0] === 0x10, 'tombstone body version mismatch (0x10)');
+assert(tombstone[1] === LINEAGE_DISSOLVED_TAG, 'tombstone tag mismatch');
+const tombstoneIdLength = tombstone.readUInt16LE(2);
 assert(tombstoneIdLength === childId.length, 'tombstone id length');
-assert(tombstone.subarray(3, 3 + tombstoneIdLength).toString('utf8')
+assert(tombstone.subarray(4, 4 + tombstoneIdLength).toString('utf8')
          === childId, 'tombstone id mismatch');
-assert(tombstone.readBigUInt64LE(3 + tombstoneIdLength) === 1n,
+assert(tombstone.readBigUInt64LE(4 + tombstoneIdLength) === 1n,
   'fresh parent must stamp the spawn generation (key version 1)');
+assert(tombstone[tombstoneBodyLen] === 0x01, 'tombstone sig scheme (secp)');
+assert(tombstone.readUInt32LE(tombstoneBodyLen + 1) === CRABS_SIG_SIZE,
+  'tombstone sig length mismatch');
 
 // ---- The delivery: the child consumes the tombstone ----------------------
 // The B-side contract of dissolution: a machine that receives the signed

@@ -2860,9 +2860,17 @@ TEST(TestLineage, DissolveAfterRevokeIsLegal) {
 
   // With the manifest entry now DISSOLVED, the tombstone honesty gate
   // accepts the mint (a revoked child's tombstone used to be unreachable).
-  uint8_t tombstone[CRABS_SIG_SIZE];
-  EXPECT_EQ(lineage_sign_dissolution(parent, "child-red", tombstone),
+  // The secp harness parent signs through its node identity — the
+  // scheme-tagged out surface names the scheme and registry-exact length.
+  uint8_t tombstone[CRABS_MAX_SIG_SIZE];
+  signature_scheme_e tombstone_scheme = SCHEME_UNSPECIFIED;
+  uint32_t tombstone_len = 0;
+  EXPECT_EQ(lineage_sign_dissolution(parent, "child-red", &tombstone_scheme,
+                                     tombstone, sizeof(tombstone),
+                                     &tombstone_len),
             CRABS_SUCCESS);
+  EXPECT_EQ(tombstone_scheme, ECDSA_SECP256K1);
+  EXPECT_EQ(tombstone_len, (uint32_t)CRABS_SIG_SIZE);
 
   // Idempotency gate preserved: an already-DISSOLVED entry still refuses.
   operation_t* again = make_signed_lineage_op(
@@ -2991,19 +2999,27 @@ TEST(TestLineage, DissolutionTombstoneSignsOnlyAfterDissolve) {
 
   // A child that is not dissolved cannot be signed away — the tombstone
   // would be a lie.
-  uint8_t tombstone[CRABS_SIG_SIZE];
-  EXPECT_EQ(lineage_sign_dissolution(parent, "child-red", tombstone),
+  uint8_t tombstone[CRABS_MAX_SIG_SIZE];
+  signature_scheme_e tombstone_scheme = SCHEME_UNSPECIFIED;
+  uint32_t tombstone_len = 0;
+  EXPECT_EQ(lineage_sign_dissolution(parent, "child-red", &tombstone_scheme,
+                                     tombstone, sizeof(tombstone),
+                                     &tombstone_len),
             CRABS_ERR_UNAUTHORIZED);
-  EXPECT_EQ(lineage_sign_dissolution(parent, "child-ghost", tombstone),
+  EXPECT_EQ(lineage_sign_dissolution(parent, "child-ghost", &tombstone_scheme,
+                                     tombstone, sizeof(tombstone),
+                                     &tombstone_len),
             CRABS_ERR_RESOURCE_NOT_FOUND);
-  EXPECT_EQ(lineage_sign_dissolution(parent, "a<b", tombstone),
+  EXPECT_EQ(lineage_sign_dissolution(parent, "a<b", &tombstone_scheme,
+                                     tombstone, sizeof(tombstone),
+                                     &tombstone_len),
             CRABS_ERR_INVALID_PARAM);
 
   // Dissolve directly through the handler (it runs post-authorization, so
   // an unsigned op shell is enough for a direct call), then the tombstone
   // signs and verifies against the parent's node public key over the
-  // canonical tombstone bytes `u8 tag + string16 child_id + u64le
-  // parent_key_version`.
+  // canonical tagged tombstone bytes `u8 body_version + u8 tag + string16
+  // child_id + u64le parent_key_version`.
   operation_t* dissolve_op = operation_create(CRABS_LINEAGE_OP_DISSOLVE);
   ASSERT_NE(dissolve_op, nullptr);
   EXPECT_EQ(lineage_op_dissolve(parent, dissolve_op),
@@ -3016,17 +3032,22 @@ TEST(TestLineage, DissolutionTombstoneSignsOnlyAfterDissolve) {
   dissolve_op->payload = NULL;
   operation_destroy(dissolve_op);
 
-  EXPECT_EQ(lineage_sign_dissolution(parent, "child-red", tombstone),
+  EXPECT_EQ(lineage_sign_dissolution(parent, "child-red", &tombstone_scheme,
+                                     tombstone, sizeof(tombstone),
+                                     &tombstone_len),
             CRABS_SUCCESS);
-  uint8_t canonical_tombstone[1 + 2 + 9 + 8];
-  canonical_tombstone[0] = (uint8_t)LINEAGE_DISSOLVED;
-  canonical_tombstone[1] = 9;
-  canonical_tombstone[2] = 0;
-  memcpy(canonical_tombstone + 3, "child-red", 9);
+  EXPECT_EQ(tombstone_scheme, ECDSA_SECP256K1);
+  EXPECT_EQ(tombstone_len, (uint32_t)CRABS_SIG_SIZE);
+  uint8_t canonical_tombstone[1 + 1 + 2 + 9 + 8];
+  canonical_tombstone[0] = (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION;
+  canonical_tombstone[1] = (uint8_t)LINEAGE_DISSOLVED;
+  canonical_tombstone[2] = 9;
+  canonical_tombstone[3] = 0;
+  memcpy(canonical_tombstone + 4, "child-red", 9);
   // Stamp = the minting parent's normalized key version (fresh parent → the
   // spawn generation), written u64le.
-  canonical_tombstone[12] = (uint8_t)CRABS_LINEAGE_KEY_VERSION_START;
-  memset(canonical_tombstone + 13, 0, 7);
+  canonical_tombstone[13] = (uint8_t)CRABS_LINEAGE_KEY_VERSION_START;
+  memset(canonical_tombstone + 14, 0, 7);
   EXPECT_TRUE(crypto_ecdsa_verify(harness.parent_key->public_key,
                                   canonical_tombstone,
                                   sizeof(canonical_tombstone), tombstone));
@@ -3122,33 +3143,50 @@ TEST(TestLineage, TombstoneDeliveryOpSetsAndPersistsDissolveState) {
   child->base_state.lineage_parent_dissolved = false;
 
   // Tombstone wire: the shared writer produces the exact bytes
-  // `lineage_sign_dissolution` signs over — canonical body + signature.
+  // `lineage_sign_dissolution` signs over — canonical tagged body +
+  // scheme-tagged signature region.
   uint8_t tombstone[CRABS_DISSOLUTION_WIRE_MAX];
   size_t tombstone_len = 0;
   ASSERT_EQ(lineage_dissolution_serialize(parent, "child-delegated", tombstone,
                                           sizeof(tombstone), &tombstone_len),
             CRABS_SUCCESS);
+  const size_t tombstone_id_len = strlen("child-delegated");
   ASSERT_EQ(tombstone_len,
-            (size_t)(3 + strlen("child-delegated") + 8 + CRABS_SIG_SIZE));
-  // Wire layout: u8 tag + u16le string length + child_id + u64le
-  // parent_key_version + 64B signature.
-  EXPECT_EQ(tombstone[0], (uint8_t)LINEAGE_DISSOLVED);
-  EXPECT_EQ(tombstone[1], (uint8_t)strlen("child-delegated"));
-  EXPECT_EQ(tombstone[2], 0x00);
-  EXPECT_EQ(memcmp(tombstone + 3, "child-delegated",
-                   strlen("child-delegated")), 0);
-  // The stamp (u64le at 3 + strlen(child_id)) is the fresh parent's
+            (size_t)(4 + tombstone_id_len + 8 + CRABS_DISSOLUTION_SIG_TAG_BYTES +
+                     CRABS_SIG_SIZE));
+  // Wire layout: u8 body_version (0x10) + u8 tag + u16le string length +
+  // child_id + u64le parent_key_version + sig_scheme(1) + sig_len(4le) +
+  // 64B signature.
+  EXPECT_EQ(tombstone[0], (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION);
+  EXPECT_EQ(tombstone[1], (uint8_t)LINEAGE_DISSOLVED);
+  EXPECT_EQ(tombstone[2], (uint8_t)tombstone_id_len);
+  EXPECT_EQ(tombstone[3], 0x00);
+  EXPECT_EQ(memcmp(tombstone + 4, "child-delegated", tombstone_id_len), 0);
+  // The stamp (u64le at 4 + strlen(child_id)) is the fresh parent's
   // normalized version — the spawn generation.
   uint64_t stamped_version = 0;
   for (int byte_index = 0; byte_index < 8; byte_index++) {
-    stamped_version |= ((uint64_t)tombstone[3 + strlen("child-delegated") +
+    stamped_version |= ((uint64_t)tombstone[4 + tombstone_id_len +
                                             byte_index])
                        << (byte_index * 8);
   }
   EXPECT_EQ(stamped_version, (uint64_t)CRABS_LINEAGE_KEY_VERSION_START);
+  // The scheme tag names the secp256k1 identity with the registry-exact
+  // 64-byte signature length, and the signature verifies over the whole
+  // tagged body prefix.
+  const size_t tombstone_body_len = 4 + tombstone_id_len + 8;
+  EXPECT_EQ(tombstone[tombstone_body_len], (uint8_t)ECDSA_SECP256K1);
+  uint32_t tombstone_sig_len = 0;
+  for (int byte_index = 0; byte_index < 4; byte_index++) {
+    tombstone_sig_len |= ((uint32_t)tombstone[tombstone_body_len + 1 +
+                                              byte_index])
+                         << (byte_index * 8);
+  }
+  EXPECT_EQ(tombstone_sig_len, (uint32_t)CRABS_SIG_SIZE);
   EXPECT_TRUE(crypto_ecdsa_verify(harness.parent_key->public_key, tombstone,
-                                  tombstone_len - CRABS_SIG_SIZE,
-                                  tombstone + tombstone_len - CRABS_SIG_SIZE));
+                                  tombstone_body_len,
+                                  tombstone + tombstone_body_len +
+                                      CRABS_DISSOLUTION_SIG_TAG_BYTES));
 
   // Capture the delivered change event.
   static crabs_change_event_t captured_events[4];
@@ -3343,6 +3381,499 @@ TEST(TestLineage, TombstoneDeliveryRefusesForgedMisaddressedAndUnbound) {
   attribute_machine_destroy(other);
   machine_blueprint_destroy(receiver_blueprint);
   machine_blueprint_destroy(other_blueprint);
+  spawn_parent_destroy(&harness);
+}
+
+// ============================================================
+// Tombstone body version 0x10: scheme-tagged tombstones (phase-3b wire break)
+// ============================================================
+
+// Fixture surgery for the PQ writers: a sealed PQ parent cannot yet SPAWN
+// (the genesis signature slot is the next wire task), so the dissolved
+// manifest entry the tombstone honesty gate resolves is appended by hand —
+// mode/status are the only fields that gate touches.
+static void add_dissolved_manifest_entry(state_t* parent,
+                                         const char* child_id) {
+  child_manifest_entry_t* grown = (child_manifest_entry_t*)realloc(
+      parent->children,
+      ((size_t)parent->child_count + 1) * sizeof(child_manifest_entry_t));
+  ASSERT_NE(grown, nullptr);
+  parent->children = grown;
+  child_manifest_entry_t* entry = &parent->children[parent->child_count];
+  memset(entry, 0, sizeof(*entry));
+  strncpy(entry->child_id, child_id, CRABS_MAX_USER_ID - 1);
+  entry->mode = LINEAGE_DELEGATED_COPY;
+  entry->status = LINEAGE_DISSOLVED;
+  parent->child_count += 1;
+}
+
+// Read a u32le little-endian field at `offset` (test-side byte walk).
+static uint32_t tombstone_u32le_read(const uint8_t* buf, size_t offset) {
+  uint32_t value = 0;
+  for (int byte_index = 0; byte_index < 4; byte_index++) {
+    value |= ((uint32_t)buf[offset + (size_t)byte_index]) << (byte_index * 8);
+  }
+  return value;
+}
+
+// Full tagged-tombstone lifecycle for one scheme: a machine with that node
+// identity mints a tombstone over a dissolved manifest entry, the tagged
+// wire layout pins byte-for-byte, a hand-bound chain-tip child accepts the
+// delivery (tamper refuses, every chopped sig byte refuses, cross-scheme
+// tips refuse, unregistered scheme tags refuse), and the wire image
+// round-trips unchanged through a second receiver.
+static void run_tagged_tombstone_wire_e2e(signature_scheme_e scheme,
+                                          const char* scheme_label) {
+  // PQ parent with a hand-sealed dissolved manifest entry. P-384/ML-DSA-65
+  // signatures exceed the old secp slot, so the wire buffer is the tagged
+  // cap.
+  state_t* parent = state_create();
+  ASSERT_NE(parent, nullptr);
+  uint8_t private_key[CRABS_MAX_SECRET_KEY];
+  uint8_t public_key[CRABS_MAX_PUBLIC_KEY];
+  uint32_t private_key_len = 0;
+  uint32_t public_key_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(scheme, public_key, sizeof(public_key),
+                                   &public_key_len, private_key,
+                                   sizeof(private_key), &private_key_len),
+            CRABS_SUCCESS) << scheme_label;
+  ASSERT_EQ(state_set_node_key_ex(parent, scheme, private_key, private_key_len,
+                                  public_key, public_key_len),
+            CRABS_SUCCESS) << scheme_label;
+  add_dissolved_manifest_entry(parent, "child-pq");
+
+  // Mint + serialize through the node identity.
+  uint8_t tombstone_signature[CRABS_MAX_SIG_SIZE];
+  signature_scheme_e tombstone_scheme = SCHEME_UNSPECIFIED;
+  uint32_t tombstone_signature_len = 0;
+  ASSERT_EQ(lineage_sign_dissolution(parent, "child-pq", &tombstone_scheme,
+                                     tombstone_signature,
+                                     sizeof(tombstone_signature),
+                                     &tombstone_signature_len),
+            CRABS_SUCCESS) << scheme_label;
+  EXPECT_EQ(tombstone_scheme, scheme) << scheme_label;
+  EXPECT_EQ(tombstone_signature_len,
+            (uint32_t)crypto_dispatch_signature_size(scheme)) << scheme_label;
+
+  uint8_t wire[CRABS_DISSOLUTION_WIRE_MAX];
+  size_t wire_len = 0;
+  ASSERT_EQ(lineage_dissolution_serialize(parent, "child-pq", wire,
+                                          sizeof(wire), &wire_len),
+            CRABS_SUCCESS) << scheme_label;
+  const char* child_id = "child-pq";
+  const size_t child_id_len = strlen(child_id);
+  const size_t body_len = 4 + child_id_len + 8;
+  // Tagged layout pins: version byte, status tag, string16 (len EXCLUDES
+  // the NUL), stamp, scheme tag, registry-exact sig length, total length.
+  EXPECT_EQ(wire[0], (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION) << scheme_label;
+  EXPECT_EQ(wire[1], (uint8_t)LINEAGE_DISSOLVED) << scheme_label;
+  EXPECT_EQ(wire[2], (uint8_t)child_id_len) << scheme_label;
+  EXPECT_EQ(wire[3], 0x00) << scheme_label;
+  EXPECT_EQ(memcmp(wire + 4, child_id, child_id_len), 0) << scheme_label;
+  uint64_t stamped_version = 0;
+  for (int byte_index = 0; byte_index < 8; byte_index++) {
+    stamped_version |= ((uint64_t)wire[4 + child_id_len + (size_t)byte_index])
+                       << (byte_index * 8);
+  }
+  EXPECT_EQ(stamped_version, (uint64_t)CRABS_LINEAGE_KEY_VERSION_START)
+      << scheme_label;
+  EXPECT_EQ(wire[body_len], (uint8_t)scheme) << scheme_label;
+  uint32_t wire_sig_len = tombstone_u32le_read(wire, body_len + 1);
+  EXPECT_EQ(wire_sig_len, (uint32_t)crypto_dispatch_signature_size(scheme))
+      << scheme_label;
+  EXPECT_EQ(wire_len, body_len + CRABS_DISSOLUTION_SIG_TAG_BYTES + wire_sig_len)
+      << scheme_label;
+  // The minted signature and the serialized signature are independent signs
+  // of the same body — both must verify under the identity.
+  EXPECT_EQ(crypto_dispatch_verify(scheme, public_key, public_key_len, wire,
+                                   body_len, wire + body_len + 5,
+                                   wire_sig_len),
+            CRABS_SUCCESS) << scheme_label;
+  EXPECT_EQ(crypto_dispatch_verify(scheme, public_key, public_key_len, wire,
+                                   body_len, tombstone_signature,
+                                   tombstone_signature_len),
+            CRABS_SUCCESS) << scheme_label;
+
+  // Chain-tip child receiver: the hand-bound tip mirrors the tagged pin the
+  // PQ parent's spawn would produce and accepts the delivery; per chop/refusal
+  // runs a dedicated receiver keeps the accept path independent.
+  state_t* receiver = state_create();
+  ASSERT_NE(receiver, nullptr);
+  bind_child_to_tagged_tip(receiver, scheme, public_key, public_key_len,
+                           "parent-pq", "child-pq");
+
+  // Tamper refuses (flip one sig byte), restore delivers.
+  wire[wire_len - 1] ^= 0x01;
+  operation_t* tampered = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire, wire_len);
+  ASSERT_NE(tampered, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(receiver, tampered),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR) << scheme_label;
+  release_handler_shell_op(tampered);
+  EXPECT_FALSE(receiver->lineage_parent_dissolved);
+  wire[wire_len - 1] ^= 0x01;
+
+  operation_t* delivery =
+      make_handler_shell_op(CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire,
+                            wire_len);
+  ASSERT_NE(delivery, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(receiver, delivery), CRABS_SUCCESS)
+      << scheme_label;
+  release_handler_shell_op(delivery);
+  EXPECT_TRUE(receiver->lineage_parent_dissolved) << scheme_label;
+  // Idempotency preserved on the tagged family too.
+  operation_t* redelivery =
+      make_handler_shell_op(CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire,
+                            wire_len);
+  ASSERT_NE(redelivery, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(receiver, redelivery),
+            CRABS_ERR_ALREADY_PERFORMED) << scheme_label;
+  release_handler_shell_op(redelivery);
+
+  // Round trip: a fresh receiver accepting the SAME transport bytes re-proves
+  // the wire (create → serialize → receive round trip on untouched bytes).
+  state_t* second_receiver = state_create();
+  ASSERT_NE(second_receiver, nullptr);
+  bind_child_to_tagged_tip(second_receiver, scheme, public_key, public_key_len,
+                           "parent-pq", "child-pq");
+  operation_t* round_trip =
+      make_handler_shell_op(CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire,
+                            wire_len);
+  ASSERT_NE(round_trip, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(second_receiver, round_trip),
+            CRABS_SUCCESS) << scheme_label;
+  release_handler_shell_op(round_trip);
+  EXPECT_TRUE(second_receiver->lineage_parent_dissolved);
+
+  // Misaddressed tombstone: honestly signed, names a different machine.
+  state_t* other_child = state_create();
+  ASSERT_NE(other_child, nullptr);
+  bind_child_to_tagged_tip(other_child, scheme, public_key, public_key_len,
+                           "parent-pq", "child-other");
+  operation_t* misaddressed =
+      make_handler_shell_op(CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire,
+                            wire_len);
+  ASSERT_NE(misaddressed, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(other_child, misaddressed),
+            CRABS_ERR_INVALID_PARAM) << scheme_label;
+  release_handler_shell_op(misaddressed);
+
+  // Truncation sweep: every chopped byte from the tagged signature region
+  // (scheme tag + length + sig bytes downward) fails closed.
+  state_t* chop_receiver = state_create();
+  ASSERT_NE(chop_receiver, nullptr);
+  bind_child_to_tagged_tip(chop_receiver, scheme, public_key, public_key_len,
+                           "parent-pq", "child-pq");
+  for (size_t chop = 1; chop <= wire_sig_len + CRABS_DISSOLUTION_SIG_TAG_BYTES;
+       chop++) {
+    operation_t* chopped =
+        make_handler_shell_op(CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire,
+                              wire_len - chop);
+    ASSERT_NE(chopped, nullptr);
+    EXPECT_EQ(lineage_op_receive_dissolution(chop_receiver, chopped),
+              CRABS_ERR_INVALID_PARAM)
+        << scheme_label << " chop=" << chop;
+    release_handler_shell_op(chopped);
+  }
+  EXPECT_FALSE(chop_receiver->lineage_parent_dissolved);
+
+  // Cross-scheme tip refuses: the same tagged tombstone against a secp256k1
+  // chain tip fails closed (scheme match is EXPLICIT).
+  state_t* secp_receiver = state_create();
+  ASSERT_NE(secp_receiver, nullptr);
+  ecdsa_keypair_t* secp_key = crypto_ecdsa_generate();
+  ASSERT_NE(secp_key, nullptr);
+  bind_child_to_tagged_tip(secp_receiver, ECDSA_SECP256K1,
+                           secp_key->public_key, 33, "parent-pq", "child-pq");
+  operation_t* cross_scheme =
+      make_handler_shell_op(CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, wire,
+                            wire_len);
+  ASSERT_NE(cross_scheme, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(secp_receiver, cross_scheme),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR) << scheme_label;
+  release_handler_shell_op(cross_scheme);
+
+  // Unregistered scheme tag refuses structurally.
+  uint8_t bad_scheme[CRABS_DISSOLUTION_WIRE_MAX];
+  memcpy(bad_scheme, wire, wire_len);
+  bad_scheme[body_len] = 0xAB;
+  state_t* bad_scheme_receiver = state_create();
+  ASSERT_NE(bad_scheme_receiver, nullptr);
+  bind_child_to_tagged_tip(bad_scheme_receiver, scheme, public_key,
+                           public_key_len, "parent-pq", "child-pq");
+  operation_t* bad_scheme_op = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, bad_scheme, wire_len);
+  ASSERT_NE(bad_scheme_op, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(bad_scheme_receiver, bad_scheme_op),
+            CRABS_ERR_INVALID_PARAM) << scheme_label;
+  release_handler_shell_op(bad_scheme_op);
+
+  state_destroy(bad_scheme_receiver);
+  state_destroy(secp_receiver);
+  crypto_ecdsa_keypair_destroy(secp_key);
+  state_destroy(chop_receiver);
+  state_destroy(other_child);
+  state_destroy(second_receiver);
+  state_destroy(receiver);
+  state_destroy(parent);
+}
+
+TEST(TestLineage, P384ParentSignsSchemeTaggedTombstone) {
+  run_tagged_tombstone_wire_e2e(ECDSA_P384, "P384");
+}
+
+TEST(TestLineage, Mldsa65ParentSignsSchemeTaggedTombstone) {
+  run_tagged_tombstone_wire_e2e(DILITHIUM_3, "MLDSA65");
+}
+
+// Legacy v1 byte-exact read: the pre-versioning fixed-slot form (u8 tag +
+// string16 + u64le stamp + 64-byte secp256k1 slot appended) still delivers
+// exactly as it always did — a surgery-crafted honest legacy image is
+// accepted by the tag-routed legacy parse, and its tamper/chop refusals are
+// byte-exact with the pre-0x10 receiver.
+TEST(TestLineage, TombstoneLegacyV1FixtureReadsByteExact) {
+  spawn_parent_harness_t harness;
+  spawn_parent_setup(&harness);
+  state_t* parent = &harness.am->base_state;
+
+  machine_blueprint_t* blueprint =
+      make_fresh_authority_blueprint("child-red", LINEAGE_DELEGATED_COPY);
+  ASSERT_NE(blueprint, nullptr);
+  attribute_machine_t* child = nullptr;
+  ASSERT_EQ(lineage_spawn_machine(parent, blueprint, &child), CRABS_SUCCESS);
+  operation_t* dissolve_op = make_handler_shell_op(
+      CRABS_LINEAGE_OP_DISSOLVE, (const uint8_t*)"child-red",
+      strlen("child-red"));
+  ASSERT_NE(dissolve_op, nullptr);
+  EXPECT_EQ(lineage_op_dissolve(parent, dissolve_op), CRABS_SUCCESS);
+  release_handler_shell_op(dissolve_op);
+
+  // Hand-craft the legacy v1 image (NO version byte — 0x01 IS the tag):
+  // u8 tag + string16 child_id + u64le stamp + the 64-byte secp slot over
+  // the body prefix. Byte-exact with the pre-0x10 writer's output.
+  const char* child_id = "child-red";
+  const size_t child_id_len = strlen(child_id);
+  const size_t legacy_body_len = 1 + 2 + child_id_len + 8;
+  const size_t legacy_wire_len = legacy_body_len + CRABS_SIG_SIZE;
+  uint8_t legacy_wire[3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_SIG_SIZE];
+  legacy_wire[0] = (uint8_t)LINEAGE_DISSOLVED;
+  legacy_wire[1] = (uint8_t)child_id_len;
+  legacy_wire[2] = 0x00;
+  memcpy(legacy_wire + 3, child_id, child_id_len);
+  legacy_wire[3 + child_id_len] = (uint8_t)CRABS_LINEAGE_KEY_VERSION_START;
+  memset(legacy_wire + 4 + child_id_len, 0, 7);
+  uint8_t legacy_signature[CRABS_SIG_SIZE];
+  ASSERT_EQ(crypto_ecdsa_sign(harness.parent_key->private_key, legacy_wire,
+                              legacy_body_len, legacy_signature),
+            CRABS_SUCCESS);
+  memcpy(legacy_wire + legacy_body_len, legacy_signature, CRABS_SIG_SIZE);
+
+  // A hand-bound secp tip receiver accepts the legacy image.
+  state_t* receiver = state_create();
+  ASSERT_NE(receiver, nullptr);
+  bind_child_to_tagged_tip(receiver, ECDSA_SECP256K1,
+                           harness.parent_key->public_key, 33, "parent-root",
+                           "child-red");
+  operation_t* delivery = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, legacy_wire, legacy_wire_len);
+  ASSERT_NE(delivery, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(receiver, delivery), CRABS_SUCCESS);
+  release_handler_shell_op(delivery);
+  EXPECT_TRUE(receiver->lineage_parent_dissolved);
+
+  // Tamper/chop refusals on the fixed slot stay byte-exact.
+  state_t* refuser = state_create();
+  ASSERT_NE(refuser, nullptr);
+  bind_child_to_tagged_tip(refuser, ECDSA_SECP256K1,
+                           harness.parent_key->public_key, 33, "parent-root",
+                           "child-red");
+  uint8_t tampered[3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_SIG_SIZE];
+  memcpy(tampered, legacy_wire, legacy_wire_len);
+  tampered[legacy_wire_len - 1] ^= 0x01;
+  operation_t* tampered_op = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, tampered, legacy_wire_len);
+  ASSERT_NE(tampered_op, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(refuser, tampered_op),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR);
+  release_handler_shell_op(tampered_op);
+  for (size_t chop = 1; chop <= CRABS_SIG_SIZE; chop++) {
+    operation_t* chopped = make_handler_shell_op(
+        CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, legacy_wire,
+        legacy_wire_len - chop);
+    ASSERT_NE(chopped, nullptr);
+    EXPECT_EQ(lineage_op_receive_dissolution(refuser, chopped),
+              CRABS_ERR_INVALID_PARAM)
+        << " chop=" << chop;
+    release_handler_shell_op(chopped);
+  }
+  EXPECT_FALSE(refuser->lineage_parent_dissolved);
+
+  state_destroy(refuser);
+  state_destroy(receiver);
+  machine_blueprint_destroy(blueprint);
+  attribute_machine_destroy(child);
+  spawn_parent_destroy(&harness);
+}
+
+// Leading-byte disambiguation pin (CRABS_DISSOLUTION_FORMAT_VERSION): the
+// first byte routes the parse family and nothing else can cross it. The two
+// honest fixtures are hand-signed secp images — one legacy (tag-first, fixed
+// slot), one tagged (0x10-led, scheme-tagged region) — and every cross-family
+// perturbation refuses without ever being ACCEPTED by the other family's
+// parser.
+TEST(TestLineage, TombstoneLeadingByteDisambiguationPinned) {
+  spawn_parent_harness_t harness;
+  spawn_parent_setup(&harness);
+
+  const char* child_id = "child-red";
+  const size_t child_id_len = strlen(child_id);
+
+  // Honest LEGACY image: u8 tag (0x01 — no version byte) + string16 +
+  // u64le stamp + the fixed 64-byte secp slot over the body prefix.
+  const size_t legacy_body_len = 1 + 2 + child_id_len + 8;
+  const size_t legacy_wire_len = legacy_body_len + CRABS_SIG_SIZE;
+  uint8_t legacy_wire[3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_SIG_SIZE];
+  legacy_wire[0] = (uint8_t)LINEAGE_DISSOLVED;
+  legacy_wire[1] = (uint8_t)child_id_len;
+  legacy_wire[2] = 0x00;
+  memcpy(legacy_wire + 3, child_id, child_id_len);
+  legacy_wire[3 + child_id_len] = (uint8_t)CRABS_LINEAGE_KEY_VERSION_START;
+  memset(legacy_wire + 4 + child_id_len, 0, 7);
+  uint8_t legacy_signature[CRABS_SIG_SIZE];
+  ASSERT_EQ(crypto_ecdsa_sign(harness.parent_key->private_key, legacy_wire,
+                              legacy_body_len, legacy_signature),
+            CRABS_SUCCESS);
+  memcpy(legacy_wire + legacy_body_len, legacy_signature, CRABS_SIG_SIZE);
+
+  // Honest TAGGED image: u8 version (0x10) + u8 tag + string16 + u64le
+  // stamp + sig tag (secp, 64) + the 64-byte signature over the tagged body.
+  const size_t tagged_body_len = 4 + child_id_len + 8;
+  const size_t tagged_wire_len =
+      tagged_body_len + CRABS_DISSOLUTION_SIG_TAG_BYTES + CRABS_SIG_SIZE;
+  uint8_t tagged_wire[CRABS_DISSOLUTION_WIRE_MAX];
+  tagged_wire[0] = (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION;
+  tagged_wire[1] = (uint8_t)LINEAGE_DISSOLVED;
+  tagged_wire[2] = (uint8_t)child_id_len;
+  tagged_wire[3] = 0x00;
+  memcpy(tagged_wire + 4, child_id, child_id_len);
+  tagged_wire[4 + child_id_len] = (uint8_t)CRABS_LINEAGE_KEY_VERSION_START;
+  memset(tagged_wire + 5 + child_id_len, 0, 7);
+  tagged_wire[tagged_body_len] = (uint8_t)ECDSA_SECP256K1;
+  tagged_wire[tagged_body_len + 1] = 64;
+  tagged_wire[tagged_body_len + 2] = 0;
+  tagged_wire[tagged_body_len + 3] = 0;
+  tagged_wire[tagged_body_len + 4] = 0;
+  ASSERT_EQ(crypto_ecdsa_sign(harness.parent_key->private_key, tagged_wire,
+                              tagged_body_len, legacy_signature),
+            CRABS_SUCCESS);
+  memcpy(tagged_wire + tagged_body_len + CRABS_DISSOLUTION_SIG_TAG_BYTES,
+         legacy_signature, CRABS_SIG_SIZE);
+
+  // A receiver that stays UNDISSOLVED through the refusal pins (only the
+  // final honest tagged delivery flips it).
+  state_t* receiver = state_create();
+  ASSERT_NE(receiver, nullptr);
+  bind_child_to_tagged_tip(receiver, ECDSA_SECP256K1,
+                           harness.parent_key->public_key, 33, "parent-root",
+                           "child-red");
+
+  // (1) A leading status tag that is NOT the dissolution tag (0x02 =
+  // LINEAGE_WITHDRAWN, 0x00 = LINEAGE_ACTIVE) refuses outright even when the
+  // remainder mimics a well-formed body — neither family accepts it.
+  uint8_t non_dissolved_lead[3 + 1 + 8 + CRABS_SIG_SIZE + 16];
+  memset(non_dissolved_lead, 0x20, sizeof(non_dissolved_lead));
+  non_dissolved_lead[0] = (uint8_t)LINEAGE_WITHDRAWN;
+  non_dissolved_lead[1] = 1;
+  non_dissolved_lead[2] = 0;
+  non_dissolved_lead[3] = (uint8_t)'c';
+  non_dissolved_lead[4] = (uint8_t)CRABS_LINEAGE_KEY_VERSION_START;
+  for (int lead_case = 0; lead_case < 2; lead_case++) {
+    non_dissolved_lead[0] =
+        lead_case == 0 ? (uint8_t)LINEAGE_WITHDRAWN : (uint8_t)LINEAGE_ACTIVE;
+    operation_t* lead_op = make_handler_shell_op(
+        CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, non_dissolved_lead,
+        sizeof(non_dissolved_lead));
+    ASSERT_NE(lead_op, nullptr);
+    EXPECT_EQ(lineage_op_receive_dissolution(receiver, lead_op),
+              CRABS_ERR_INVALID_PARAM)
+        << " lead=" << lead_case;
+    release_handler_shell_op(lead_op);
+  }
+
+  // (2) A version-led body (0x10) whose TAG byte is not the dissolution tag
+  // refuses in the TAGGED route — the version byte never falls through to a
+  // legacy parse.
+  uint8_t versioned_withdrawn_tag[3 + 1 + 8 + CRABS_SIG_SIZE + 16];
+  memcpy(versioned_withdrawn_tag, non_dissolved_lead,
+         sizeof(versioned_withdrawn_tag));
+  versioned_withdrawn_tag[0] = (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION;
+  operation_t* versioned_withdrawn_op = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, versioned_withdrawn_tag,
+      sizeof(versioned_withdrawn_tag));
+  ASSERT_NE(versioned_withdrawn_op, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(receiver, versioned_withdrawn_op),
+            CRABS_ERR_INVALID_PARAM);
+  release_handler_shell_op(versioned_withdrawn_op);
+
+  // (3) A legacy-tombstone-looking body can't be misparsed as v2: taking the
+  // honest legacy image and rewriting ONLY its leading tag byte into the
+  // 0x10 discriminator sends it to the tagged route, where the byte that
+  // follows (the legacy string16 length, 9) is not the dissolution tag —
+  // refused, and never accepted either way.
+  {
+    uint8_t flipped[3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_SIG_SIZE];
+    memcpy(flipped, legacy_wire, legacy_wire_len);
+    flipped[0] = (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION;
+    operation_t* flipped_op = make_handler_shell_op(
+        CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, flipped, legacy_wire_len);
+    ASSERT_NE(flipped_op, nullptr);
+    EXPECT_EQ(lineage_op_receive_dissolution(receiver, flipped_op),
+              CRABS_ERR_INVALID_PARAM);
+    release_handler_shell_op(flipped_op);
+  }
+
+  // (4) And the reverse: the honestly-signed tagged body can't be misparsed
+  // as legacy — rewriting ONLY its version byte into the legacy tag 0x01
+  // sends it to the legacy route, whose string16 reader now sees the tagged
+  // tag byte (0x01) as a length MSB → an over-long string refuses.
+  {
+    uint8_t flipped[CRABS_DISSOLUTION_WIRE_MAX];
+    memcpy(flipped, tagged_wire, tagged_wire_len);
+    flipped[0] = (uint8_t)LINEAGE_DISSOLVED;
+    operation_t* flipped_op = make_handler_shell_op(
+        CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, flipped, tagged_wire_len);
+    ASSERT_NE(flipped_op, nullptr);
+    EXPECT_EQ(lineage_op_receive_dissolution(receiver, flipped_op),
+              CRABS_ERR_INVALID_PARAM);
+    release_handler_shell_op(flipped_op);
+  }
+  EXPECT_FALSE(receiver->lineage_parent_dissolved);
+
+  // (5) Both honest images deliver byte-exactly on their own families — the
+  // legacy image on a fresh receiver, the tagged image on the pin receiver.
+  state_t* legacy_receiver = state_create();
+  ASSERT_NE(legacy_receiver, nullptr);
+  bind_child_to_tagged_tip(legacy_receiver, ECDSA_SECP256K1,
+                           harness.parent_key->public_key, 33, "parent-root",
+                           "child-red");
+  operation_t* legacy_delivery = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, legacy_wire, legacy_wire_len);
+  ASSERT_NE(legacy_delivery, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(legacy_receiver, legacy_delivery),
+            CRABS_SUCCESS);
+  release_handler_shell_op(legacy_delivery);
+  EXPECT_TRUE(legacy_receiver->lineage_parent_dissolved);
+
+  operation_t* tagged_delivery = make_handler_shell_op(
+      CRABS_LINEAGE_OP_RECEIVE_DISSOLUTION, tagged_wire, tagged_wire_len);
+  ASSERT_NE(tagged_delivery, nullptr);
+  EXPECT_EQ(lineage_op_receive_dissolution(receiver, tagged_delivery),
+            CRABS_SUCCESS);
+  release_handler_shell_op(tagged_delivery);
+  EXPECT_TRUE(receiver->lineage_parent_dissolved);
+
+  state_destroy(legacy_receiver);
+  state_destroy(receiver);
   spawn_parent_destroy(&harness);
 }
 
@@ -5025,7 +5556,7 @@ TEST(TestLineage, TombstoneKeyStampTipOnly) {
   child_state->lineage_parent_dissolved = false;
 
   // Tombstone minted while k1 was the tip: stamp 1, sig over the stamped
-  // body with k1.
+  // tagged body with k1.
   uint8_t retired_tombstone[CRABS_DISSOLUTION_WIRE_MAX];
   size_t retired_tombstone_len = 0;
   ASSERT_EQ(lineage_dissolution_serialize(parent, "child-keyed",
@@ -5034,9 +5565,10 @@ TEST(TestLineage, TombstoneKeyStampTipOnly) {
                                           &retired_tombstone_len),
             CRABS_SUCCESS);
   ASSERT_EQ(retired_tombstone_len,
-            (size_t)(3 + strlen("child-keyed") + 8 + CRABS_SIG_SIZE));
+            (size_t)(4 + strlen("child-keyed") + 8 + CRABS_DISSOLUTION_SIG_TAG_BYTES +
+                     CRABS_SIG_SIZE));
   // The trailing stamp is the minting parent's normalized key version (1).
-  size_t stamp_offset = 3 + strlen("child-keyed");
+  size_t stamp_offset = 4 + strlen("child-keyed");
   uint64_t stamp = 0;
   for (int byte_index = 0; byte_index < 8; byte_index++) {
     stamp |= ((uint64_t)retired_tombstone[stamp_offset + byte_index])

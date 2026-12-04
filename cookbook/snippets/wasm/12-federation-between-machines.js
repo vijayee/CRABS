@@ -131,22 +131,29 @@ async function main() {
   assert(machineA.childById(childId).status === 'dissolved',
     'manifest status after dissolve');
 
-  // The tombstone: u8 tag LINEAGE_DISSOLVED + string16 child_id + u64le
-  // parent_key_version (a fresh parent stamps its spawn generation, 1) +
-  // the 64-byte parent ECDSA, no length prefix.
+  // The tombstone: tagged form — u8 body version 0x10 + u8 tag
+  // LINEAGE_DISSOLVED + string16 child_id + u64le parent_key_version (a
+  // fresh parent stamps its spawn generation, 1) + the scheme-tagged
+  // signature region sig_scheme(1) + sig_len(4le) + bytes (a secp parent
+  // stamps ECDSA_SECP256K1 with the 64-byte slot), no length prefix.
   const tombstone = machineA.lineageTombstone(childId);
-  const expectedLength = 3 + childId.length + 8 + CRABS_SIG_SIZE;
+  const tombstoneBodyLen = 4 + childId.length + 8;
+  const expectedLength = tombstoneBodyLen + 5 + CRABS_SIG_SIZE;
   assert(tombstone.length === expectedLength,
     `tombstone length ${tombstone.length} != ${expectedLength}`);
-  assert(tombstone[0] === LINEAGE_DISSOLVED_TAG, 'tombstone tag mismatch');
+  assert(tombstone[0] === 0x10, 'tombstone body version mismatch (0x10)');
+  assert(tombstone[1] === LINEAGE_DISSOLVED_TAG, 'tombstone tag mismatch');
   const tombstoneView = new DataView(tombstone.buffer, tombstone.byteOffset);
-  const tombstoneIdLength = tombstoneView.getUint16(1, true);
+  const tombstoneIdLength = tombstoneView.getUint16(2, true);
   assert(tombstoneIdLength === childId.length, 'tombstone id length');
-  assert(new TextDecoder().decode(tombstone.subarray(3, 3 + tombstoneIdLength))
+  assert(new TextDecoder().decode(tombstone.subarray(4, 4 + tombstoneIdLength))
            === childId, 'tombstone id mismatch');
-  assert(tombstoneView.getBigUint64(3 + tombstoneIdLength, true) === 1n,
+  assert(tombstoneView.getBigUint64(4 + tombstoneIdLength, true) === 1n,
     'fresh parent must stamp the spawn generation (key version 1)');
-  assert(!tombstone.subarray(3 + tombstoneIdLength + 8)
+  assert(tombstone[tombstoneBodyLen] === 0x01, 'tombstone sig scheme (secp)');
+  assert(tombstoneView.getUint32(tombstoneBodyLen + 1, true) === CRABS_SIG_SIZE,
+    'tombstone sig length mismatch');
+  assert(!tombstone.subarray(tombstoneBodyLen + 5)
            .every(sigByte => sigByte === 0),
     'tombstone signature is all zero bytes (not a real ECDSA)');
 

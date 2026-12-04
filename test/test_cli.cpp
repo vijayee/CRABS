@@ -2378,22 +2378,27 @@ TEST(TestCliDurability, TombstoneCommandPrintsDissolvedChildWire) {
   ASSERT_TRUE(test_read_file_bytes(captured_path, captured_bytes));
   std::string captured(captured_bytes.begin(), captured_bytes.end());
 
-  // The printed wire is canonical body (tag + string16 id + u64le
-  // parent_key_version stamp) + the 64-byte parent ECDSA signature — exactly
-  // what __receive_dissolution__ transports.
+  // The printed wire is the canonical tagged body (body version + tag +
+  // string16 id + u64le parent_key_version stamp) + the scheme-tagged
+  // secp256k1 signature region — exactly what __receive_dissolution__
+  // transports.
   std::vector<uint8_t> wire = test_extract_hex_wire(captured);
-  const size_t expected_wire_len = 3 + strlen("child-red") + 8 +
+  const size_t tombstone_body_len = 4 + strlen("child-red") + 8;
+  const size_t expected_wire_len = tombstone_body_len +
+                                   CRABS_DISSOLUTION_SIG_TAG_BYTES +
                                    CRABS_SIG_SIZE;
   ASSERT_EQ(wire.size(), expected_wire_len);
-  EXPECT_EQ(wire[0], (uint8_t)LINEAGE_DISSOLVED);
-  EXPECT_EQ(wire[1], (uint8_t)strlen("child-red"));
-  EXPECT_EQ(wire[2], 0x00);
-  EXPECT_EQ(memcmp(wire.data() + 3, "child-red", strlen("child-red")), 0);
+  EXPECT_EQ(wire[0], (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION);
+  EXPECT_EQ(wire[1], (uint8_t)LINEAGE_DISSOLVED);
+  EXPECT_EQ(wire[2], (uint8_t)strlen("child-red"));
+  EXPECT_EQ(wire[3], 0x00);
+  EXPECT_EQ(memcmp(wire.data() + 4, "child-red", strlen("child-red")), 0);
   // The trailing signature verifies against the parent machine's node
   // public key — it is authentic even though no manifest was needed.
   EXPECT_TRUE(crypto_ecdsa_verify(author->node_key->public_key, wire.data(),
-                                  wire.size() - CRABS_SIG_SIZE,
-                                  wire.data() + wire.size() - CRABS_SIG_SIZE));
+                                  tombstone_body_len,
+                                  wire.data() + tombstone_body_len +
+                                      CRABS_DISSOLUTION_SIG_TAG_BYTES));
 
   cli_node_destroy(author);
   remove(blueprint_path);
@@ -2473,7 +2478,8 @@ TEST(TestCliDurability, TombstoneAcceptCommandSeversLineageAndPersists) {
   std::string captured(captured_bytes.begin(), captured_bytes.end());
   std::vector<uint8_t> wire = test_extract_hex_wire(captured);
   ASSERT_EQ(wire.size(),
-            3 + strlen("child-red") + 8 + CRABS_SIG_SIZE);
+            4 + strlen("child-red") + 8 + CRABS_DISSOLUTION_SIG_TAG_BYTES +
+                CRABS_SIG_SIZE);
   // Hand-off file: the printed hex plus a trailing newline — the accept
   // command must parse the hex run dynamically (the tombstone is wider
   // than any fixed 64-hex read) and tolerate the whitespace.

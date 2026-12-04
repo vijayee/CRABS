@@ -39,6 +39,7 @@ const { Node, KeyPair, Operation, Blueprint, TRUST_MODE, DATA_TYPE, CRDT_TYPE } 
   createRequire(path.join(bindingsDir, 'index.js'))('./index.js');
 
 const childId = 'child-omega';
+const TOMBSTONE_BODY_VERSION = 0x10;  // CRABS_DISSOLUTION_FORMAT_VERSION
 const LINEAGE_DISSOLVED_TAG = 0x01;   // lineage_status_e LINEAGE_DISSOLVED
 const CRABS_SIG_SIZE = 64;
 
@@ -162,36 +163,49 @@ async function main() {
   }
 
   // ------------------------------------------------------------
-  // Tombstone mint: `u8 tag LINEAGE_DISSOLVED + string16 child_id +
-  // u64le parent_key_version` (A11-4 key-stamp) + 64-byte parent ECDSA —
-  // NO length prefix (the exact bytes a __receive_dissolution__ op
-  // transports). Structurally verified here.
+  // Tombstone mint: tagged form — `u8 body version 0x10 + u8 tag
+  // LINEAGE_DISSOLVED + string16 child_id + u64le parent_key_version`
+  // (A11-4 key-stamp) + sig_scheme(1) + sig_len(4le) + 64-byte parent
+  // secp256k1 — NO length prefix (the exact bytes a __receive_dissolution__
+  // op transports). Structurally verified here.
   // ------------------------------------------------------------
   const tombstone = parent.lineageTombstone(childId);
-  const expectedLength = 3 + childId.length + 8 + CRABS_SIG_SIZE;
+  const tombstoneBodyLen = 4 + childId.length + 8;
+  const expectedLength = tombstoneBodyLen + 5 + CRABS_SIG_SIZE;
   if (tombstone.length !== expectedLength) {
     throw new Error(`tombstone length ${tombstone.length} != ${expectedLength}`);
   }
-  if (tombstone[0] !== LINEAGE_DISSOLVED_TAG) {
-    throw new Error(`tombstone tag ${tombstone[0]} != LINEAGE_DISSOLVED(${LINEAGE_DISSOLVED_TAG})`);
+  if (tombstone[0] !== TOMBSTONE_BODY_VERSION) {
+    throw new Error(`tombstone body version ${tombstone[0]} != ${TOMBSTONE_BODY_VERSION}`);
   }
-  const idLengthPrefix = tombstone.readUInt16LE(1);
+  if (tombstone[1] !== LINEAGE_DISSOLVED_TAG) {
+    throw new Error(`tombstone tag ${tombstone[1]} != LINEAGE_DISSOLVED(${LINEAGE_DISSOLVED_TAG})`);
+  }
+  const idLengthPrefix = tombstone.readUInt16LE(2);
   if (idLengthPrefix !== childId.length) {
     throw new Error(`tombstone id length ${idLengthPrefix} != ${childId.length}`);
   }
-  if (tombstone.subarray(3, 3 + idLengthPrefix).toString('utf8') !== childId) {
-    throw new Error(`tombstone id "${tombstone.subarray(3, 3 + idLengthPrefix).toString('utf8')}" != "${childId}"`);
+  if (tombstone.subarray(4, 4 + idLengthPrefix).toString('utf8') !== childId) {
+    throw new Error(`tombstone id "${tombstone.subarray(4, 4 + idLengthPrefix).toString('utf8')}" != "${childId}"`);
   }
   // The u64le key-version stamp trails the id: a fresh (never-rotated)
   // parent stamps the spawn generation, 1.
-  const stampedVersion = tombstone.readBigUInt64LE(3 + idLengthPrefix);
+  const stampedVersion = tombstone.readBigUInt64LE(4 + idLengthPrefix);
   if (stampedVersion !== 1n) {
     throw new Error(`tombstone key-version stamp ${stampedVersion} != 1`);
+  }
+  // The signature region is scheme-tagged: secp256k1 (0x01) with the
+  // registry-exact 64-byte length, then the signature itself.
+  if (tombstone[tombstoneBodyLen] !== 0x01) {
+    throw new Error(`tombstone sig scheme ${tombstone[tombstoneBodyLen]} != ECDSA_SECP256K1(1)`);
+  }
+  if (tombstone.readUInt32LE(tombstoneBodyLen + 1) !== CRABS_SIG_SIZE) {
+    throw new Error('tombstone sig length != 64');
   }
   // Deterministic structural check only: ECDSA r||s values legitimately
   // contain zero bytes (the wasm smoke's any-zero-byte assertion is
   // ~22%-of-runs flaky), so the honest check is "not a zeroed signature".
-  if (tombstone.subarray(3 + idLengthPrefix + 8).every(sigByte => sigByte === 0)) {
+  if (tombstone.subarray(tombstoneBodyLen + 5).every(sigByte => sigByte === 0)) {
     throw new Error('tombstone signature is all zero bytes (not a real ECDSA)');
   }
 

@@ -5275,12 +5275,14 @@ class Node {
   }
 
   // Mints a dissolution tombstone for a DISSOLVED manifest child: the
-  // canonical body (u8 tag LINEAGE_DISSOLVED + string16 childId + u64le
-  // parent_key_version key-stamp) plus the
-  // 64-byte parent ECDSA signature. The wire has NO length prefix — these are
-  // the exact bytes a __receive_dissolution__ op transports and verifies.
-  // Refuses (throws) when the child is unknown or NOT currently dissolved —
-  // the honesty gate is lineage_dissolution_serialize's own, in C.
+  // tagged canonical body (u8 body version 0x10 + u8 tag LINEAGE_DISSOLVED +
+  // string16 childId + u64le parent_key_version key-stamp) plus the
+  // scheme-tagged signature region (sig_scheme + sig_len + bytes — 64 bytes
+  // for the secp256k1 default identity). The wire has NO length prefix —
+  // these are the exact bytes a __receive_dissolution__ op transports and
+  // verifies. Refuses (throws) when the child is unknown or NOT currently
+  // dissolved — the honesty gate is lineage_dissolution_serialize's own, in
+  // C.
   lineageTombstone(childId) {
     const M = this._M;
     const idPtr = writeString(M, childId);

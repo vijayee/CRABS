@@ -2299,23 +2299,26 @@ void lineage_install(state_t* state) {
                                  lineage_op_parent_key_update);
 }
 
-// Canonical tombstone body: `u8 tag (= LINEAGE_DISSOLVED) + string16
-// child_id + u64le parent_key_version` (string length EXCLUDES the NUL). The
-// stamp (A11-4) binds the tombstone to the parent chain version at mint
-// time; the delivery side verifies TIP-ONLY (stamp == chain tip's
-// key_version AND signature under the tip), so a tombstone re-emitted after
-// a rotation must be re-issued under the current parent key. Sole writer
-// for the signing surfaces — lineage_sign_dissolution signs it and
-// lineage_dissolution_serialize appends the signature to it; the delivery
-// op lineage_op_receive_dissolution only PARSES the same layout (it never
-// writes), so delivery bytes can never drift from signing bytes. Worst
-// case 3 + (CRABS_MAX_USER_ID - 1) + 8 = 74 bytes.
+// Canonical tombstone body (tagged form, body version 0x10): `u8
+// body_version (= CRABS_DISSOLUTION_FORMAT_VERSION) + u8 tag (=
+// LINEAGE_DISSOLVED) + string16 child_id + u64le parent_key_version`
+// (string length EXCLUDES the NUL). The stamp (A11-4) binds the tombstone to
+// the parent chain version at mint time; the delivery side verifies
+// TIP-ONLY (stamp == chain tip's key_version AND signature under the tip),
+// so a tombstone re-emitted after a rotation must be re-issued under the
+// current parent key. Sole writer for the signing surfaces —
+// lineage_sign_dissolution signs it and lineage_dissolution_serialize
+// appends the scheme-tagged signature region to it; the delivery op
+// lineage_op_receive_dissolution PARSES the same layout (plus the byte-exact
+// legacy form) and never writes, so delivery bytes can never drift from
+// signing bytes. Worst case 1 + 3 + (CRABS_MAX_USER_ID - 1) + 8 bytes.
 static bool _lineage_tombstone_write_body(uint8_t* out, size_t cap,
                                           size_t* offset_out,
                                           const char* child_id,
                                           uint64_t parent_key_version) {
   size_t offset = 0;
-  if (cap < 1) return false;
+  if (cap < 2) return false;
+  out[offset++] = CRABS_DISSOLUTION_FORMAT_VERSION;
   out[offset++] = (uint8_t)LINEAGE_DISSOLVED;
   // strlen + 1 is the string's real capacity here — the writer asserts the
   // field is NUL-terminated within it; the emitted length excludes the NUL.
@@ -2332,7 +2335,11 @@ static bool _lineage_tombstone_write_body(uint8_t* out, size_t cap,
 
 // Honest-tombstone gate shared by the signing surfaces: resolve the manifest
 // entry, enforce the honesty gate (a tombstone proves a dissolution — never
-// sign one for a child that is not dissolved), and require a usable node key.
+// sign one for a child that is not dissolved), and resolve the parent's node
+// identity. The signing scheme is the parent's CURRENT node identity
+// (state_node_sig_scheme) — the old fixed secp256k1 gate is lifted exactly
+// like attestation_create's; a machine with no usable identity still fails
+// closed at the dispatch call below.
 static crabs_error_e _lineage_dissolved_entry(state_t* parent,
                                               const char* child_id) {
   if (!attribute_machine_is_safe_user_id(child_id)) {
@@ -2344,31 +2351,33 @@ static crabs_error_e _lineage_dissolved_entry(state_t* parent,
   if (manifest_entry->status != LINEAGE_DISSOLVED) {
     return CRABS_ERR_UNAUTHORIZED;
   }
-  // The tombstone wire is the fixed secp256k1 form (CRABS_SIG_SIZE slot) — a
-  // non-secp256k1 node identity refuses fail-closed (same discipline as
-  // attestation_create; scheme-tagged tombstones are the follow-up wire task).
-  if (!state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
-    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
-  }
   return CRABS_SUCCESS;
 }
 
-// Off-chain dissolution proof: ECDSA over the canonical tombstone
-// `u8 tag (= LINEAGE_DISSOLVED) + string16 child_id + u64le
-// parent_key_version`. Verifiable by any third party holding the parent's
-// node public key — no manifest needed. The stamp is the parent's current
+// Off-chain dissolution proof: the parent's node-identity signature over the
+// canonical tagged tombstone body `u8 body_version (= 0x10) + u8 tag (=
+// LINEAGE_DISSOLVED) + string16 child_id + u64le parent_key_version`.
+// Verifiable by any third party holding the parent's node public key — no
+// manifest needed. The signing scheme is the parent's CURRENT node identity
+// (scheme-tagged tombstone, wire body version 0x10): a P-384/PQ parent signs
+// with its own identity instead of being gated to the fixed secp256k1
+// slot. The "parent must have a valid node identity" semantics stay: no
+// installed key yields no signing material and an unspecified identity
+// cannot be dispatched — both fail closed. The stamp is the parent's current
 // lineage key version (unversioned == the spawn generation, mirroring
-// lineage_key_rotate's normalization). Worst case
-// 1 + 2 + CRABS_MAX_USER_ID + 8 = 75 bytes.
+// lineage_key_rotate's normalization).
 crabs_error_e lineage_sign_dissolution(state_t* parent, const char* child_id,
-                                       uint8_t signature_out[CRABS_SIG_SIZE]) {
-  if (parent == NULL || child_id == NULL || signature_out == NULL) {
+                                       signature_scheme_e* sig_scheme_out,
+                                       uint8_t* signature_out, size_t cap,
+                                       uint32_t* signature_len_out) {
+  if (parent == NULL || child_id == NULL || sig_scheme_out == NULL ||
+      signature_out == NULL || signature_len_out == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
   crabs_error_e status = _lineage_dissolved_entry(parent, child_id);
   if (status != CRABS_SUCCESS) return status;
 
-  uint8_t tombstone[1 + 2 + CRABS_MAX_USER_ID + 8];
+  uint8_t tombstone[1 + 1 + 2 + CRABS_MAX_USER_ID + 8];
   size_t tombstone_len = 0;
   uint64_t parent_key_version = parent->lineage_key_version != 0
       ? parent->lineage_key_version
@@ -2380,18 +2389,29 @@ crabs_error_e lineage_sign_dissolution(state_t* parent, const char* child_id,
   }
   uint32_t signing_key_len = 0;
   const uint8_t* signing_key = state_node_private_key(parent, &signing_key_len);
-  if (signing_key == NULL || signing_key_len != 32) {
+  if (signing_key == NULL) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  if (crypto_ecdsa_sign(signing_key, tombstone, tombstone_len,
-                        signature_out) != CRABS_SUCCESS) {
+  const signature_scheme_e signed_scheme =
+      (signature_scheme_e)state_node_sig_scheme(parent);
+  if (cap < crypto_dispatch_signature_size(signed_scheme)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  uint32_t signature_len = 0;
+  if (crypto_dispatch_sign(signed_scheme, signing_key, signing_key_len,
+                           tombstone, tombstone_len, signature_out,
+                           (uint32_t)cap, &signature_len) != CRABS_SUCCESS) {
+    *signature_len_out = 0;
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
+  *sig_scheme_out = signed_scheme;
+  *signature_len_out = signature_len;
   return CRABS_SUCCESS;
 }
 
 // Tombstone wire image for transport (see lineage.h): canonical body +
-// signature appended, no length prefix.
+// scheme-tagged signature region (`sig_scheme(1) + sig_len(4le) + sig
+// bytes`), no length prefix.
 crabs_error_e lineage_dissolution_serialize(state_t* parent,
                                             const char* child_id,
                                             uint8_t* out_buf, size_t buf_len,
@@ -2408,38 +2428,56 @@ crabs_error_e lineage_dissolution_serialize(state_t* parent,
       ? parent->lineage_key_version
       : (uint64_t)CRABS_LINEAGE_KEY_VERSION_START;
   if (!_lineage_tombstone_write_body(out_buf, buf_len, &body_len, child_id,
-                                     parent_key_version) ||
-      buf_len - body_len < CRABS_SIG_SIZE) {
+                                     parent_key_version)) {
     return CRABS_ERR_INVALID_PARAM;
   }
+  size_t signature_offset = body_len + CRABS_DISSOLUTION_SIG_TAG_BYTES;
   uint32_t serialize_signing_key_len = 0;
   const uint8_t* serialize_signing_key =
       state_node_private_key(parent, &serialize_signing_key_len);
-  if (serialize_signing_key == NULL || serialize_signing_key_len != 32) {
+  if (serialize_signing_key == NULL) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  if (crypto_ecdsa_sign(serialize_signing_key, out_buf, body_len,
-                        out_buf + body_len) != CRABS_SUCCESS) {
+  const signature_scheme_e serialize_scheme =
+      (signature_scheme_e)state_node_sig_scheme(parent);
+  if (buf_len < signature_offset ||
+      buf_len - signature_offset < crypto_dispatch_signature_size(
+                                       serialize_scheme)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  uint32_t signature_len = 0;
+  if (crypto_dispatch_sign(serialize_scheme, serialize_signing_key,
+                           serialize_signing_key_len, out_buf, body_len,
+                           out_buf + signature_offset,
+                           (uint32_t)(buf_len - signature_offset),
+                           &signature_len) != CRABS_SUCCESS) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  *out_len = body_len + CRABS_SIG_SIZE;
+  out_buf[body_len] = (uint8_t)serialize_scheme;
+  _lineage_u32le_write(out_buf + body_len + 1, signature_len);
+  *out_len = signature_offset + signature_len;
   return CRABS_SUCCESS;
 }
 
 // Tombstone delivery on the child (see lineage.h for the authenticity model
-// and the full refusal table). The payload is the wire image the parent's
-// lineage_dissolution_serialize produced; the trailing CRABS_SIG_SIZE bytes
-// are the signature over the body prefix.
+// and the full refusal table). The payload is either tombstone family:
+// the tagged wire image the parent's lineage_dissolution_serialize now
+// produces, or the byte-exact legacy fixed-slot form — the FIRST body byte
+// disambiguates (0x01 = legacy status tag, 0x10 = tagged version; all other
+// values are structural garbage).
 crabs_error_e lineage_op_receive_dissolution(state_t* state, operation_t* op) {
   if (state == NULL || op == NULL || op->payload == NULL) {
     return CRABS_ERR_INVALID_PARAM;
   }
-  // Size window: a 1-character id is the smallest honest tombstone
-  // (3 + 1 + 8 + CRABS_SIG_SIZE — body carries the u64le stamp); a safe id
-  // tops out at CRABS_MAX_USER_ID - 1 characters (it must keep room for its
-  // NUL).
+  // Size window (coarse floor, exact bounds follow from the structural
+  // parse): the smallest honest tombstone is the legacy form for a
+  // 1-character id (3 + 1 + 8 + CRABS_SIG_SIZE — body carries the u64le
+  // stamp); a safe id tops out at CRABS_MAX_USER_ID - 1 characters (it must
+  // keep room for its NUL), and the tagged form can reach the larger
+  // CRABS_DISSOLUTION_WIRE_MAX (registry-exact sig sizes up to
+  // CRABS_MAX_SIG_SIZE).
   size_t tombstone_min = 3 + 1 + 8 + CRABS_SIG_SIZE;
-  size_t tombstone_max = 3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_SIG_SIZE;
+  size_t tombstone_max = CRABS_DISSOLUTION_WIRE_MAX;
   if (op->payload_size < tombstone_min || op->payload_size > tombstone_max) {
     return CRABS_ERR_INVALID_PARAM;
   }
@@ -2453,22 +2491,67 @@ crabs_error_e lineage_op_receive_dissolution(state_t* state, operation_t* op) {
     return CRABS_ERR_ALREADY_PERFORMED;
   }
 
-  size_t body_len = op->payload_size - CRABS_SIG_SIZE;
-  const uint8_t* signature = op->payload + body_len;
+  // Leading-byte disambiguation (CRABS_DISSOLUTION_FORMAT_VERSION): 0x01 —
+  // the only status tag a tombstone ever carried — is the LEGACY form; 0x10
+  // is the TAGGED form. 0x10 sits above the entire lineage_status_e range,
+  // so the two first-byte sets are disjoint and neither parse can mistake
+  // the other family's images.
+  bool is_tagged;
+  signature_scheme_e tombstone_scheme = ECDSA_SECP256K1;
+  const uint8_t* signature = NULL;
+  uint32_t signature_len = 0;
+  size_t body_len = op->payload_size;
+  if (op->payload[0] == (uint8_t)LINEAGE_DISSOLVED) {
+    // Legacy v1: fixed 64-byte secp256k1 slot appended after the body.
+    is_tagged = false;
+    body_len -= CRABS_SIG_SIZE;
+    signature = op->payload + body_len;
+    signature_len = CRABS_SIG_SIZE;
+  } else if (op->payload[0] == CRABS_DISSOLUTION_FORMAT_VERSION) {
+    is_tagged = true;
+    if (body_len < 2 || op->payload[1] != (uint8_t)LINEAGE_DISSOLVED) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+  } else {
+    return CRABS_ERR_INVALID_PARAM;
+  }
 
   // Parse the tombstone's subject before spending verification work: the tag
   // must name a dissolution and the child_id must name THIS machine.
-  if (op->payload[0] != (uint8_t)LINEAGE_DISSOLVED) {
-    return CRABS_ERR_INVALID_PARAM;
-  }
-  size_t offset = 1;
+  size_t offset = is_tagged ? 2 : 1;
   char tombstone_child_id[CRABS_MAX_USER_ID];
   uint64_t tombstone_parent_key_version;
   if (!_lineage_string16_read(op->payload, body_len, &offset,
                               tombstone_child_id, sizeof(tombstone_child_id)) ||
       !_lineage_u64le_read(op->payload, body_len, &offset,
-                           &tombstone_parent_key_version) ||
-      offset != body_len) {
+                           &tombstone_parent_key_version)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (is_tagged) {
+    // Scheme tag: registry-exact signature size, bounds-checked BEFORE any
+    // use (the same discipline as attestation wire v3's tagged read). The
+    // signed canonical body ENDS where the sig tag begins — the tag itself
+    // is transport framing, not signed bytes.
+    if (body_len < offset + CRABS_DISSOLUTION_SIG_TAG_BYTES) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    const size_t sig_tag_offset = offset;
+    tombstone_scheme = (signature_scheme_e)op->payload[offset];
+    signature_len = crypto_dispatch_signature_size(tombstone_scheme);
+    if (signature_len == 0) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    offset += 1;
+    uint32_t claimed_sig_len = 0;
+    if (!_lineage_u32le_read(op->payload, body_len, &offset,
+                             &claimed_sig_len) ||
+        claimed_sig_len != signature_len ||
+        body_len != offset + signature_len) {
+      return CRABS_ERR_INVALID_PARAM;
+    }
+    signature = op->payload + offset;
+    body_len = sig_tag_offset;  // end of the signed canonical body
+  } else if (offset != body_len) {
     return CRABS_ERR_INVALID_PARAM;
   }
   if (strcmp(tombstone_child_id, state->lineage_self_id) != 0) {
@@ -2477,29 +2560,34 @@ crabs_error_e lineage_op_receive_dissolution(state_t* state, operation_t* op) {
 
   // Authenticity rests on the tombstone's own parent signature — NOT on the
   // op's signature or attestations: the pipeline already authorized the
-  // child admin (carriage), this ECDSA proves the parent decided (content).
-  // TIP-ONLY (A11-4): the body's parent_key_version stamp must equal the
-  // accepted chain TIP's version AND the signature must verify under the
-  // tip's key — a retired chain key (the spawn pin after a rotation) can no
-  // longer deliver a dissolution; re-emission after a rotation is re-issued
-  // under the parent's current key. A bound state SHOULD always carry a
-  // non-empty chain (spawn stamps the pin; the deserializer synthesizes
-  // one); fail closed rather than underflowing if not.
+  // child admin (carriage), this signature proves the parent decided
+  // (content). TIP-ONLY (A11-4): the body's parent_key_version stamp must
+  // equal the accepted chain TIP's version AND the signature must verify
+  // under the tip's key — a retired chain key (the spawn pin after a
+  // rotation) can no longer deliver a dissolution; re-emission after a
+  // rotation is re-issued under the parent's current key. A bound state
+  // SHOULD always carry a non-empty chain (spawn stamps the pin; the
+  // deserializer synthesizes one); fail closed rather than underflowing if
+  // not.
   if (state->lineage_key_chain_count == 0) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
   const lineage_key_chain_entry_t* tip_entry =
       &state->lineage_key_chain[state->lineage_key_chain_count - 1];
-  // Snapshot v20: tombstone verification runs under the chain TIP's key —
-  // the tombstone wire is the fixed secp256k1 form, so a secp256k1 tip key
-  // is a structural precondition (a P-384/PQ tip cannot have signed one).
-  if (tip_entry->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
-      tip_entry->public_key_len != 33) {
+  // Scheme-aware: a legacy v1 tombstone is always secp256k1 (the fixed
+  // 64-byte slot), so its tip gate stays the byte-exact secp precondition;
+  // a tagged tombstone's declared scheme must match the chain TIP's tagged
+  // scheme with registry-exact key sizes — a cross-scheme pairing refuses
+  // fail-closed (P-384/PQ tips now accept the matching identity).
+  if (tip_entry->sig_scheme != (uint8_t)tombstone_scheme ||
+      tip_entry->public_key_len !=
+          crypto_dispatch_public_key_size(tombstone_scheme)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
   if (tombstone_parent_key_version != tip_entry->key_version ||
-      !crypto_ecdsa_verify(tip_entry->public_key, op->payload, body_len,
-                           signature)) {
+      crypto_dispatch_verify(tombstone_scheme, tip_entry->public_key,
+                             tip_entry->public_key_len, op->payload, body_len,
+                             signature, signature_len) != CRABS_SUCCESS) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
 

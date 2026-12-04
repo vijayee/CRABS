@@ -26,6 +26,7 @@ const { Node, KeyPair, Operation, Blueprint, TRUST_MODE, DATA_TYPE, CRDT_TYPE } 
   createRequire(path.join(bindingsDir, 'dev.js'))('./dev.js');
 
 const childId = 'child-omega';
+const TOMBSTONE_BODY_VERSION = 0x10;  // CRABS_DISSOLUTION_FORMAT_VERSION
 const LINEAGE_DISSOLVED_TAG = 0x01;   // lineage_status_e LINEAGE_DISSOLVED
 const CRABS_SIG_SIZE = 64;
 
@@ -141,10 +142,11 @@ async function main() {
   }
 
   // ------------------------------------------------------------
-  // Tombstone mint: `u8 tag LINEAGE_DISSOLVED + string16 child_id +
-  // u64le parent_key_version` (A11-4 key-stamp) + 64-byte parent ECDSA —
-  // NO length prefix (the exact bytes a __receive_dissolution__ op
-  // transports). The trailing signature is
+  // Tombstone mint: tagged form — `u8 body version 0x10 + u8 tag
+  // LINEAGE_DISSOLVED + string16 child_id + u64le parent_key_version`
+  // (A11-4 key-stamp) + sig_scheme(1) + sig_len(4le) + 64-byte parent
+  // secp256k1 — NO length prefix (the exact bytes a __receive_dissolution__
+  // op transports). The trailing signature is
   // verified here as non-trivial (any single ECDSA r||s byte may
   // legitimately be 0x00, so the only sound structural check without
   // the parent public key is "not ALL zero"). Full ECDSA verification
@@ -153,34 +155,46 @@ async function main() {
   // verify against.
   // ------------------------------------------------------------
   const tombstone = parent.lineageTombstone(childId);
-  const expectedLength = 3 + childId.length + 8 + CRABS_SIG_SIZE;
+  const tombstoneBodyLen = 4 + childId.length + 8;
+  const expectedLength = tombstoneBodyLen + 5 + CRABS_SIG_SIZE;
   if (tombstone.length !== expectedLength) {
     throw new Error(`tombstone length ${tombstone.length} != ${expectedLength}`);
   }
-  if (tombstone[0] !== LINEAGE_DISSOLVED_TAG) {
-    throw new Error(`tombstone tag ${tombstone[0]} != LINEAGE_DISSOLVED(${LINEAGE_DISSOLVED_TAG})`);
+  if (tombstone[0] !== TOMBSTONE_BODY_VERSION) {
+    throw new Error(`tombstone body version ${tombstone[0]} != ${TOMBSTONE_BODY_VERSION}`);
+  }
+  if (tombstone[1] !== LINEAGE_DISSOLVED_TAG) {
+    throw new Error(`tombstone tag ${tombstone[1]} != LINEAGE_DISSOLVED(${LINEAGE_DISSOLVED_TAG})`);
   }
   const tombstoneView = new DataView(tombstone.buffer, tombstone.byteOffset);
-  const idLengthPrefix = tombstoneView.getUint16(1, true);
+  const idLengthPrefix = tombstoneView.getUint16(2, true);
   if (idLengthPrefix !== childId.length) {
     throw new Error(`tombstone id length ${idLengthPrefix} != ${childId.length}`);
   }
-  const tombstoneId = new TextDecoder().decode(tombstone.subarray(3, 3 + idLengthPrefix));
+  const tombstoneId = new TextDecoder().decode(tombstone.subarray(4, 4 + idLengthPrefix));
   if (tombstoneId !== childId) {
     throw new Error(`tombstone id "${tombstoneId}" != "${childId}"`);
   }
   // The u64le key-version stamp trails the id: a fresh (never-rotated)
   // parent stamps the spawn generation, 1.
-  const stampedVersion = tombstoneView.getBigUint64(3 + idLengthPrefix, true);
+  const stampedVersion = tombstoneView.getBigUint64(4 + idLengthPrefix, true);
   if (stampedVersion !== 1n) {
     throw new Error(`tombstone key-version stamp ${stampedVersion} != 1`);
+  }
+  // The signature region is scheme-tagged: secp256k1 (0x01) with the
+  // registry-exact 64-byte length, then the signature itself.
+  if (tombstone[tombstoneBodyLen] !== 0x01) {
+    throw new Error(`tombstone sig scheme ${tombstone[tombstoneBodyLen]} != ECDSA_SECP256K1(1)`);
+  }
+  if (tombstoneView.getUint32(tombstoneBodyLen + 1, true) !== CRABS_SIG_SIZE) {
+    throw new Error('tombstone sig length != 64');
   }
   // ECDSA r||s legitimately contains 0x00 bytes (~22% of sign runs), so
   // asserting any zero byte makes this smoke flaky. An all-zero 64-byte
   // region is effectively impossible for a real signature — mirror the
   // bindings/node smoke's all-zeros structural check.
   if (tombstone
-        .subarray(3 + idLengthPrefix + 8)
+        .subarray(tombstoneBodyLen + 5)
         .every(signatureByteValue => signatureByteValue === 0)) {
     throw new Error('tombstone signature is all zero bytes (not a real ECDSA)');
   }

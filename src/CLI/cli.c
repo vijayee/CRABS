@@ -2878,9 +2878,8 @@ static cli_result_e _machine_cmd_tombstone(cli_node_t* node,
 // child operator's authorized carriage). The op HANDLER, not the CLI,
 // verifies the parent's tombstone signature against the persisted parent
 // public key and flips the durable dissolved flag. The hex length is parsed
-// dynamically: a tombstone is 2 * (3 + strlen(child_id) + CRABS_SIG_SIZE)
-// hex chars — wider than any fixed read (the seal key's 64-char file idiom
-// would truncate it), and the file may carry whitespace.
+// dynamically: a tombstone is wider than any fixed read (the seal key's
+// 64-char file idiom would truncate it), and the file may carry whitespace.
 static cli_result_e _machine_cmd_accept_tombstone(cli_node_t* node,
                                                   const char* path) {
   if (node == NULL || !node->initialized || node->attr_machine == NULL)
@@ -2926,8 +2925,9 @@ static cli_result_e _machine_cmd_accept_tombstone(cli_node_t* node,
   size_t hex_len = strlen(hex_start);
   size_t decoded_len = hex_len / 2;
   // Size window mirrors the op handler's: one id character is the smallest
-  // honest tombstone (3 + 1 + CRABS_SIG_SIZE bytes), a safe id tops out at
-  // CRABS_DISSOLUTION_WIRE_MAX.
+  // honest tombstone (the legacy fixed-slot form, 3 + 1 + CRABS_SIG_SIZE
+  // bytes), a safe id tops out at CRABS_DISSOLUTION_WIRE_MAX (the tagged
+  // form reaches it with registry-exact PQ sig sizes).
   if (hex_len % 2 != 0 ||
       decoded_len < 3 + 1 + CRABS_SIG_SIZE ||
       decoded_len > (size_t)CRABS_DISSOLUTION_WIRE_MAX) {

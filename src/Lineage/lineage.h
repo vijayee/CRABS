@@ -601,44 +601,90 @@ crabs_error_e lineage_op_revoke_attestation(state_t* state, operation_t* op);
 // (see lineage_op_receive_dissolution).
 crabs_error_e lineage_op_dissolve(state_t* state, operation_t* op);
 
-// Off-chain dissolution proof: the parent machine's ECDSA signature over the
-// canonical tombstone bytes `u8 tag (= LINEAGE_DISSOLVED) + string16
-// child_id + u64le parent_key_version` — a third party can verify a child's
-// lineage was severed without the manifest being persisted anywhere. The
-// stamp (A11-4) binds the tombstone to the parent chain version at mint
-// time; delivery verifies tip-only (see lineage_op_receive_dissolution), so
-// a tombstone is re-issued under the current key whenever it is re-emitted
-// after a rotation. Honesty gate: the manifest entry must exist and
-// currently read DISSOLVED (signing a tombstone for a non-dissolved child
-// is a lie). Unknown child →
+// Tombstone body format version. The legacy tombstone wire had NO version
+// byte — its first byte was the v0x01 LINEAGE_DISSOLVED status tag itself.
+// DISAMBIGUATION RULE (pinned by tests): the leading byte partitions the
+// wire families — 0x01 (the lineage status tag range, 0x00–0x03) is the
+// LEGACY tombstone; 0x10 is the TAGGED tombstone; every other value is
+// structural garbage (CRABS_ERR_INVALID_PARAM). 0x10 is deliberately ABOVE
+// the entire lineage_status_e byte range so the two first-byte sets are
+// disjoint by construction — a legacy-tombstone-looking body can never be
+// misparsed as the tagged form and vice versa, and future tagged versions
+// count upward from 0x11.
+#define CRABS_DISSOLUTION_FORMAT_VERSION 0x10
+
+// Off-chain dissolution proof: the parent machine's node-identity signature
+// over the canonical tagged tombstone body. The tombstone wire carries its
+// own BODY FORMAT VERSION byte (see CRABS_DISSOLUTION_FORMAT_VERSION below);
+// the canonical body the signature covers is `u8 body_version (= 0x10) + u8
+// tag (= LINEAGE_DISSOLVED) + string16 child_id + u64le parent_key_version`,
+// and the after-body signature region carries its scheme tag — so a third
+// party can verify a child's lineage was severed without the manifest being
+// persisted anywhere. The key stamp (A11-4) binds the tombstone to the
+// parent chain version at mint time; delivery verifies tip-only (see
+// lineage_op_receive_dissolution), so a tombstone is re-issued under the
+// current key whenever it is re-emitted after a rotation. Honesty gate: the
+// manifest entry must exist and currently read DISSOLVED (signing a
+// tombstone for a non-dissolved child is a lie). Unknown child →
 // CRABS_ERR_RESOURCE_NOT_FOUND; not dissolved → CRABS_ERR_UNAUTHORIZED; no
 // node key / signing failure → CRABS_ERR_CRYPTOGRAPHIC_ERROR.
+//
+// Out surface: the parent's node identity signs, so the signature is
+// scheme-raw — *sig_scheme_out names the scheme (state_node_sig_scheme),
+// *signature_len_out receives the registry-exact size, and the bytes land in
+// signature_out (cap must fit that size, else CRABS_ERR_INVALID_PARAM).
+// scheme + length mirror Task 1's attestation conventions (registry-exact
+// sizes on every store path, no fixed secp slot).
 crabs_error_e lineage_sign_dissolution(state_t* parent, const char* child_id,
-                                       uint8_t signature_out[CRABS_SIG_SIZE]);
+                                       signature_scheme_e* sig_scheme_out,
+                                       uint8_t* signature_out, size_t cap,
+                                       uint32_t* signature_len_out);
 
-// Tombstone WIRE image: canonical body (`u8 tag (= LINEAGE_DISSOLVED) +
-// string16 child_id + u64le parent_key_version`, string length EXCLUDES the
-// NUL) + the 64-byte parent ECDSA signature appended — 3 + strlen(child_id)
-// + 8 + CRABS_SIG_SIZE bytes, no length prefix (the op pipeline already
-// transports payload_size). Worst case 3 + (CRABS_MAX_USER_ID - 1) + 8 +
-// CRABS_SIG_SIZE (a safe id keeps room for its NUL), which
-// CRABS_DISSOLUTION_WIRE_MAX bounds. This is the exact
-// byte sequence a __receive_dissolution__ op transports and verifies, so
-// delivery bytes can never drift from signing bytes. Writes *out_len and
-// returns CRABS_SUCCESS; the error surface and honesty gate are
+// Tombstone WIRE image. TWO versions exist, distinguished by the FIRST body
+// byte (the DISAMBIGUATION RULE — see CRABS_DISSOLUTION_FORMAT_VERSION):
+//
+// Legacy v1 (wire byte 0x01): `u8 tag (= LINEAGE_DISSOLVED) + string16
+// child_id + u64le parent_key_version` + the 64-byte parent secp256k1
+// signature appended — 3 + strlen(child_id) + 8 + CRABS_SIG_SIZE bytes, no
+// length prefix (the op pipeline already transports payload_size). The wire
+// byte 0x01 IS the v0x01 lineage status tag, so a legacy image can never be
+// mistaken for a versioned one.
+//
+// Tagged body version 0x10 (the current writer): `u8 body_version (= 0x10) +
+// u8 tag (= LINEAGE_DISSOLVED) + string16 child_id + u64le
+// parent_key_version` + `sig_scheme(1) + sig_len(4le) + sig bytes`
+// (registry-exact per crypto_dispatch_signature_size, up to
+// CRABS_MAX_SIG_SIZE). Worst case 1 + 3 + (CRABS_MAX_USER_ID - 1) + 8 +
+// CRABS_DISSOLUTION_SIG_TAG_BYTES + CRABS_MAX_SIG_SIZE, which
+// CRABS_DISSOLUTION_WIRE_MAX bounds (it is the LARGER of the two encodings).
+//
+// This is the exact byte sequence a __receive_dissolution__ op transports
+// and verifies, so delivery bytes can never drift from signing bytes. Writes
+// *out_len and returns CRABS_SUCCESS; the error surface and honesty gate are
 // lineage_sign_dissolution's exactly (manifest entry must currently read
 // DISSOLVED); a buffer smaller than the wire is CRABS_ERR_INVALID_PARAM.
-#define CRABS_DISSOLUTION_WIRE_MAX \
+#define CRABS_DISSOLUTION_WIRE_LEGACY_MAX \
   (3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_SIG_SIZE)
+#define CRABS_DISSOLUTION_SIG_TAG_BYTES (1 + sizeof(uint32_t))
+#define CRABS_DISSOLUTION_WIRE_TAGGED_MAX \
+  (1 + 3 + (CRABS_MAX_USER_ID - 1) + 8 + CRABS_DISSOLUTION_SIG_TAG_BYTES + \
+   CRABS_MAX_SIG_SIZE)
+#define CRABS_DISSOLUTION_WIRE_MAX \
+  (CRABS_DISSOLUTION_WIRE_TAGGED_MAX > CRABS_DISSOLUTION_WIRE_LEGACY_MAX \
+      ? CRABS_DISSOLUTION_WIRE_TAGGED_MAX \
+      : CRABS_DISSOLUTION_WIRE_LEGACY_MAX)
 crabs_error_e lineage_dissolution_serialize(state_t* parent,
                                             const char* child_id,
                                             uint8_t* out_buf, size_t buf_len,
                                             size_t* out_len);
 
-// payload = tombstone wire (lineage_dissolution_serialize's output). Runs on
+// payload = tombstone wire (either family: the legacy v1 fixed-slot form or
+// lineage_dissolution_serialize's tagged v0x10 output — the leading byte
+// disambiguates, see CRABS_DISSOLUTION_FORMAT_VERSION). Runs on
 // the CHILD: flips lineage_parent_dissolved to true durably after the
 // embedded tombstone proves the parent's decision. Refuses: missing/malformed
-// payload or a tombstone naming a different machine → CRABS_ERR_INVALID_PARAM
+// payload, an unknown leading byte, or a tombstone naming a different machine
+// → CRABS_ERR_INVALID_PARAM
 // (a validly-signed tombstone for ANOTHER machine is refused the same way —
 // the child_id check runs before verification cost); an unbound machine (no
 // parent binding → no parent public key to verify against) →
@@ -648,16 +694,20 @@ crabs_error_e lineage_dissolution_serialize(state_t* parent,
 // AUTHENTICITY MODEL — two independent proofs, neither sufficient alone: the
 // op pipeline already verified the submitting child admin's signature against
 // the "role:admin" policy, which authorizes CARRIAGE of the payload but says
-// nothing about its content; the tombstone's ECDSA over the canonical body
-// is the ONLY proof that the PARENT machine actually severed the lineage.
-// That proof is TIP-ONLY (A11-4): the body's parent_key_version stamp must
-// equal the accepted chain TIP's key_version AND the signature must verify
-// under the tip's key — a retired chain key (the spawn pin after a
-// rotation) can no longer deliver a dissolution, so a re-emitted tombstone
-// must be re-issued under the parent's current key. The op's attestations
-// play no part — a child admin carrying a forged parent "decision" must fail
-// on the parent signature, and a raw-but-unroutable parent signature needs
-// the authorized op carrier to reach the child machine at all.
+// nothing about its content; the tombstone's node-identity signature over the
+// canonical body is the ONLY proof that the PARENT machine actually severed
+// the lineage. That proof is TIP-ONLY (A11-4): the body's parent_key_version
+// stamp must equal the accepted chain TIP's key_version AND the signature
+// must verify under the tip's key — a retired chain key (the spawn pin after
+// a rotation) can no longer deliver a dissolution, so a re-emitted tombstone
+// must be re-issued under the parent's current key. Scheme-aware (tagged
+// bodies): the tombstone's declared scheme must be registry-exact AND equal
+// the chain TIP's tagged scheme with registry-exact key sizes — a legacy v1
+// tombstone is always secp256k1 and keeps the byte-exact secp tip gate. The
+// op's attestations play no part — a child admin carrying a forged parent
+// "decision" must fail on the parent signature, and a raw-but-unroutable
+// parent signature needs the authorized op carrier to reach the child
+// machine at all.
 crabs_error_e lineage_op_receive_dissolution(state_t* state, operation_t* op);
 
 // payload = a key transition record (lineage_key_rotate's output / the

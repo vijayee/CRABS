@@ -1616,10 +1616,12 @@ export interface Node {
   lineageAttest(childId: string, userId: string, attributes?: string): Buffer;
   /**
    * Off-chain dissolution proof for an already-DISSOLVED child: canonical
-   * tombstone body (u8 tag + string16 childId + u64le parent_key_version
-   * key-stamp) + 64-byte parent ECDSA over the body — the exact bytes a
-   * __receive_dissolution__ op transports. Honesty-gate refusals surface as
-   * typed errors (resource_not_found / unauthorized / cryptographic_error).
+   * tagged tombstone body (u8 body version 0x10 + u8 LINEAGE_DISSOLVED tag +
+   * string16 childId + u64le parent_key_version key-stamp) + the
+   * scheme-tagged parent signature (sig_scheme + sig_len + bytes) over the
+   * body — the exact bytes a __receive_dissolution__ op transports.
+   * Honesty-gate refusals surface as typed errors (resource_not_found /
+   * unauthorized / cryptographic_error).
    */
   lineageTombstone(childId: string): Buffer;
   /**

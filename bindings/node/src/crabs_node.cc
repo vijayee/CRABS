@@ -7179,14 +7179,15 @@ private:
     return Napi::Buffer<uint8_t>::Copy(env, wire, wire_len);
   }
 
-  // Off-chain dissolution proof for an already-DISSOLVED child: canonical
-  // tombstone body (`u8 LINEAGE_DISSOLVED tag + string16 childId + u64le
-  // parent_key_version key-stamp`) + the
-  // 64-byte parent ECDSA — the exact bytes a __receive_dissolution__ op
-  // transports. The honesty gate (never sign a tombstone for a live child)
-  // maps to typed errors: resource_not_found for an unknown child,
-  // unauthorized for a not-yet-dissolved one, cryptographic_error when the
-  // node key is missing or signing fails.
+  // Off-chain dissolution proof for an already-DISSOLVED child: tagged
+  // canonical tombstone body (`u8 body version 0x10 + u8 LINEAGE_DISSOLVED
+  // tag + string16 childId + u64le parent_key_version key-stamp`) + the
+  // scheme-tagged signature region (sig_scheme + sig_len + bytes; 64-byte
+  // secp256k1 for the default identity) — the exact bytes a
+  // __receive_dissolution__ op transports. The honesty gate (never sign a
+  // tombstone for a live child) maps to typed errors: resource_not_found for
+  // an unknown child, unauthorized for a not-yet-dissolved one,
+  // cryptographic_error when the node key is missing or signing fails.
   Napi::Value LineageTombstone(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsString())

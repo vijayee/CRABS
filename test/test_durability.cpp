@@ -1028,16 +1028,21 @@ TEST(TestDurability, DissolutionSurvivesRestartThroughTombstoneDelivery) {
   ASSERT_TRUE(test_read_saved_bytes(captured_path, captured_bytes));
   captured.assign(captured_bytes.begin(), captured_bytes.end());
   std::vector<uint8_t> tombstone_wire = test_extract_hex_wire(captured);
-  // v2 tombstone body: u8 tag + string16 child_id + u64le parent_key_version
-  // (A11-4 key-stamp) + the 64-byte parent signature.
+  // Tagged tombstone body (version 0x10): u8 body_version + u8 tag +
+  // string16 child_id + u64le parent_key_version (A11-4 key-stamp) + the
+  // scheme-tagged secp256k1 signature region.
+  const size_t tombstone_body_len = 4 + strlen("child-red") + 8;
   ASSERT_EQ(tombstone_wire.size(),
-            3 + strlen("child-red") + 8 + CRABS_SIG_SIZE);
-  EXPECT_EQ(tombstone_wire[0], (uint8_t)LINEAGE_DISSOLVED);
+            tombstone_body_len + CRABS_DISSOLUTION_SIG_TAG_BYTES +
+                CRABS_SIG_SIZE);
+  EXPECT_EQ(tombstone_wire[0], (uint8_t)CRABS_DISSOLUTION_FORMAT_VERSION);
+  EXPECT_EQ(tombstone_wire[1], (uint8_t)LINEAGE_DISSOLVED);
   EXPECT_TRUE(crypto_ecdsa_verify(parent_key_snapshot.public_key,
                                   tombstone_wire.data(),
-                                  tombstone_wire.size() - CRABS_SIG_SIZE,
+                                  tombstone_body_len,
                                   tombstone_wire.data() +
-                                      tombstone_wire.size() - CRABS_SIG_SIZE));
+                                      tombstone_body_len +
+                                      CRABS_DISSOLUTION_SIG_TAG_BYTES));
   char tombstone_hex_text[CRABS_DISSOLUTION_WIRE_MAX * 2 + 1];
   cli_bytes_to_hex(tombstone_wire.data(), tombstone_wire.size(),
                    tombstone_hex_text);

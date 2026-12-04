@@ -1788,10 +1788,11 @@ export interface Node {
   children(): ChildManifestView[];
   /** Issue a parent-signed attestation; returns the transport wire bytes. */
   attest(childId: string, userId: string, attributes: string): Uint8Array;
-  /** Mint a dissolution tombstone for a DISSOLVED child: canonical body
-   *  (u8 tag + string16 childId + u64le parent_key_version key-stamp) +
-   *  64-byte parent signature over the body, NO length
-   *  prefix. Throws when the child is unknown or not dissolved. */
+  /** Mint a dissolution tombstone for a DISSOLVED child: tagged canonical
+   *  body (u8 body version 0x10 + u8 tag + string16 childId + u64le
+   *  parent_key_version key-stamp) + the scheme-tagged signature (sig_scheme
+   *  + sig_len + bytes), NO length prefix. Throws when the child is unknown
+   *  or not dissolved. */
   lineageTombstone(childId: string): Uint8Array;
   /**
    * Rotate this machine's lineage parent key (lineage_key_rotate,
