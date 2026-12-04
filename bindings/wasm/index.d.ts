@@ -48,6 +48,15 @@ export interface CrabsHLC {
   formatted: string;
 }
 
+/**
+ * NOTE (frozen legacy — plan Task 7): the wasm KeyPair wrapper is the machine
+ * identity path and stays BYTE-EXACT 65-byte legacy (33-byte compressed
+ * secp256k1 public key + 32-byte scalar secret): publicKeyHex is ALWAYS 66
+ * hex chars, privateKeyHex ALWAYS 64. It does not grow scheme parameters —
+ * the scheme-generic MATERIAL surfaces are PqKeyMaterial producers
+ * (KeyEnvelope.generateSigningKeypair / Dispatch.keygen). See
+ * docs/superpowers/plans/2026-12-04-pq-bindings-parity.md Task 7.
+ */
 export interface KeyPair {
   publicKeyHex(): string;
   privateKeyHex(): string;
@@ -58,6 +67,35 @@ export namespace KeyPair {
   function generate(): Promise<KeyPair>;
   function fromPrivateHex(hex: string): Promise<KeyPair>;
   function derivePublicHex(hex: string): Promise<string>;
+}
+
+/**
+ * The scheme-tagged PQ/EC key MATERIAL shape — what the Task 2 keygen seams
+ * (KeyEnvelope.generateSigningKeypair / generateMlkem768Keypair) and the
+ * Task 4 Materializer (Dispatch.keygen) return. This is the NEW key surface:
+ * KeyPair stays frozen legacy (see that note); every scheme-tagged key
+ * material in the bindings flows through this documented shape.
+ *
+ * `scheme` echoes the Task 1 registry-map name ('mlkem768' for the KEM
+ * generator). publicKeyHex/secretKeyHex are plain hex with REGISTRY-EXACT
+ * lengths per scheme — validate on receipt if you persist:
+ *   'ecdsa-secp256k1' → publicKeyHex 66 / secretKeyHex 64 hex
+ *                       (33-byte compressed point / 32-byte scalar);
+ *   'ecdsa-p384'      → 98 / 96 hex (49-byte compressed point / 48-byte
+ *                       scalar);
+ *   'mldsa65'         → 3904 / 8064 hex (1952/4032-byte
+ *                       CRABS_MLDSA65_* blobs);
+ *   'mlkem768'        → 2368 / 4800 hex (1184/2400-byte ML-KEM-768 pk/sk).
+ * secretKeyHex IS THE KEY — a bearer instrument; the wasm staging buffers
+ * are zeroed before free, and the material must be treated as secret at rest.
+ */
+export type PqScheme =
+    'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65' | 'mlkem768';
+
+export interface PqKeyMaterial {
+  scheme: PqScheme;
+  publicKeyHex: string;
+  secretKeyHex: string;
 }
 
 /**
@@ -187,14 +225,13 @@ export namespace KeyEnvelope {
    */
   function generateSigningKeypair(
       scheme: 'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'):
-      Promise<{ scheme: string; publicKeyHex: string; secretKeyHex: string }>;
+      Promise<PqKeyMaterial>;
   /**
    * The recipient KEM material for hybrid-mlkem envelopes (1184-byte pk /
-   * 2400-byte sk). The secretKeyHex IS THE KEY — a bearer instrument.
+   * 2400-byte sk). `scheme` echoes 'mlkem768'. The secretKeyHex IS THE KEY —
+   * a bearer instrument.
    */
-  function generateMlkem768Keypair(): Promise<{
-    scheme: string; publicKeyHex: string; secretKeyHex: string;
-  }>;
+  function generateMlkem768Keypair(): Promise<PqKeyMaterial>;
 }
 
 /**
@@ -260,9 +297,10 @@ export type DispatchScheme =
  * signatures (the KeyEnvelope.generateSigningKeypair Task 2 shape);
  * secretKeyHex IS THE KEY — every secret staging is zeroed on every path.
  *
- * NOTE (frozen legacy): KeyPair is the machine identity path and stays
- * as-is — the legacy node-key surface does NOT grow scheme parameters;
- * this namespace is the scheme-generic MATERIAL surface.
+ * NOTE (frozen legacy — plan Task 7): KeyPair is the machine identity path
+ * and stays as-is — the legacy node-key surface does NOT grow scheme
+ * parameters; this namespace is the scheme-generic MATERIAL surface,
+ * returning PqKeyMaterial.
  *
  * Failure surfacing (the C seam contract): verify maps the wrong-signature
  * refusal codes to FALSE (a wrong signature is the ANSWER to the question)
@@ -284,9 +322,7 @@ export namespace Dispatch {
    * mldsa65 3904/8064). A raw numeric scheme canonicalizes to the name
    * when served.
    */
-  function keygen(scheme: DispatchScheme): Promise<{
-    scheme: string; publicKeyHex: string; secretKeyHex: string;
-  }>;
+  function keygen(scheme: DispatchScheme): Promise<PqKeyMaterial>;
   /**
    * Sign with a registry-exact secret key (secretKeyHex length pins per
    * scheme: 64 | 96 | 8064 hex). message — a UTF-8 string or a byte view
