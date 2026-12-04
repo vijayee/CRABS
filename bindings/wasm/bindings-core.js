@@ -1425,22 +1425,30 @@ class Dispatch {
       throw new TypeError(
           `${label}: message must be non-empty (the dispatch layer refuses empty messages uniformly)`);
     }
-    const secretKey = stageSecretHex(M, secretKeyHex, sizes.secretKey,
-                                     label, 'secretKeyHex');
-    const messagePtr = writeBytes(M, messageBytes);
-    const sigPtr = M._malloc(sizes.signature);
-    const sigLenPtr = M._malloc(4);
+    // ALL staging happens INSIDE the try: an OOM throw mid-staging must
+    // still run the finally (zero the staged sk, free what already staged).
+    // Pointers start NULLed and the finally guards on them, so a throw
+    // before `secretKey` is assigned never wipes the heap base.
+    let secretKey = 0;
+    let messagePtr = 0;
+    let sigPtr = 0;
+    let sigLenPtr = 0;
     try {
+      secretKey = stageSecretHex(M, secretKeyHex, sizes.secretKey,
+                                 label, 'secretKeyHex');
+      messagePtr = writeBytes(M, messageBytes).ptr;
+      sigPtr = M._malloc(sizes.signature);
+      sigLenPtr = M._malloc(4);
       const rc = M._crabs_wasm_dispatch_sign(
           sizes.schemeId, secretKey, sizes.secretKey,
-          messagePtr.ptr, messageBytes.length, sigPtr, sizes.signature, sigLenPtr);
+          messagePtr, messageBytes.length, sigPtr, sizes.signature, sigLenPtr);
       if (rc !== 0) throw crabsError(rc, label);
       const signatureLen = M.getValue(sigLenPtr, 'i32');
       return hexEncode(M.HEAPU8.subarray(sigPtr, sigPtr + signatureLen), signatureLen);
     } finally {
       // Secret key bytes never linger in the module heap past the call.
-      M.HEAPU8.fill(0, secretKey, sizes.secretKey);
-      freeAll(M, secretKey, messagePtr.ptr, sigPtr, sigLenPtr);
+      if (secretKey) M.HEAPU8.fill(0, secretKey, sizes.secretKey);
+      freeAll(M, secretKey, messagePtr, sigPtr, sigLenPtr);
     }
   }
 
@@ -1457,15 +1465,21 @@ class Dispatch {
       throw new TypeError(
           `${label}: message must be non-empty (the dispatch layer refuses empty messages uniformly)`);
     }
-    const publicKey = stageSecretHex(M, publicKeyHex, sizes.publicKey,
-                                     label, 'publicKeyHex');
-    const signature = stageSecretHex(M, signatureHex, sizes.signature,
-                                     label, 'signatureHex');
-    const messagePtr = writeBytes(M, messageBytes);
+    // ALL staging happens INSIDE the try (same discipline as sign — the pk /
+    // signature are non-secret, but the finally must still run on an OOM
+    // throw mid-staging).
+    let publicKey = 0;
+    let signature = 0;
+    let messagePtr = 0;
     try {
+      publicKey = stageSecretHex(M, publicKeyHex, sizes.publicKey,
+                                 label, 'publicKeyHex');
+      signature = stageSecretHex(M, signatureHex, sizes.signature,
+                                 label, 'signatureHex');
+      messagePtr = writeBytes(M, messageBytes).ptr;
       const rc = M._crabs_wasm_dispatch_verify(
           sizes.schemeId, publicKey, sizes.publicKey,
-          messagePtr.ptr, messageBytes.length, signature, sizes.signature);
+          messagePtr, messageBytes.length, signature, sizes.signature);
       if (rc === 0) return true;
       // A wrong signature is a REFUSAL CODE, per-scheme (see the constants
       // above): false, never a thrown error.
@@ -1476,7 +1490,7 @@ class Dispatch {
     } finally {
       // Public keys/signatures are publishable material but cost nothing to
       // wipe alongside the shared staging discipline.
-      freeAll(M, publicKey, signature, messagePtr.ptr);
+      freeAll(M, publicKey, signature, messagePtr);
     }
   }
 
