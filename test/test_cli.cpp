@@ -3019,3 +3019,89 @@ TEST(ShellTokenizer, SingleQuotesAndMixedArgs) {
   EXPECT_FALSE(should_exit);
   cli_node_destroy(node);
 }
+
+// ============================================================
+// P2 Task 5: opt-in node identity scheme (--node-key-scheme)
+// ============================================================
+// The CLI default node key STAYS secp256k1 (behavior-preserving: the
+// fixed-wire artifact families — attestations, tombstones, genesis
+// signatures, key envelopes — refuse non-secp256k1 identities). The opt-in
+// schemes mint through the dispatch layer, sign ops through the scheme-tagged
+// keyring custody, and persist a scheme-tagged snapshot trailer.
+
+TEST_F(TestCLI, InitNodeKeySchemeP384OperatesAndSaves) {
+  char* init_argv[] = {(char*)"crabs_node", (char*)"init", (char*)"admin",
+                       (char*)"--node-key-scheme", (char*)"p384"};
+  ASSERT_EQ(cli_dispatch(node, 5, init_argv), CLI_OK);
+  ASSERT_TRUE(node->initialized);
+  state_t* state = &node->attr_machine->base_state;
+  EXPECT_TRUE(state_node_key_is_scheme(state, ECDSA_P384));
+  // Identity-derived write scheme: the state's runtime crypto config reads
+  // the identity scheme on the sig side.
+  EXPECT_EQ(state_get_crypto_config(state)->sig_write_scheme, ECDSA_P384);
+  // Non-secp bootstrap admin: no legacy fixed-slot key material, identity
+  // resolved through the keyring (attribute_machine_create_ex convention).
+  user_t* admin = attribute_machine_find_user(node->attr_machine, "admin");
+  ASSERT_NE(admin, nullptr);
+  bool keyring_carries_identity = false;
+  for (user_key_t* entry = admin->keys; entry != NULL; entry = entry->next) {
+    if (entry->scheme == ECDSA_P384 && entry->status == KEY_ACTIVE) {
+      keyring_carries_identity = true;
+    }
+  }
+  EXPECT_TRUE(keyring_carries_identity);
+
+  // Admin ops sign with the P-384 custody and execute through the machine.
+  EXPECT_EQ(cli_cmd_policy_add(node, "pq_cli_policy", "role:admin"), CLI_OK);
+  EXPECT_NE(state_find_policy(state, "pq_cli_policy"), nullptr);
+
+  // Save: the node-key-signed snapshot carries the P-384 trailer.
+  ASSERT_TRUE(_apply_test_seal_key(node));
+  const char* snapshot_path = "/tmp/crabs_test_p384_node_state.bin";
+  ASSERT_EQ(cli_node_save(node, snapshot_path), CLI_OK);
+  FILE* snapshot_file = fopen(snapshot_path, "rb");
+  ASSERT_NE(snapshot_file, nullptr);
+  std::vector<uint8_t> snapshot_bytes;
+  int snapshot_byte;
+  while ((snapshot_byte = fgetc(snapshot_file)) != EOF) {
+    snapshot_bytes.push_back((uint8_t)snapshot_byte);
+  }
+  fclose(snapshot_file);
+  unlink(snapshot_path);
+  ASSERT_GT(snapshot_bytes.size(), (size_t)0);
+  crabs_state_signature_view_t trailer;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(snapshot_bytes.data(),
+                                              snapshot_bytes.size(), &trailer));
+  EXPECT_EQ(trailer.sig_scheme, (uint8_t)ECDSA_P384);
+}
+
+TEST_F(TestCLI, InitNodeKeySchemeMldsa65Operates) {
+  char* init_argv[] = {(char*)"crabs_node", (char*)"init", (char*)"admin",
+                       (char*)"--node-key-scheme", (char*)"mldsa65"};
+  ASSERT_EQ(cli_dispatch(node, 5, init_argv), CLI_OK);
+  ASSERT_TRUE(node->initialized);
+  state_t* state = &node->attr_machine->base_state;
+  EXPECT_TRUE(state_node_key_is_scheme(state, DILITHIUM_3));
+  EXPECT_EQ(state_get_crypto_config(state)->sig_write_scheme, DILITHIUM_3);
+  EXPECT_EQ(cli_cmd_policy_add(node, "pq_cli_policy", "role:admin"), CLI_OK);
+  EXPECT_NE(state_find_policy(state, "pq_cli_policy"), nullptr);
+}
+
+TEST_F(TestCLI, InitNodeKeySchemeRefusals) {
+  // Unknown scheme word -> args error, node stays uninitialized.
+  char* unknown_scheme_argv[] = {(char*)"crabs_node", (char*)"init",
+                                 (char*)"admin", (char*)"--node-key-scheme",
+                                 (char*)"rsa15"};
+  EXPECT_EQ(cli_dispatch(node, 5, unknown_scheme_argv), CLI_ERR_ARGS);
+  EXPECT_FALSE(node->initialized);
+  // Missing scheme value -> args error.
+  char* missing_value_argv[] = {(char*)"crabs_node", (char*)"init",
+                                (char*)"admin", (char*)"--node-key-scheme"};
+  EXPECT_EQ(cli_dispatch(node, 4, missing_value_argv), CLI_ERR_ARGS);
+  EXPECT_FALSE(node->initialized);
+  // Unknown option -> args error.
+  char* unknown_option_argv[] = {(char*)"crabs_node", (char*)"init",
+                                 (char*)"admin", (char*)"--bogus"};
+  EXPECT_EQ(cli_dispatch(node, 4, unknown_option_argv), CLI_ERR_ARGS);
+  EXPECT_FALSE(node->initialized);
+}

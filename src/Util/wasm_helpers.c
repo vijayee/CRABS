@@ -475,12 +475,31 @@ crabs_error_e crabs_wasm_sign_operation(attribute_machine_t* am, operation_t* op
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (!ser) return CRABS_ERR_SERIALIZATION_ERROR;
   // Sign into a stack buffer, then store on the op's heap signature block
-  // (op-wire v7). The signing bytes and the resulting 64-byte ECDSA signature
-  // are unchanged from the pre-v7 behavior.
+  // (op-wire v7). P2 Task 5: the signing PRIMITIVE travels through the
+  // scheme dispatcher instead of calling crypto_ecdsa_sign directly — for
+  // ECDSA_SECP256K1 the dispatcher resolves to that same function/primitive
+  // and the same 64-byte raw r||s wire shape as the pre-v7 behavior (ECDSA
+  // nonces are randomized, so consecutive signatures differ while each stays
+  // verifiable — pinned by TestIdentityDispatch.DispatchEcdsaMatchesLegacy
+  // EcdsaSign's cross-verification). This private_key surface stays the fixed 32-byte
+  // secp256k1 form because wasm machines mint legacy secp256k1 identities
+  // (binding byte-compat — see _wasm_node_create_configured); a v20 wasm
+  // identity of another scheme keeps refusing at the sign_with_node_key gate
+  // below rather than mis-signing with a wrong-size secret.
   uint8_t signature[CRABS_SIG_SIZE];
-  crabs_error_e rc = crypto_ecdsa_sign(private_key, ser->data, ser->len, signature);
+  uint32_t signature_len = 0;
+  crabs_error_e rc = crypto_dispatch_sign(
+      ECDSA_SECP256K1,
+      private_key, crypto_dispatch_secret_key_size(ECDSA_SECP256K1),
+      ser->data, (uint32_t)ser->len,
+      signature, sizeof(signature), &signature_len);
+  if (rc == CRABS_SUCCESS && signature_len != CRABS_SIG_SIZE) {
+    // Defensive: the dispatcher guarantees the registry-exact size; the op
+    // block and the legacy verify path both assume the secp256k1 slot.
+    rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
   if (rc == CRABS_SUCCESS) {
-    rc = operation_signature_set(op, signature, CRABS_SIG_SIZE);
+    rc = operation_signature_set(op, signature, signature_len);
   }
   OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
   serialized_buffer_destroy(ser);

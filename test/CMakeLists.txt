@@ -37,6 +37,7 @@ if (BUILD_TESTING)
         test_crypto_config.cpp
         test_sig_mldsa.cpp
         test_crypto_dispatch.cpp
+        test_identity_e2e.cpp
         test_keyring.cpp
         test_key_ops.cpp
         test_scheme_verify.cpp

@@ -1557,6 +1557,10 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
     child_state->config.allow_force_unlock = true;
     child_state->max_occurrences_per_tick =
         CRABS_SCHEDULER_DEFAULT_MAX_OCCURRENCES_PER_TICK;
+    // P2 Task 5: the embedded base_state never runs state_create — seed the
+    // same runtime-only crypto selection default that attribute machines get
+    // at construction (never serialized; a reload re-seeds it).
+    child_state->crypto_config = crypto_config_default();
     strncpy(child_state->config.bootstrap_admin, blueprint->bootstrap_admin,
             CRABS_MAX_USER_ID - 1);
     child_state->attr_machine = parent->attr_machine;

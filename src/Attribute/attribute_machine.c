@@ -270,8 +270,33 @@ static bool _is_safe_attr_value(const char* value) {
 // Attribute Machine Lifecycle
 // ============================================================
 
-attribute_machine_t* attribute_machine_create(const char* admin_id, const uint8_t admin_pk[33]) {
+// Shared machine construction (P2 Task 5): the legacy fixed-33 entry point
+// keeps its historical PERMISSIVE copy semantics (older hosts/tests hand it
+// a dummy admin public key that is not necessarily on the curve — that slot
+// is a wire shape, and fail-closing it here would break them), while the
+// scheme-generic ex entry point validates the advertised identity against
+// the registry before anything is built.
+static attribute_machine_t* _attribute_machine_create_impl(
+    const char* admin_id,
+    signature_scheme_e sig_scheme,
+    const uint8_t* admin_pk,
+    uint32_t admin_pk_len,
+    bool validate_admin_pk) {
   if (admin_id == NULL || admin_pk == NULL) return NULL;
+  if (sig_scheme != ECDSA_SECP256K1 && sig_scheme != DILITHIUM_3 &&
+      sig_scheme != ECDSA_P384) {
+    // Only registry-seeded schemes can construct a machine identity; an
+    // unknown/foreign id would produce a keyring entry the dispatcher can
+    // never verify against.
+    return NULL;
+  }
+  if (validate_admin_pk &&
+      (admin_pk_len != crypto_dispatch_public_key_size(sig_scheme) ||
+       !crypto_dispatch_validate_public_key(sig_scheme, admin_pk,
+                                            admin_pk_len))) {
+    return NULL;
+  }
+  if (!validate_admin_pk && admin_pk_len != 33) return NULL;
 
   attribute_machine_t* am = get_clear_memory(sizeof(attribute_machine_t));
   if (am == NULL) return NULL;
@@ -288,6 +313,10 @@ attribute_machine_t* attribute_machine_create(const char* admin_id, const uint8_
   // field value 0 reads as "unlimited").
   am->base_state.max_occurrences_per_tick =
       CRABS_SCHEDULER_DEFAULT_MAX_OCCURRENCES_PER_TICK;
+  // P2 Task 5: the runtime-only crypto selection always starts at the
+  // default (the embedded base_state never runs state_create); installing
+  // the node identity later syncs its sig_write_scheme.
+  am->base_state.crypto_config = crypto_config_default();
 
   am->users = NULL;
   am->user_count = 0;
@@ -310,7 +339,14 @@ attribute_machine_t* attribute_machine_create(const char* admin_id, const uint8_
   }
 
   strncpy(admin->user_id, admin_id, CRABS_MAX_USER_ID - 1);
-  memcpy(admin->public_key, admin_pk, 33);
+  // P2 Task 5: only the secp256k1 form has a legacy wire slot. A non-secp
+  // bootstrap admin keeps the slot zero-filled and carries its identity in
+  // the keyring (the register_user_ex convention) so the scheme-aware verify
+  // path resolves it; the legacy fixed-slot op path stays unused for those
+  // machines by construction.
+  if (sig_scheme == ECDSA_SECP256K1) {
+    memcpy(admin->public_key, admin_pk, 33);
+  }
   admin->status = USER_ACTIVE;
   admin->key_version = 1;
   admin->created_at = 0;
@@ -325,11 +361,46 @@ attribute_machine_t* attribute_machine_create(const char* admin_id, const uint8_
   admin->attributes[0].expires_at = 0;
   admin->attribute_count = 1;
 
+  // Non-secp bootstrap admin: register the identity as the keyring's
+  // bootstrap default key (first key becomes the default). Validation has
+  // already passed, so user_key_register's per-scheme gate re-runs only as
+  // defence in depth.
+  if (sig_scheme != ECDSA_SECP256K1) {
+    const crabs_error_e key_status = user_key_register(
+        admin, CRABS_USER_BOOTSTRAP_KEY_ID, sig_scheme, admin_pk, admin_pk_len,
+        NULL);
+    if (key_status != CRABS_SUCCESS) {
+      user_destroy(admin);
+      crypto_abe_master_key_destroy(am->base_state.abe_mk);
+      free(am);
+      return NULL;
+    }
+  }
+
   am->users = admin;
   am->user_count = 1;
   am->base_state.version = 1;
 
   return am;
+}
+
+attribute_machine_t* attribute_machine_create(const char* admin_id,
+                                              const uint8_t admin_pk[33]) {
+  // Legacy entry point: fixed 33-byte secp256k1 shape, permissive copy (see
+  // _attribute_machine_create_impl). No keyring key is installed, preserving
+  // the historical admin shape the R7-04 legacy op path expects.
+  return _attribute_machine_create_impl(admin_id, ECDSA_SECP256K1, admin_pk, 33,
+                                        false);
+}
+
+attribute_machine_t* attribute_machine_create_ex(const char* admin_id,
+                                                 signature_scheme_e sig_scheme,
+                                                 const uint8_t* admin_pk,
+                                                 uint32_t admin_pk_len) {
+  // Scheme-generic entry point: the advertised identity must be a real,
+  // dispatch-verifiable key for the scheme before the machine exists.
+  return _attribute_machine_create_impl(admin_id, sig_scheme, admin_pk,
+                                        admin_pk_len, true);
 }
 
 // Teardown for a single user record: temporary attributes, keyring, record.

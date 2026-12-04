@@ -347,6 +347,9 @@ state_t* state_create(void) {
   state->node_identity.public_key = NULL;
   state->node_identity.public_key_len = 0;
   state->node_identity.sig_scheme = SCHEME_UNSPECIFIED;
+  // P2 Task 5: process-local crypto selection — fresh default on every
+  // materialization; never serialized (reload re-seeds here).
+  state->crypto_config = crypto_config_default();
   state->node_key_valid = false;
   // Snapshot v20 parent-binding key: unbound until spawn stamps the scheme-
   // tagged pin (lineage_parent_public_key is inline storage — no heap pin).
@@ -441,6 +444,25 @@ void state_destroy(state_t* state) {
   free(state);
 }
 
+void state_set_crypto_config(state_t* state, const crypto_config_t* config) {
+  if (state == NULL || config == NULL) return;
+  // Runtime-only (never serialized): a wholesale swap is safe — machine
+  // materializations always run before/without this setter, so there is no
+  // heap ownership to release.
+  state->crypto_config = *config;
+  // The sig write side is identity-derived once an identity exists: an
+  // explicit config cannot demand a scheme the node key cannot wield.
+  if (state->node_key_valid) {
+    state->crypto_config.sig_write_scheme =
+        (signature_scheme_e)state->node_identity.sig_scheme;
+  }
+}
+
+const crypto_config_t* state_get_crypto_config(const state_t* state) {
+  if (state == NULL) return NULL;
+  return &state->crypto_config;
+}
+
 void state_node_identity_cleanse(node_identity_t* identity) {
   if (identity == NULL) return;
   if (identity->private_key != NULL) {
@@ -496,6 +518,12 @@ crabs_error_e state_set_node_key_ex(state_t* state,
   state->node_identity.public_key_len = public_key_len;
   state->node_identity.sig_scheme = (uint8_t)sig_scheme;
   state->node_key_valid = true;
+  // P2 Task 5: the op-signing write scheme follows the identity — the SAME
+  // key signs ops and snapshot trailers, so the config's earlier
+  // sig_write_scheme value (default P-384 or an operator pin) is overwritten
+  // here. Envelope/content config fields are untouched. This is the ONE
+  // place identities are installed, so config and identity can never drift.
+  state->crypto_config.sig_write_scheme = sig_scheme;
   return CRABS_SUCCESS;
 }
 

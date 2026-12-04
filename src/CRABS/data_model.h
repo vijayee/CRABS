@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include "crabs.h"
 #include "../Crypto/sig_scheme.h"
+#include "../Crypto/crypto_config.h"    // crypto_config_t (state_t.crypto_config)
 #include "../Crypto/crypto_dispatch.h"  // CRABS_MAX_PUBLIC_KEY (identity wire ceilings)
 #include "../HLC/hlc.h"
 
@@ -541,6 +542,16 @@ typedef struct state_t {
   // state_set_node_key entry point) survive behind the heap identity — read
   // through the state_node_* accessors, never by struct-field reach-in.
   node_identity_t node_identity;      // scheme-raw keys; heap-owned (cleanse+free on destroy)
+  // Process-local cryptography selection (P2 Task 5, spec 2026-12-03 PQC
+  // design §config): what NEW ops/envelopes/signatures this machine WRITES.
+  // Runtime state — NEVER serialized (no serializer touches this field; the
+  // wire formats are self-describing via format_version + enc_alg/scheme
+  // tags, and a reload re-seeds the default through state_create). The sig
+  // write side is IDENTITY-DERIVED: state_set_node_key[_ex] overwrites
+  // sig_write_scheme with the installed identity's scheme, because the node
+  // key is the machine's op-signing authority — a config demanding a scheme
+  // the carried key cannot wield would produce unverifiable ops.
+  crypto_config_t crypto_config;
   bool    node_key_valid;             // Whether node keys are initialized
   void*   last_refresh_envelope;      // Last key refresh envelope (key_envelope_t*, §11.3)
   // v1.4: Operation type definitions (§7)
@@ -810,6 +821,17 @@ void         state_set_time_source(state_t* state, void* time_source_ops);
 crabs_error_e state_set_node_key(state_t* state,
                                   const uint8_t private_key[32],
                                   const uint8_t public_key[33]);
+
+// P2 Task 5: process-local crypto selection for this machine (what the
+// machine WRITES: envelope alg, content alg, signature scheme). NOT
+// serialized anywhere — every state materialization (state_create, the
+// attribute-machine shells, reload) seeds crypto_config_default(). A NULL
+// config replaces nothing and leaves the current value intact.
+void state_set_crypto_config(state_t* state, const crypto_config_t* config);
+// Borrowed pointer into the state's embedded config (lives as long as the
+// state). NULL on a NULL state; a freshly created state always carries the
+// default, so a non-NULL state never reads back NULL here.
+const crypto_config_t* state_get_crypto_config(const state_t* state);
 
 // Snapshot v20: scheme-generic node identity install. Both buffers must be
 // the EXACT registry sizes for the scheme (crypto_dispatch_*_size) and the

@@ -132,6 +132,24 @@ typedef struct attribute_machine_t {
 // Attribute Machine Lifecycle
 // ============================================================
 attribute_machine_t* attribute_machine_create(const char* admin_id, const uint8_t admin_pk[33]);
+// P2 Task 5: scheme-generic machine construction for a bootstrap admin whose
+// registered identity is NOT the legacy fixed 33-byte secp256k1 form (e.g. a
+// CLI machine minted with --node-key-scheme p384). admin_pk must be the
+// EXACT registry size for sig_scheme AND pass the scheme's native validation
+// (crypto_dispatch_validate_public_key) — NULL on any mismatch or unknown
+// scheme. For ECDSA_SECP256K1 the identity is installed in the legacy
+// user_t.public_key[33] slot with an EMPTY keyring (identical shape to
+// attribute_machine_create); for any other scheme the fixed slot stays
+// zeroed and the identity is installed as the admin's keyring default key
+// (CRABS_USER_BOOTSTRAP_KEY_ID, the register_user_ex convention), so
+// scheme-aware op verification resolves it through the keyring. Either way
+// the new machine's runtime-only state carries crypto_config_default() (and
+// installing the admin's identity as the state node key later syncs
+// crypto_config.sig_write_scheme — see state_set_node_key_ex).
+attribute_machine_t* attribute_machine_create_ex(const char* admin_id,
+                                                 signature_scheme_e sig_scheme,
+                                                 const uint8_t* admin_pk,
+                                                 uint32_t admin_pk_len);
 void                  attribute_machine_destroy(attribute_machine_t* am);
 // Teardown for a SINGLE user record: frees its keyring and temporary
 // attribute list, then the record itself. The shared body of

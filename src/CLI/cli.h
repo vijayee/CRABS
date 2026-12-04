@@ -40,7 +40,16 @@ typedef enum {
 
 typedef struct {
   char             user_id[CRABS_MAX_USER_ID];
+  // Legacy secp256k1 custody (fixed keypair shape). NULL for a non-secp entry.
   ecdsa_keypair_t* key;
+  // P2 Task 5: scheme-tagged custody for non-secp256k1 signer keys (the
+  // bootstrap admin of a --node-key-scheme p384/mldsa65 machine). The
+  // scheme-raw secret is a heap deep-copy (cleansed + freed by
+  // cli_node_destroy); sig_scheme is ECDSA_SECP256K1 whenever scheme_sk is
+  // NULL.
+  signature_scheme_e sig_scheme;
+  uint8_t*           scheme_sk;
+  uint32_t           scheme_sk_len;
 } cli_user_key_t;
 
 typedef struct {
@@ -105,6 +114,15 @@ cli_result_e cli_node_add_user_key(cli_node_t* node, const char* user_id,
                                      ecdsa_keypair_t* key);
 // Look up a user's custodied signing key (NULL if none).
 ecdsa_keypair_t* cli_node_get_user_key(cli_node_t* node, const char* user_id);
+// P2 Task 5: add scheme-tagged custody for a non-secp256k1 signer (the
+// scheme-raw secret is deep-copied and cleansed on release). Refuses secp
+// scheme ids here — use cli_node_add_user_key for the fixed keypair shape —
+// and any unknown scheme or length that is not the scheme's registry-exact
+// secret size.
+cli_result_e cli_node_add_user_key_ex(cli_node_t* node, const char* user_id,
+                                      signature_scheme_e sig_scheme,
+                                      const uint8_t* signing_key,
+                                      uint32_t signing_key_len);
 
 // ============================================================
 // Node Lifecycle
@@ -112,6 +130,18 @@ ecdsa_keypair_t* cli_node_get_user_key(cli_node_t* node, const char* user_id);
 cli_node_t* cli_node_create(void);
 void        cli_node_destroy(cli_node_t* node);
 cli_result_e cli_node_init(cli_node_t* node, const char* admin_id);
+// P2 Task 5: mint the node identity in a chosen signature scheme. The
+// secp256k1 variant is exactly cli_node_init (behavior preserved: legacy
+// keypair, fixed-slot bootstrap admin, empty admin keyring). A p384/mldsa65
+// scheme mints through the dispatch layer and installs the identity via
+// attribute_machine_create_ex + state_set_node_key_ex, which also syncs the
+// state's crypto_config.sig_write_scheme to the identity scheme. NOTE the
+// documented secp256k1 boundary of the fixed-wire artifact families
+// (attestations, dissolution tombstones, genesis signatures, key envelopes):
+// a non-secp256k1 identity rotates/snapshots/signs OPS but cannot mint those
+// artifacts (attestation_create and friends refuse fail-closed).
+cli_result_e cli_node_init_ex(cli_node_t* node, const char* admin_id,
+                              signature_scheme_e node_key_scheme);
 cli_result_e cli_node_load(cli_node_t* node, const char* path);
 // Audit L-l: restore node-key custody after a load. cli_node_load generates a
 // fresh, unrelated node key, so the node cannot sign for the bootstrap admin

@@ -186,9 +186,17 @@ void cli_node_destroy(cli_node_t* node) {
   if (node->abe_mk != NULL) crypto_abe_master_key_destroy(node->abe_mk);
   // Free per-user custodied keys, skipping the admin key (node_key), which
   // is freed separately below (the admin keyring entry aliases node_key).
+  // P2 Task 5: scheme-tagged heap custody cleanses its raw secret.
   for (uint32_t i = 0; i < node->keyring_count; i++) {
     if (node->keyring[i].key != NULL && node->keyring[i].key != node->node_key) {
       crypto_ecdsa_keypair_destroy(node->keyring[i].key);
+    }
+    if (node->keyring[i].scheme_sk != NULL) {
+      OPENSSL_cleanse(node->keyring[i].scheme_sk, node->keyring[i].scheme_sk_len);
+      free(node->keyring[i].scheme_sk);
+      node->keyring[i].scheme_sk = NULL;
+      node->keyring[i].scheme_sk_len = 0;
+      node->keyring[i].sig_scheme = SCHEME_UNSPECIFIED;
     }
   }
   if (node->node_key != NULL) crypto_ecdsa_keypair_destroy(node->node_key);
@@ -255,6 +263,16 @@ static void _cli_apply_time_source(cli_node_t* node) {
 }
 
 cli_result_e cli_node_init(cli_node_t* node, const char* admin_id) {
+  // Legacy entry point: behavior-preserving secp256k1 mint (P2 Task 5; the
+  // default node key scheme STAYS secp256k1 because the fixed-wire artifact
+  // families — attestations, tombstones, genesis signatures, key envelopes —
+  // refuse non-secp256k1 identities, so a P-384 default would silently break
+  // the rotate/attest workflows existing CLI machines rely on).
+  return cli_node_init_ex(node, admin_id, ECDSA_SECP256K1);
+}
+
+cli_result_e cli_node_init_ex(cli_node_t* node, const char* admin_id,
+                              signature_scheme_e node_key_scheme) {
   if (node == NULL || admin_id == NULL) return CLI_ERR_ARGS;
   if (node->initialized) return CLI_ERR_ARGS;
 
@@ -262,31 +280,102 @@ cli_result_e cli_node_init(cli_node_t* node, const char* admin_id) {
   // generates the one live ABE master key on base_state.abe_mk; keeping a
   // node-level copy would create a second, unrelated MSK domain (envelope
   // creation and op verification would disagree about the keyspace).
-  // Generate node ECDSA keypair
-  node->node_key = crypto_ecdsa_generate();
-  if (node->node_key == NULL) return CLI_ERR_EXEC;
+  if (node_key_scheme == ECDSA_SECP256K1) {
+    // Legacy shape: ecdsa keypair custody, fixed-slot bootstrap admin with an
+    // EMPTY keyring (the R7-04 legacy op path stays usable).
+    node->node_key = crypto_ecdsa_generate();
+    if (node->node_key == NULL) return CLI_ERR_EXEC;
 
-  // Create attribute machine with admin
-  node->attr_machine = attribute_machine_create(admin_id, node->node_key->public_key);
-  if (node->attr_machine == NULL) {
-    crypto_ecdsa_keypair_destroy(node->node_key);
-    node->node_key = NULL;
-    return CLI_ERR_EXEC;
+    node->attr_machine = attribute_machine_create(admin_id, node->node_key->public_key);
+    if (node->attr_machine == NULL) {
+      crypto_ecdsa_keypair_destroy(node->node_key);
+      node->node_key = NULL;
+      return CLI_ERR_EXEC;
+    }
+
+    // Wire up back-pointer so state_machine_execute can find the attribute machine
+    node->attr_machine->base_state.attr_machine = node->attr_machine;
+
+    // Set node key on state for envelope signing. This also syncs the state's
+    // runtime crypto_config.sig_write_scheme to the identity scheme.
+    crabs_error_e err = state_set_node_key(&node->attr_machine->base_state,
+                                             node->node_key->private_key,
+                                             node->node_key->public_key);
+    if (err != CRABS_SUCCESS) return CLI_ERR_EXEC;
+
+    // Custody the bootstrap admin's signing key under their user id so the
+    // CLI signs admin operations with the admin's key (audit M-17).
+    cli_node_add_user_key(node, admin_id, node->node_key);
+  } else {
+    // P2 Task 5 opt-in shape (p384|mldsa65): mint through the dispatch layer
+    // and validate the advertised identity before anything is custodyed. The
+    // bootstrap admin is registered WITHOUT the legacy fixed slot (zeroed) —
+    // its identity lives in the keyring, so admin ops sign scheme-tagged and
+    // verify through the v2 scheme-aware path.
+    const uint32_t scheme_sk_len = crypto_dispatch_secret_key_size(node_key_scheme);
+    const uint32_t scheme_pk_len = crypto_dispatch_public_key_size(node_key_scheme);
+    if (scheme_sk_len == 0 || scheme_pk_len == 0) return CLI_ERR_ARGS;
+    uint8_t* secret_key = get_memory(scheme_sk_len);
+    uint8_t* public_key = get_memory(scheme_pk_len);
+    if (secret_key == NULL || public_key == NULL) {
+      if (secret_key != NULL) {
+        OPENSSL_cleanse(secret_key, scheme_sk_len);
+        free(secret_key);
+      }
+      free(public_key);
+      return CLI_ERR_EXEC;
+    }
+    uint32_t minted_sk_len = 0;
+    uint32_t minted_pk_len = 0;
+    crabs_error_e mint_err = crypto_dispatch_keygen(
+        node_key_scheme,
+        public_key, scheme_pk_len, &minted_pk_len,
+        secret_key, scheme_sk_len, &minted_sk_len);
+    if (mint_err != CRABS_SUCCESS ||
+        minted_sk_len != crypto_dispatch_secret_key_size(node_key_scheme) ||
+        minted_pk_len != crypto_dispatch_public_key_size(node_key_scheme)) {
+      OPENSSL_cleanse(secret_key, scheme_sk_len);
+      free(secret_key);
+      free(public_key);
+      return CLI_ERR_EXEC;
+    }
+
+    node->attr_machine = attribute_machine_create_ex(admin_id, node_key_scheme,
+                                                     public_key, minted_pk_len);
+    if (node->attr_machine == NULL) {
+      OPENSSL_cleanse(secret_key, scheme_sk_len);
+      free(secret_key);
+      free(public_key);
+      return CLI_ERR_EXEC;
+    }
+    node->attr_machine->base_state.attr_machine = node->attr_machine;
+
+    // Install the identity AND sync the state's crypto_config.sig_write_scheme
+    // to it (state_set_node_key_ex does the sync).
+    crabs_error_e err = state_set_node_key_ex(
+        &node->attr_machine->base_state,
+        node_key_scheme, secret_key, minted_sk_len,
+        public_key, minted_pk_len);
+    if (err != CRABS_SUCCESS) {
+      attribute_machine_destroy(node->attr_machine);
+      node->attr_machine = NULL;
+      OPENSSL_cleanse(secret_key, scheme_sk_len);
+      free(secret_key);
+      free(public_key);
+      return CLI_ERR_EXEC;
+    }
+
+    // Custody the identity for op signing, then release this scratch copy of
+    // the secret (custody holds its own cleansed-on-destroy deep copy).
+    cli_result_e custody_status = cli_node_add_user_key_ex(
+        node, admin_id, node_key_scheme, secret_key, minted_sk_len);
+    OPENSSL_cleanse(secret_key, scheme_sk_len);
+    free(secret_key);
+    free(public_key);
+    if (custody_status != CLI_OK) return custody_status;
   }
 
-  // Wire up back-pointer so state_machine_execute can find the attribute machine
-  node->attr_machine->base_state.attr_machine = node->attr_machine;
-
-  // Set node key on state for envelope signing
-  crabs_error_e err = state_set_node_key(&node->attr_machine->base_state,
-                                           node->node_key->private_key,
-                                           node->node_key->public_key);
-  if (err != CRABS_SUCCESS) return CLI_ERR_EXEC;
-
   node->initialized = true;
-  // Custody the bootstrap admin's signing key under their user id so the CLI
-  // signs admin operations with the admin's key (audit M-17).
-  cli_node_add_user_key(node, admin_id, node->node_key);
   // Audit M-10/M-11: the executor refuses any op type without a registered
   // policy, so a fresh machine needs the default authorization policies for
   // the administrative built-in ops the CLI now submits signed (compact /
@@ -322,6 +411,88 @@ cli_result_e cli_node_add_user_key(cli_node_t* node, const char* user_id,
   node->keyring[node->keyring_count].key = key;
   node->keyring_count++;
   return CLI_OK;
+}
+
+// P2 Task 5: scheme-tagged custody for a non-secp256k1 signer key.
+cli_result_e cli_node_add_user_key_ex(cli_node_t* node, const char* user_id,
+                                      signature_scheme_e sig_scheme,
+                                      const uint8_t* signing_key,
+                                      uint32_t signing_key_len) {
+  if (node == NULL || user_id == NULL || signing_key == NULL) {
+    return CLI_ERR_ARGS;
+  }
+  // Only the non-secp schemes take this path; the secp shape belongs to
+  // cli_node_add_user_key (its keypair custody cannot coexist with a heap
+  // scheme_sk in one entry).
+  if (sig_scheme == ECDSA_SECP256K1) return CLI_ERR_ARGS;
+  if (signing_key_len != crypto_dispatch_secret_key_size(sig_scheme)) {
+    return CLI_ERR_ARGS;
+  }
+  uint8_t* secret_copy = get_memory(signing_key_len);
+  if (secret_copy == NULL) return CLI_ERR_EXEC;
+  memcpy(secret_copy, signing_key, signing_key_len);
+
+  // Replace an existing non-secp entry for the same user (cleanse + free the
+  // previous secret); refuse to touch a legacy keypair custody entry.
+  for (uint32_t entry_index = 0; entry_index < node->keyring_count; entry_index++) {
+    if (strcmp(node->keyring[entry_index].user_id, user_id) != 0) continue;
+    if (node->keyring[entry_index].key != NULL ||
+        node->keyring[entry_index].scheme_sk == NULL) {
+      // Legacy custody shape cannot be replaced here — mixed-shape entries
+      // would make the destroy paths ambiguous.
+      OPENSSL_cleanse(secret_copy, signing_key_len);
+      free(secret_copy);
+      return CLI_ERR_ARGS;
+    }
+    OPENSSL_cleanse(node->keyring[entry_index].scheme_sk,
+                    node->keyring[entry_index].scheme_sk_len);
+    free(node->keyring[entry_index].scheme_sk);
+    node->keyring[entry_index].scheme_sk = secret_copy;
+    node->keyring[entry_index].scheme_sk_len = signing_key_len;
+    node->keyring[entry_index].sig_scheme = sig_scheme;
+    return CLI_OK;
+  }
+
+  if (node->keyring_count >= CRABS_CLI_KEYRING_MAX) {
+    OPENSSL_cleanse(secret_copy, signing_key_len);
+    free(secret_copy);
+    return CLI_ERR_EXEC;
+  }
+  strncpy(node->keyring[node->keyring_count].user_id, user_id, CRABS_MAX_USER_ID - 1);
+  node->keyring[node->keyring_count].user_id[CRABS_MAX_USER_ID - 1] = '\0';
+  node->keyring[node->keyring_count].key = NULL;
+  node->keyring[node->keyring_count].sig_scheme = sig_scheme;
+  node->keyring[node->keyring_count].scheme_sk = secret_copy;
+  node->keyring[node->keyring_count].scheme_sk_len = signing_key_len;
+  node->keyring_count++;
+  return CLI_OK;
+}
+
+// P2 Task 5: resolve a user's custodied signing key in either shape (legacy
+// keypair -> ECDSA_SECP256K1; heap scheme_sk -> its tagged scheme). Returns
+// false when the user has no custody at all (the op stays unsigned and the
+// executor rejects it fail-closed).
+static bool _cli_custody_resolve(cli_node_t* node, const char* user_id,
+                                 signature_scheme_e* scheme_out,
+                                 const uint8_t** secret_out,
+                                 uint32_t* secret_len_out) {
+  if (node == NULL || user_id == NULL) return false;
+  for (uint32_t entry_index = 0; entry_index < node->keyring_count; entry_index++) {
+    if (strcmp(node->keyring[entry_index].user_id, user_id) != 0) continue;
+    if (node->keyring[entry_index].scheme_sk != NULL) {
+      *scheme_out = node->keyring[entry_index].sig_scheme;
+      *secret_out = node->keyring[entry_index].scheme_sk;
+      *secret_len_out = node->keyring[entry_index].scheme_sk_len;
+      return true;
+    }
+    if (node->keyring[entry_index].key != NULL) {
+      *scheme_out = ECDSA_SECP256K1;
+      *secret_out = node->keyring[entry_index].key->private_key;
+      *secret_len_out = 32;
+      return true;
+    }
+  }
+  return false;
 }
 
 ecdsa_keypair_t* cli_node_get_user_key(cli_node_t* node, const char* user_id) {
@@ -1608,23 +1779,65 @@ static crabs_error_e _op_sign_and_execute(cli_node_t* node, operation_t* op) {
     }
     user_t* user = attribute_machine_find_user(node->attr_machine, op->signer_id);
     if (user != NULL) {
-      ecdsa_keypair_t* signer_key = cli_node_get_user_key(node, op->signer_id);
-      if (signer_key != NULL) {
-        // signer_key_version is part of the signed canonical form, so it must
-        // be set BEFORE serializing for signing.
+      // P2 Task 5: custody resolves in either shape — the legacy fixed
+      // keypair (secp256k1) or the scheme-tagged heap secret (p384/mldsa65).
+      signature_scheme_e custody_scheme = SCHEME_UNSPECIFIED;
+      const uint8_t* custody_secret = NULL;
+      uint32_t custody_secret_len = 0;
+      if (_cli_custody_resolve(node, op->signer_id, &custody_scheme,
+                               &custody_secret, &custody_secret_len)) {
+        // Both the signer version AND the scheme tag are part of the signed
+        // canonical form — set them BEFORE serializing. The secp256k1 custody
+        // keeps SCHEME_UNSPECIFIED (the pre-v7 legacy shape the fixed-slot
+        // verify path resolves); a scheme-tagged custody stamps its own
+        // scheme so verification re-serializes bitwise-identical bytes.
+        if (custody_scheme != ECDSA_SECP256K1) {
+          op->sig_scheme = custody_scheme;
+        }
         op->signer_key_version = user->key_version;
         serialized_buffer_t* sig_data = crabs_serialize_for_signing(op);
         if (sig_data != NULL) {
-          // Sign into a stack buffer, then store on the op's heap signature
-          // block (op-wire v7). The signing bytes and resulting 64-byte
-          // ECDSA signature are unchanged from the pre-v7 behavior.
-          uint8_t signature[CRABS_SIG_SIZE];
-          if (crypto_ecdsa_sign(signer_key->private_key,
-                                sig_data->data, sig_data->len,
-                                signature) == CRABS_SUCCESS) {
-            operation_signature_set(op, signature, CRABS_SIG_SIZE);
+          if (custody_scheme == ECDSA_SECP256K1) {
+            // Legacy path: sign into a stack buffer, store on the op's heap
+            // signature block (op-wire v7), NO scheme tag — the resulting
+            // 64-byte signature and unsigned op->sig_scheme keep the
+            // pre-v7 verification shape the fixed-slot users expect. The
+            // dispatcher resolves to the same primitive this call makes
+            // (byte-identical; pinned by DispatchEcdsaMatchesLegacyEcdsaSign),
+            // so the explicit legacy call is only kept for that guarantee at
+            // zero cost.
+            uint8_t signature[CRABS_SIG_SIZE];
+            if (crypto_ecdsa_sign(custody_secret,
+                                  sig_data->data, sig_data->len,
+                                  signature) == CRABS_SUCCESS) {
+              operation_signature_set(op, signature, CRABS_SIG_SIZE);
+            }
+            OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
+          } else {
+            // Scheme-tagged path: sign through the dispatch layer with the
+            // custody's registry-exact secret. Verification resolves the
+            // signer through the scheme-aware keyring path (a non-secp admin
+            // has no fixed slot).
+            uint8_t signature[CRABS_MAX_SIG_SIZE];
+            uint32_t signature_len = 0;
+            crabs_error_e sign_err = crypto_dispatch_sign(
+                custody_scheme,
+                custody_secret, custody_secret_len,
+                sig_data->data, sig_data->len,
+                signature, sizeof(signature), &signature_len);
+            if (sign_err == CRABS_SUCCESS &&
+                signature_len != crypto_dispatch_signature_size(custody_scheme)) {
+              sign_err = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+            }
+            if (sign_err == CRABS_SUCCESS) {
+              sign_err = operation_signature_set(op, signature, signature_len);
+            }
+            if (sign_err != CRABS_SUCCESS) {
+              // A failed sign must not leave a stamped scheme behind unsigned.
+              op->sig_scheme = SCHEME_UNSPECIFIED;
+            }
+            OPENSSL_cleanse(signature, sizeof(signature));
           }
-          OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
           serialized_buffer_destroy(sig_data);
         }
       }
@@ -2940,6 +3153,11 @@ void cli_print_usage(const char* prog) {
   printf("Usage: %s <command> [subcommand] [args]\n\n", prog);
   printf("Commands:\n");
   printf("  init <admin_id>          Initialize a new CRABS node\n");
+  printf("    [--node-key-scheme secp256k1|p384|mldsa65]\n");
+  printf("      Node identity scheme (default secp256k1). p384/mldsa65 sign\n");
+  printf("      operations and snapshots with a PQ-era identity, but the\n");
+  printf("      attestation/tombstone/genesis/key-envelope artifact families\n");
+  printf("      still require a secp256k1 node key and refuse other schemes.\n");
   printf("  load <path>              Load node state from file\n");
   printf("  load-sealed <path> <keyfile>  Load state and restore its sealed master key\n");
   printf("  save <path>              Save node state to file (requires an imported seal key)\n");
@@ -3031,11 +3249,41 @@ cli_result_e cli_dispatch(cli_node_t* node, int argc, char** argv) {
 
   // Commands that need an initialized node
   if (strcmp(cmd, "init") == 0) {
-    if (argc < 3) {
-      printf("Usage: %s init <admin_id>\n", argv[0]);
+    if (argc < 3 || argc > 7) {
+      printf("Usage: %s init <admin_id> [--node-key-scheme secp256k1|p384|mldsa65]\n",
+             argv[0]);
       return CLI_ERR_ARGS;
     }
-    return cli_node_init(node, argv[2]);
+    // P2 Task 5: opt-in node identity scheme. Default stays secp256k1
+    // (behavior-preserving: the fixed-wire artifact families — attestations,
+    // tombstones, genesis signatures, key envelopes — refuse non-secp256k1
+    // identities, so p384/mldsa65 machines sign ops and snapshots but are
+    // documented as unable to mint those artifact families).
+    signature_scheme_e node_key_scheme = ECDSA_SECP256K1;
+    for (int arg_index = 3; arg_index < argc; arg_index++) {
+      if (strcmp(argv[arg_index], "--node-key-scheme") != 0) {
+        printf("Error: unknown init option '%s'.\n", argv[arg_index]);
+        return CLI_ERR_ARGS;
+      }
+      if (arg_index + 1 >= argc) {
+        printf("Error: --node-key-scheme needs a value "
+               "(secp256k1|p384|mldsa65).\n");
+        return CLI_ERR_ARGS;
+      }
+      const char* scheme_word = argv[++arg_index];
+      if (strcmp(scheme_word, "secp256k1") == 0) {
+        node_key_scheme = ECDSA_SECP256K1;
+      } else if (strcmp(scheme_word, "p384") == 0) {
+        node_key_scheme = ECDSA_P384;
+      } else if (strcmp(scheme_word, "mldsa65") == 0) {
+        node_key_scheme = DILITHIUM_3;
+      } else {
+        printf("Error: unknown --node-key-scheme '%s' "
+               "(expected secp256k1, p384, or mldsa65).\n", scheme_word);
+        return CLI_ERR_ARGS;
+      }
+    }
+    return cli_node_init_ex(node, argv[2], node_key_scheme);
   }
 
   if (strcmp(cmd, "load") == 0) {

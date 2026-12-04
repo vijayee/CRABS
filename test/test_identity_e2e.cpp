@@ -1,0 +1,431 @@
+//
+// P2 Task 5: config-driven identity signing end-to-end (exit-criterion tests)
+//
+// Covers:
+//   - state_t.crypto_config seeding + accessors (process-local, never
+//     serialized — pinned by the "reload reads defaults" assertion).
+//   - Node-key install syncs crypto_config.sig_write_scheme to the identity
+//     scheme (the SAME key signs snapshot trailers and ops, so the write
+//     side cannot demand a scheme the identity cannot wield).
+//   - A P-384 / ML-DSA-65 node identity signs ops through the state machine,
+//     the machine verifies them (keyring resolution), and the machine
+//     snapshot round-trips (save -> reload -> keep verifying) with a
+//     scheme-tagged trailer the P-384/PQ public key authenticates.
+//   - The fixed-wire artifact gates (attestation family) refuse non-secp256k1
+//     identities with a clear refusal — pinning the documented secp256k1
+//     boundary (scheme-tagged artifact wires are the follow-up wire task).
+//   - crypto_dispatch_sign(ECDSA_SECP256K1) resolves to the same primitive
+//     and 64-byte wire shape as legacy crypto_ecdsa_sign (ECDSA nonces are
+//     randomized, so bit-equality across separate signing calls is not a
+//     property; cross-verifiability is) — justifies routing CLI/wasm signing
+//     uniformly through the dispatcher.
+//
+
+#include <gtest/gtest.h>
+#include <cstring>
+#include <cstdint>
+#include <openssl/crypto.h>  // OPENSSL_cleanse
+
+extern "C" {
+#include "../src/CRABS/data_model.h"
+#include "../src/CRABS/crabs.h"
+#include "../src/Attribute/attribute_machine.h"
+#include "../src/StateMachine/state_machine.h"
+#include "../src/Crypto/crypto.h"
+#include "../src/Crypto/crypto_config.h"
+#include "../src/Crypto/crypto_dispatch.h"
+#include "../src/Lineage/lineage.h"
+#include "../src/Serialization/serialization.h"
+#include "../src/Util/allocator.h"
+}
+
+// ============================================================
+// Fixture helpers: a machine whose node identity uses a chosen scheme
+// ============================================================
+
+typedef struct {
+  attribute_machine_t* machine;   // owns the state / registry / ABE authority
+  uint8_t*             sk;        // heap raw secret key (cleansed on teardown)
+  uint32_t             sk_len;
+  uint8_t*             pk;
+  uint32_t             pk_len;
+} identity_machine_env_t;
+
+// Mint a fresh identity via the dispatch layer, build the machine with the
+// scheme-aware bootstrap admin construction, and install the identity as the
+// state's node key (which syncs crypto_config.sig_write_scheme).
+static bool _identity_machine_create(signature_scheme_e node_scheme,
+                                     const char* admin_id,
+                                     identity_machine_env_t* env) {
+  memset(env, 0, sizeof(*env));
+  env->sk_len = crypto_dispatch_secret_key_size(node_scheme);
+  env->pk_len = crypto_dispatch_public_key_size(node_scheme);
+  if (env->sk_len == 0 || env->pk_len == 0) return false;
+  env->sk = (uint8_t*)get_memory(env->sk_len);
+  env->pk = (uint8_t*)get_memory(env->pk_len);
+  if (env->sk == NULL || env->pk == NULL) return false;
+  if (crypto_dispatch_keygen(
+          node_scheme,
+          env->pk, env->pk_len, &env->pk_len,
+          env->sk, env->sk_len, &env->sk_len) != CRABS_SUCCESS) {
+    return false;
+  }
+  env->machine = attribute_machine_create_ex(admin_id, node_scheme,
+                                             env->pk, env->pk_len);
+  if (env->machine == NULL) return false;
+  env->machine->base_state.attr_machine = env->machine;
+  return state_set_node_key_ex(&env->machine->base_state, node_scheme,
+                               env->sk, env->sk_len,
+                               env->pk, env->pk_len) == CRABS_SUCCESS;
+}
+
+static void _identity_machine_destroy(identity_machine_env_t* env) {
+  if (env->machine != NULL) {
+    attribute_machine_destroy(env->machine);
+    env->machine = NULL;
+  }
+  if (env->sk != NULL) {
+    OPENSSL_cleanse(env->sk, env->sk_len);
+    free(env->sk);
+    env->sk = NULL;
+  }
+  if (env->pk != NULL) {
+    free(env->pk);
+    env->pk = NULL;
+  }
+}
+
+// Build an unsigned __add_policy__ op attributed to the machine's bootstrap
+// admin (whose signing key IS the node identity through the keyring).
+static operation_t* _add_policy_op(state_t* state, const char* operation_name) {
+  operation_t* op = operation_create(CRABS_OP_ADD_POLICY);
+  if (op == NULL) return NULL;
+  if (crypto_random_bytes(op->uuid, CRABS_UUID_SIZE) != CRABS_SUCCESS) {
+    operation_destroy(op);
+    return NULL;
+  }
+  const char* expression = "role:admin";
+  size_t payload_len = strlen("operation=") + strlen(operation_name) +
+                       strlen(";expression=") + strlen(expression);
+  op->payload = (uint8_t*)get_clear_memory(payload_len + 1);
+  snprintf((char*)op->payload, payload_len + 1, "operation=%s;expression=%s",
+           operation_name, expression);
+  op->payload_size = (uint32_t)payload_len;
+  snprintf(op->signer_id, CRABS_MAX_USER_ID, "admin");
+  // Op ordering: the signer's next Lamport stamp = max logged lamport + 1
+  // (mirrors the CLI's _op_next_lamport_time discipline — a reused stamp is
+  // refused as a replay).
+  uint64_t next_lamport = 1;
+  for (uint64_t entry_index = 0; entry_index < state->log_count; entry_index++) {
+    if (strcmp(state->log[entry_index].signer_id, op->signer_id) == 0 &&
+        state->log[entry_index].lamport_time >= next_lamport) {
+      next_lamport = state->log[entry_index].lamport_time + 1;
+    }
+  }
+  op->lamport_time = next_lamport;
+  return op;
+}
+
+// Sign `op` with the machine's node identity through the dispatch layer,
+// stamp the op's scheme tag, and store the signature in the op's heap
+// signature block (op-wire v7).
+static crabs_error_e _identity_sign_and_set(attribute_machine_t* machine,
+                                            operation_t* op) {
+  const signature_scheme_e node_scheme =
+      (signature_scheme_e)state_node_sig_scheme(&machine->base_state);
+  const uint8_t* sk = state_node_private_key(&machine->base_state, NULL);
+  if (sk == NULL || node_scheme == SCHEME_UNSPECIFIED) {
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  user_t* signer = attribute_machine_find_user(machine, op->signer_id);
+  if (signer == NULL) return CRABS_ERR_USER_NOT_FOUND;
+  op->signer_key_version = signer->key_version;
+  op->sig_scheme = node_scheme;
+
+  serialized_buffer_t* signing_bytes = crabs_serialize_for_signing(op);
+  if (signing_bytes == NULL) return CRABS_ERR_SERIALIZATION_ERROR;
+  uint8_t signature[CRABS_MAX_SIG_SIZE];
+  uint32_t signature_len = 0;
+  crabs_error_e rc = crypto_dispatch_sign(
+      node_scheme,
+      sk, crypto_dispatch_secret_key_size(node_scheme),
+      signing_bytes->data, signing_bytes->len,
+      signature, sizeof(signature), &signature_len);
+  if (rc == CRABS_SUCCESS) {
+    rc = operation_signature_set(op, signature, signature_len);
+  }
+  OPENSSL_cleanse(signature, sizeof(signature));
+  serialized_buffer_destroy(signing_bytes);
+  return rc;
+}
+
+// ============================================================
+// Tests
+// ============================================================
+
+class TestIdentityE2E : public ::testing::Test {
+ protected:
+  // Tests that skip _identity_machine_create (pure state_t tests) must still
+  // tear down safely — the fixture member is POD, so pin it zeroed.
+  TestIdentityE2E() {
+    memset(&machine_env, 0, sizeof(machine_env));
+  }
+  void TearDown() override {
+    _identity_machine_destroy(&machine_env);
+  }
+  identity_machine_env_t machine_env;
+};
+
+// P2 Task 5: installing a node key forces the state's write-side signature
+// scheme to the identity's scheme — the same key signs ops and snapshot
+// trailers, so the config cannot stay pinned to a scheme the key cannot use.
+TEST_F(TestIdentityE2E, NodeKeySchemeSyncsConfig) {
+  // Fresh state: default config (P-384 write) until an identity exists.
+  state_t* fresh = state_create();
+  ASSERT_NE(fresh, nullptr);
+  EXPECT_EQ(crypto_config_default().sig_write_scheme, ECDSA_P384);
+  EXPECT_EQ(state_get_crypto_config(fresh)->sig_write_scheme, ECDSA_P384);
+  state_destroy(fresh);
+
+  // secp256k1 identity -> sync to ECDSA_SECP256K1 (the behavior-preserving
+  // CLI default).
+  ASSERT_TRUE(_identity_machine_create(ECDSA_SECP256K1, "admin", &machine_env));
+  const crypto_config_t* secp_config =
+      state_get_crypto_config(&machine_env.machine->base_state);
+  EXPECT_EQ(secp_config->sig_write_scheme, ECDSA_SECP256K1);
+  // Non-sig config fields keep their defaults; only the sig write side is
+  // identity-derived.
+  EXPECT_EQ(secp_config->envelope_write,
+            crypto_config_default().envelope_write);
+  _identity_machine_destroy(&machine_env);
+
+  // P-384 identity -> sync to ECDSA_P384.
+  ASSERT_TRUE(_identity_machine_create(ECDSA_P384, "admin", &machine_env));
+  EXPECT_EQ(state_get_crypto_config(&machine_env.machine->base_state)
+                ->sig_write_scheme,
+            ECDSA_P384);
+  _identity_machine_destroy(&machine_env);
+
+  // ML-DSA-65 identity -> sync to DILITHIUM_3.
+  ASSERT_TRUE(_identity_machine_create(DILITHIUM_3, "admin", &machine_env));
+  EXPECT_EQ(state_get_crypto_config(&machine_env.machine->base_state)
+                ->sig_write_scheme,
+            DILITHIUM_3);
+}
+
+// state_set_crypto_config replaces the process-local config wholesale, and
+// an explicitly pinned sig_write_scheme is overridden the moment an identity
+// is installed (documented: node key = machine op-signing authority).
+TEST_F(TestIdentityE2E, CryptoConfigSetterReplacesConfig) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  crypto_config_t pinned = crypto_config_classic_only();
+  state_set_crypto_config(state, &pinned);
+  const crypto_config_t* installed = state_get_crypto_config(state);
+  ASSERT_NE(installed, nullptr);
+  EXPECT_EQ(installed->sig_write_scheme, ECDSA_SECP256K1);
+  EXPECT_EQ(installed->envelope_write, CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3);
+  EXPECT_EQ(installed->content_write, CRABS_CONTENT_ALG_ABE_ONLY);
+
+  // P-384-write config stays in place without an identity...
+  crypto_config_t p384_write = crypto_config_default();
+  state_set_crypto_config(state, &p384_write);
+  EXPECT_EQ(state_get_crypto_config(state)->sig_write_scheme, ECDSA_P384);
+  // ...but installing a secp256k1 identity overrides the sig write side.
+  ecdsa_keypair_t* keypair = crypto_ecdsa_generate();
+  ASSERT_NE(keypair, nullptr);
+  EXPECT_EQ(state_set_node_key(state, keypair->private_key, keypair->public_key),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_get_crypto_config(state)->sig_write_scheme,
+            ECDSA_SECP256K1);
+  crypto_ecdsa_keypair_destroy(keypair);
+  state_destroy(state);
+}
+
+// EXIT CRITERION: the default write scheme (ECDSA_P384) actually signs and
+// verifies ops through the state machine and persists across snapshot
+// save/reload with a P-384-authenticated trailer.
+TEST_F(TestIdentityE2E, P384NodeKeyE2EOpsSignVerifyPersist) {
+  ASSERT_TRUE(_identity_machine_create(ECDSA_P384, "admin", &machine_env));
+  state_t* state = &machine_env.machine->base_state;
+  state_machine_seed_admin_builtin_policies(state);
+
+  // Op 1: signed with the P-384 node identity, verified by the machine.
+  operation_t* first = _add_policy_op(state, "e2e_policy_one");
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(_identity_sign_and_set(machine_env.machine, first), CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(state, first), CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(state, "e2e_policy_one"), nullptr);
+  operation_destroy(first);
+
+  // Snapshot save: the v20 trailer is scheme-tagged ECDSA_P384.
+  serialized_buffer_t* blob = crabs_serialize_state_signed(state);
+  ASSERT_NE(blob, nullptr);
+  crabs_state_signature_view_t trailer;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(blob->data, blob->len, &trailer));
+  EXPECT_EQ(trailer.sig_scheme, (uint8_t)ECDSA_P384);
+
+  // Reload: the signed parse verifies the trailer with the P-384 public key
+  // BEFORE parsing; the restored state carries the (non-serialized) default
+  // crypto config again.
+  state_t* reloaded_state = crabs_deserialize_state_signed_ex(
+      blob->data, blob->len, ECDSA_P384,
+      machine_env.pk, machine_env.pk_len);
+  ASSERT_NE(reloaded_state, nullptr);
+  const crypto_config_t* restored_config =
+      state_get_crypto_config(reloaded_state);
+  ASSERT_NE(restored_config, nullptr);
+  crypto_config_t expected_config = crypto_config_default();
+  EXPECT_EQ(memcmp(restored_config, &expected_config, sizeof(crypto_config_t)),
+            0);
+  // Snapshot v20 rule (pinned by the Task 3 tests): the node identity SECRET
+  // never serializes — the reloaded state has NO identity until the host
+  // re-injects its custodied key material.
+  EXPECT_FALSE(reloaded_state->node_key_valid);
+  ASSERT_EQ(state_set_node_key_ex(reloaded_state, ECDSA_P384,
+                                  machine_env.sk, machine_env.sk_len,
+                                  machine_env.pk, machine_env.pk_len),
+            CRABS_SUCCESS);
+  ASSERT_TRUE(state_node_key_is_scheme(reloaded_state, ECDSA_P384));
+
+  // Reloaded machine verifies NEW ops signed by the SAME P-384 key: the
+  // scheme-tagged keyring identity persisted and the replay watermark re-arms
+  // from the trailer-authenticated log.
+  operation_t* second = _add_policy_op(reloaded_state, "e2e_policy_two");
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(_identity_sign_and_set((attribute_machine_t*)reloaded_state,
+                                   second),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(reloaded_state, second), CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(reloaded_state, "e2e_policy_two"), nullptr);
+  operation_destroy(second);
+
+  serialized_buffer_destroy(blob);
+  // The signed parse returns a fresh heap allocation owned by the caller.
+  state_destroy(reloaded_state);
+}
+
+// Same E2E shape with an ML-DSA-65 node identity (ML-DSA is exercisable as
+// the PQ opt-in).
+TEST_F(TestIdentityE2E, MlDsaNodeKeyE2EOpsSignVerifyPersist) {
+  ASSERT_TRUE(_identity_machine_create(DILITHIUM_3, "admin", &machine_env));
+  state_t* state = &machine_env.machine->base_state;
+  state_machine_seed_admin_builtin_policies(state);
+
+  operation_t* first = _add_policy_op(state, "pq_policy_one");
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(_identity_sign_and_set(machine_env.machine, first), CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(state, first), CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(state, "pq_policy_one"), nullptr);
+  operation_destroy(first);
+
+  serialized_buffer_t* blob = crabs_serialize_state_signed(state);
+  ASSERT_NE(blob, nullptr);
+  crabs_state_signature_view_t trailer;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(blob->data, blob->len, &trailer));
+  EXPECT_EQ(trailer.sig_scheme, (uint8_t)DILITHIUM_3);
+
+  state_t* reloaded_state = crabs_deserialize_state_signed_ex(
+      blob->data, blob->len, DILITHIUM_3,
+      machine_env.pk, machine_env.pk_len);
+  ASSERT_NE(reloaded_state, nullptr);
+  // v20: identity secret is never serialized — re-inject the host custody
+  // before signing again.
+  EXPECT_FALSE(reloaded_state->node_key_valid);
+  ASSERT_EQ(state_set_node_key_ex(reloaded_state, DILITHIUM_3,
+                                  machine_env.sk, machine_env.sk_len,
+                                  machine_env.pk, machine_env.pk_len),
+            CRABS_SUCCESS);
+  ASSERT_TRUE(state_node_key_is_scheme(reloaded_state, DILITHIUM_3));
+
+  operation_t* second = _add_policy_op(reloaded_state, "pq_policy_two");
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(_identity_sign_and_set((attribute_machine_t*)reloaded_state,
+                                   second),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(reloaded_state, second), CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(reloaded_state, "pq_policy_two"), nullptr);
+  operation_destroy(second);
+
+  serialized_buffer_destroy(blob);
+  state_destroy(reloaded_state);
+}
+
+// The fixed attestation wire stays the documented secp256k1 boundary: a
+// machine with a P-384 node identity gets a CLEAR refusal when it cannot
+// mint that artifact family (gate kept; scheme-tagged artifact wires are the
+// follow-up wire task — see the plan/spec deferral notes). The same call
+// succeeds for a secp256k1 identity, proving the refusal is the wire family
+// boundary, not a general PQ refusal.
+TEST_F(TestIdentityE2E, AttestationRefusalForP384Documented) {
+  ASSERT_TRUE(_identity_machine_create(ECDSA_P384, "admin", &machine_env));
+  state_t* p384_state = &machine_env.machine->base_state;
+  attestation_t attestation;
+  memset(&attestation, 0, sizeof(attestation));
+  const uint64_t now_ms = 1000;
+  EXPECT_EQ(attestation_create(p384_state, &attestation, "parent_id",
+                               "child_id", "admin", "attr:value",
+                               now_ms, now_ms + 60000),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR);
+  _identity_machine_destroy(&machine_env);
+
+  ASSERT_TRUE(_identity_machine_create(ECDSA_SECP256K1, "admin", &machine_env));
+  state_t* secp_state = &machine_env.machine->base_state;
+  EXPECT_EQ(attestation_create(secp_state, &attestation, "parent_id",
+                               "child_id", "admin", "attr:value",
+                               now_ms, now_ms + 60000),
+            CRABS_SUCCESS);
+}
+
+// Routing through the dispatch layer is wire-identical for ECDSA_SECP256K1:
+// the dispatcher resolves to crypto_ecdsa_sign itself (same primitive, same
+// 64-byte raw r||s secp256k1 shape). NOTE the recorded execution-note
+// finding: OpenSSL's ECDSA nonces are randomized, so two SIGNING CALLS
+// produce different (both valid) signatures — bit-equality between two calls
+// is not a property any signer can satisfy, including crypto_ecdsa_sign with
+// itself. The justification for uniform dispatcher routing is therefore: same
+// primitive, same wire shape, cross-verifiability. (Pinned here.)
+TEST(TestIdentityDispatch, DispatchEcdsaMatchesLegacyEcdsaSign) {
+  ecdsa_keypair_t* keypair = crypto_ecdsa_generate();
+  ASSERT_NE(keypair, nullptr);
+  const uint8_t message[] = {0xC0, 0xFF, 0xEE, 0x00, 0x01, 0x02, 0x03, 0x04};
+
+  uint8_t legacy_signature[CRABS_SIG_SIZE];
+  ASSERT_EQ(crypto_ecdsa_sign(keypair->private_key, message, sizeof(message),
+                              legacy_signature),
+            CRABS_SUCCESS);
+
+  uint8_t dispatched_signature[CRABS_SIG_SIZE];
+  uint32_t dispatched_len = 0;
+  ASSERT_EQ(crypto_dispatch_sign(
+                ECDSA_SECP256K1,
+                keypair->private_key,
+                crypto_dispatch_secret_key_size(ECDSA_SECP256K1),
+                message, sizeof(message),
+                dispatched_signature, sizeof(dispatched_signature),
+                &dispatched_len),
+            CRABS_SUCCESS);
+  // Same 64-byte raw r||s wire shape in either path...
+  EXPECT_EQ(dispatched_len, (uint32_t)CRABS_SIG_SIZE);
+
+  // ...and each signature produced by EITHER path verifies under the same
+  // public key with the legacy verifier (cross-verifiability).
+  EXPECT_TRUE(crypto_ecdsa_verify(keypair->public_key, message,
+                                  sizeof(message), legacy_signature));
+  EXPECT_TRUE(crypto_ecdsa_verify(keypair->public_key, message,
+                                  sizeof(message), dispatched_signature));
+
+  // The dispatcher refuses an unknown scheme instead of falling back to a
+  // default (fail-closed routing).
+  uint8_t scratch_signature[CRABS_SIG_SIZE];
+  uint32_t scratch_len = 0;
+  EXPECT_EQ(crypto_dispatch_sign(SCHEME_UNSPECIFIED,
+                                 keypair->private_key,
+                                 crypto_dispatch_secret_key_size(ECDSA_SECP256K1),
+                                 message, sizeof(message),
+                                 scratch_signature, sizeof(scratch_signature),
+                                 &scratch_len),
+            CRABS_ERR_INVALID_PARAM);
+
+  crypto_ecdsa_keypair_destroy(keypair);
+}
