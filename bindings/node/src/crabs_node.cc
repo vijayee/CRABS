@@ -123,6 +123,34 @@ static bool hex_decode(const std::string& hex, uint8_t* out, size_t out_len) {
   return true;
 }
 
+// Exact-length hex blob decode for the KeyEnvelope seams' key material
+// (public + secret). Returns an empty vector on any shape violation — the
+// caller names the field in its typed refusal. The CALLER cleanses the
+// result when the bytes are secret (the SecretGuard below).
+static std::vector<uint8_t> hex_decode_exact(const std::string& hex,
+                                             size_t byte_len) {
+  if (hex.length() != byte_len * 2) return {};
+  std::vector<uint8_t> bytes(byte_len);
+  if (byte_len > 0 && !hex_decode(hex, bytes.data(), byte_len)) return {};
+  return bytes;
+}
+
+// SecretGuard — cleanse-on-scope-exit for decoded key material and its
+// std::string hex source (the Audit M-6 discipline: GC-visible heap copies
+// never outlive the frame — including on exception unwinding).
+struct SecretBytesGuard {
+  std::vector<uint8_t>* bytes;
+  std::string* hex_source;
+  ~SecretBytesGuard() {
+    if (bytes != nullptr && !bytes->empty()) {
+      OPENSSL_cleanse(bytes->data(), bytes->size());
+    }
+    if (hex_source != nullptr && !hex_source->empty()) {
+      OPENSSL_cleanse(&(*hex_source)[0], hex_source->size());
+    }
+  }
+};
+
 // The name table lifted verbatim from crabs_error's switch — ExecuteReplay
 // needs the NAME (not a thrown Error) for its outcome object.
 static std::string crabs_error_name(crabs_error_e err) {
@@ -163,6 +191,7 @@ static std::string crabs_error_name(crabs_error_e err) {
     case CRABS_ERR_INVALID_PARAM:          return "invalid_param";
     case CRABS_ERR_SCHEME_ALREADY_REGISTERED:
                                            return "scheme_already_registered";
+    case CRABS_ERR_ALG_DISABLED:           return "alg_disabled";
     case CRABS_ERR_NOT_ITEM_WRITER:        return "not_item_writer";
     case CRABS_ERR_SEQ_MISMATCH:           return "seq_mismatch";
     case CRABS_ERR_FORK_DETECTED:          return "fork_detected";
@@ -201,6 +230,7 @@ struct NodeAddonInstanceData {
   Napi::FunctionReference blueprint_ctor;
   Napi::FunctionReference node_ctor;
   Napi::FunctionReference operation_ctor;
+  Napi::FunctionReference key_envelope_ctor;
 };
 
 // Class-checked unwrap (review follow-up): ObjectWrap::Unwrap is
@@ -2068,6 +2098,13 @@ public:
   }
 
   // --- Change events (public: _node_change_hook_thunk calls into this) ---
+
+  // The machine handle for the sibling wrapper statics — KeyEnvelope.create
+  // mints its envelope from THIS machine's own authority (state->abe_mk),
+  // exactly the mintKeyEnvelope trust position (the master key itself never
+  // leaves the machine).
+  attribute_machine_t* machine() { return am_; }
+
 
   // Deliver one C change event to every live 'change' listener. A throwing
   // listener must never break the state machine, so exceptions are swallowed.
@@ -6849,6 +6886,571 @@ private:
   }
 };
 
+// ============================================================
+// KeyEnvelope — wraps key_envelope_t (phase-3a Task 2: the v4 `_ex` seams)
+// ============================================================
+//
+// The scheme-parameterized v4 TRANSPORT PRIMITIVE under the frozen legacy
+// envelope flow (Node.mintKeyEnvelope / Node.decryptKeyEnvelope). The caller
+// names the ISSUER'S signing key, the RECIPIENT's compressed P-384 (+
+// optional ML-KEM-768) public material, the 32-byte recipient id, the
+// identity, and the config selection — C mints the CP-ABE key from the
+// machine's authority (the SAME state->abe_mk the legacy envelope flow
+// mints from — whoever can call create on a machine mints a reader key for
+// ANY attribute it names, the same trust position as Node.encrypt), seals
+// it per the config's envelope_write alg, and signs it per the config's
+// sig_write_scheme. JS owns the handle: destroy() (idempotent; the
+// destructor releases it too). Envelope blobs are opaque beyond
+// serialize/deserialize — the v4 wire is a FROZEN layout (crypto.h wire
+// block), and the recovered plaintext of decrypt is the serialized CP-ABE
+// key for Node.abeKeyFromWire.
+//
+// Scheme names mirror Task 1's registry naming (the crypto.sigWrite option
+// + the wasm wrapper's KEY_ENVELOPE_SCHEME_SHAPES) — the alignment test
+// pins both bindings to the same table. Failure surfacing: the C create/
+// deserialize seams signal refusal by returning NULL only, so those surface
+// typed invalid_param (the length/mode gates are documented in crypto.h);
+// decrypt_sk_ex carries a REAL error code and surfaces it VERBATIM
+// (alg_disabled when the config's envelope accept mask refuses the format,
+// unauthorized on tag mismatch / missing hybrid kem key — no oracle).
+
+class KeyEnvelope : public Napi::ObjectWrap<KeyEnvelope> {
+public:
+  // The scheme key shapes create_ex's signing-key switch pins and verify_ex
+  // gates (signature_scheme_e, src/Crypto/sig_scheme.h + pqc.h sizes).
+  struct SchemeKeyShape {
+    const char* name;
+    signature_scheme_e scheme;
+    uint32_t secret_key_size;
+    uint32_t public_key_size;
+  };
+  static const SchemeKeyShape kSchemeShapes[3];
+
+  static const SchemeKeyShape* SchemeShapeByName(const std::string& name) {
+    for (const SchemeKeyShape& shape : kSchemeShapes) {
+      if (name == shape.name) return &shape;
+    }
+    return nullptr;
+  }
+  static const SchemeKeyShape* SchemeShapeById(signature_scheme_e scheme_id) {
+    for (const SchemeKeyShape& shape : kSchemeShapes) {
+      if (shape.scheme == scheme_id) return &shape;
+    }
+    return nullptr;
+  }
+
+  static Napi::Object Init(Napi::Env env, Napi::Object exports) {
+    Napi::Function func = DefineClass(env, "KeyEnvelope", {
+      StaticMethod("create", &KeyEnvelope::Create),
+      StaticMethod("deserialize", &KeyEnvelope::Deserialize),
+      StaticMethod("verify", &KeyEnvelope::Verify),
+      StaticMethod("decrypt", &KeyEnvelope::Decrypt),
+      StaticMethod("generateSigningKeypair", &KeyEnvelope::GenerateSigningKeypair),
+      StaticMethod("generateMlkem768Keypair", &KeyEnvelope::GenerateMlkem768Keypair),
+      InstanceMethod("serialize", &KeyEnvelope::Serialize),
+      InstanceMethod("destroy", &KeyEnvelope::Destroy),
+    });
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    inst->key_envelope_ctor = Napi::Persistent(func);
+    exports.Set("KeyEnvelope", func);
+    return exports;
+  }
+
+  KeyEnvelope(const Napi::CallbackInfo& info) : Napi::ObjectWrap<KeyEnvelope>(info) {}
+  ~KeyEnvelope() {
+    if (envelope_ != nullptr) {
+      crypto_key_envelope_destroy(envelope_);   // cleanses the sealed copies
+      envelope_ = nullptr;
+    }
+  }
+
+  static Napi::Object NewInstance(Napi::Env env, key_envelope_t* envelope) {
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    Napi::Object obj = inst->key_envelope_ctor.New({});
+    KeyEnvelope* wrapper = KeyEnvelope::Unwrap(obj);
+    wrapper->envelope_ = envelope;
+    return obj;
+  }
+
+  // Optional config selection: the explicit packed 15-byte image, else the
+  // machine's LIVE config ("a crypto config OPTION or defaults to the
+  // machine's current config"). `option_out` stores the explicit image's
+  // unpacked struct when provided (the C seam takes const crypto_config_t*).
+  static const crypto_config_t* ResolveMachineConfig(Napi::Env env,
+                                                     attribute_machine_t* machine,
+                                                     const char* ctx,
+                                                     Napi::Object options,
+                                                     crypto_config_t* option_out) {
+    if (!options.Has("config")) return state_get_crypto_config(&machine->base_state);
+    Napi::Value packed_value = options.Get("config");
+    if (packed_value.IsNull() || packed_value.IsUndefined()) {
+      return state_get_crypto_config(&machine->base_state);
+    }
+    if (!packed_value.IsBuffer() ||
+        packed_value.As<Napi::Buffer<uint8_t>>().Length() !=
+            CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image (getCryptoConfig shape)");
+    }
+    auto packed = packed_value.As<Napi::Buffer<uint8_t>>();
+    _crypto_config_unpack(packed.Data(), option_out);
+    return option_out;
+  }
+
+  // Optional stamps: absent = 0 (state_version 0 / no issue time / no
+  // expiry), the same defaults the legacy mint carries for expiry.
+  static uint64_t OptionalStamp(Napi::Env env, Napi::Object options,
+                                const char* field, const char* ctx) {
+    if (!options.Has(field)) return 0;
+    Napi::Value value = options.Get(field);
+    if (value.IsNull() || value.IsUndefined()) return 0;
+    return require_u64_numeric(value, ctx, field);
+  }
+
+  // KeyEnvelope.create(node, options) — create_ex from the machine's
+  // authority. options: { signingSecretKeyHex, recipientPublicKeyHex,
+  // recipientKemPublicKeyHex?, recipientKeyIdHex?, userId, attributes,
+  // stateVersion?, issuedAt?, expiresAt?, config? }.
+  static Napi::Value Create(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "KeyEnvelope.create";
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    if (info.Length() < 2 || !info[0].IsObject() || !info[1].IsObject())
+      throw Napi::TypeError::New(env, "Expected (Node, options)");
+    auto* node = UnwrapChecked<Node>(env, info[0], inst->node_ctor,
+                                     "a Node (the minting machine)");
+    Napi::Object options = info[1].As<Napi::Object>();
+
+    crypto_config_t option_config;
+    const crypto_config_t* config = ResolveMachineConfig(env, node->machine(),
+                                                         ctx, options,
+                                                         &option_config);
+    // The legacy v3 alg is mintKeyEnvelope's frozen form — create_ex never
+    // silently downgrades (crypto.h create_ex's refusal #1).
+    if (config->envelope_write == CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config.envelopeWrite is the legacy v3 alg — create_ex writes only the v4 algs ('ecies-p384'|'hybrid-mlkem'); the frozen v3 envelope is mintKeyEnvelope's form");
+    }
+    const SchemeKeyShape* sig_shape = SchemeShapeById(config->sig_write_scheme);
+    if (sig_shape == nullptr) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config.sigWrite must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65' (the packed sig_write_scheme byte is not an implemented envelope signer)");
+    }
+    const bool wants_hybrid =
+        config->envelope_write == CRABS_ENVELOPE_ALG_HYBRID_MLKEM;
+
+    if (!options.Has("userId") || !options.Get("userId").IsString() ||
+        options.Get("userId").As<Napi::String>().Utf8Value().empty()) {
+      throw Napi::TypeError::New(env, std::string(ctx) + ": userId must be a non-empty string");
+    }
+    if (!options.Has("attributes") || !options.Get("attributes").IsString()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": attributes must be a string (empty = no attributes)");
+    }
+
+    // Length gates BEFORE any secret decode — the refusals name the shape.
+    std::string recipient_pk_hex = require_js_string(
+        options.Has("recipientPublicKeyHex") ? options.Get("recipientPublicKeyHex")
+                                             : env.Undefined(), ctx,
+        "recipientPublicKeyHex");
+    std::vector<uint8_t> recipient_pk =
+        hex_decode_exact(recipient_pk_hex, CRABS_P384_PK_SIZE);
+    if (recipient_pk.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": recipientPublicKeyHex must be 98 hex characters (49-byte compressed P-384 public key)");
+    }
+    std::vector<uint8_t> kem_pk;
+    if (options.Has("recipientKemPublicKeyHex") &&
+        !options.Get("recipientKemPublicKeyHex").IsNull() &&
+        !options.Get("recipientKemPublicKeyHex").IsUndefined()) {
+      if (!wants_hybrid) {
+        throw Napi::TypeError::New(env,
+            std::string(ctx) +
+            ": recipientKemPublicKeyHex only applies to the hybrid-mlkem alg");
+      }
+      std::string kem_hex = require_js_string(options.Get("recipientKemPublicKeyHex"),
+                                              ctx, "recipientKemPublicKeyHex");
+      kem_pk = hex_decode_exact(kem_hex, CRABS_MLKEM768_PK_SIZE);
+      if (kem_pk.empty()) {
+        throw Napi::TypeError::New(env,
+            std::string(ctx) +
+            ": recipientKemPublicKeyHex must be 2368 hex characters (1184-byte ML-KEM-768 public key)");
+      }
+    } else if (wants_hybrid) {
+      // Hybrid without the KEM key would silently downgrade to classical
+      // confidentiality — refuse (the C seam refuses too; this shapes the
+      // error at the field that omitted it).
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": the hybrid-mlkem alg requires recipientKemPublicKeyHex — 2368 hex characters (1184-byte ML-KEM-768 public key)");
+    }
+    std::vector<uint8_t> recipient_key_id(CRABS_ENVELOPE_RECIPIENT_ID_SIZE, 0);
+    if (options.Has("recipientKeyIdHex") &&
+        !options.Get("recipientKeyIdHex").IsNull() &&
+        !options.Get("recipientKeyIdHex").IsUndefined()) {
+      std::string key_id_hex = require_js_string(options.Get("recipientKeyIdHex"),
+                                                 ctx, "recipientKeyIdHex");
+      recipient_key_id = hex_decode_exact(key_id_hex,
+                                          CRABS_ENVELOPE_RECIPIENT_ID_SIZE);
+      if (recipient_key_id.empty()) {
+        throw Napi::TypeError::New(env,
+            std::string(ctx) +
+            ": recipientKeyIdHex must be 64 hex characters (32-byte recipient key id)");
+      }
+    }
+
+    // The decoded signing scalar + its hex source are cleansed on EVERY
+    // exit (success + every refusal) — the guard's destructor.
+    std::string signing_hex = require_js_string(
+        options.Has("signingSecretKeyHex") ? options.Get("signingSecretKeyHex")
+                                           : env.Undefined(), ctx,
+        "signingSecretKeyHex");
+    std::vector<uint8_t> signing_sk;
+    SecretBytesGuard signing_guard{&signing_sk, &signing_hex};
+    signing_sk = hex_decode_exact(signing_hex, sig_shape->secret_key_size);
+    if (signing_sk.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": signingSecretKeyHex must be " +
+          std::to_string(sig_shape->secret_key_size * 2) + " hex characters (" +
+          std::to_string(sig_shape->secret_key_size) + "-byte " +
+          sig_shape->name + " signing key)");
+    }
+
+    if (node->machine()->base_state.abe_mk == nullptr) {
+      throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, ctx);
+    }
+
+    crypto_recipient_pub_t recipient;   // every field assigned below
+    memset(&recipient, 0, sizeof(recipient));
+    recipient.classical_pub = recipient_pk.data();
+    recipient.classical_pub_len = (uint32_t)recipient_pk.size();
+    recipient.kem_pub = kem_pk.empty() ? nullptr : kem_pk.data();
+
+    std::string user_id = options.Get("userId").As<Napi::String>().Utf8Value();
+    std::string attribute_string =
+        options.Get("attributes").As<Napi::String>().Utf8Value();
+    const uint64_t state_version = OptionalStamp(env, options, "stateVersion", ctx);
+    const uint64_t issued_at = OptionalStamp(env, options, "issuedAt", ctx);
+    const uint64_t expires_at = OptionalStamp(env, options, "expiresAt", ctx);
+
+    key_envelope_t* envelope = crypto_key_envelope_create_ex(
+        config, (const abe_master_key_t*)node->machine()->base_state.abe_mk,
+        signing_sk.data(), (uint32_t)signing_sk.size(), &recipient,
+        recipient_key_id.data(), user_id.c_str(), attribute_string.c_str(),
+        state_version, issued_at, expires_at);
+    if (envelope == nullptr) {
+      // The C seam's create signals refusal by NULL only; the typed refusal
+      // is invalid_param (the crypto.h-documented create_ex gates).
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+    }
+    return NewInstance(env, envelope);
+  }
+
+  // KeyEnvelope.deserialize(wire) — strict v4 parse (crypto_key_envelope_
+  // deserialize_v4). A malformed/truncated/non-0x04 wire (a v3 wire refuses
+  // the same way — the legacy form belongs to mintKeyEnvelope) refuses with
+  // the typed invalid_param.
+  static Napi::Value Deserialize(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "KeyEnvelope.deserialize";
+    if (info.Length() < 1 || !info[0].IsBuffer())
+      throw Napi::TypeError::New(env, "Expected the v4 envelope wire Buffer");
+    auto wire = info[0].As<Napi::Buffer<uint8_t>>();
+    if (wire.Length() == 0)
+      throw Napi::RangeError::New(env, std::string(ctx) + ": empty wire refuses");
+    key_envelope_t* envelope =
+        crypto_key_envelope_deserialize_v4(wire.Data(), wire.Length());
+    if (envelope == nullptr)
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+    return NewInstance(env, envelope);
+  }
+
+  // KeyEnvelope.verify(config, nodePublicKeyHex, expectedScheme, envelope,
+  // nowMs) → boolean. envelope accepts a KeyEnvelope OR its wire bytes (a
+  // wire input parses a temporary handle destroyed before returning).
+  static Napi::Value Verify(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "KeyEnvelope.verify";
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    if (info.Length() < 4)
+      throw Napi::TypeError::New(env,
+          "Expected (config, nodePublicKeyHex, expectedScheme, envelope, nowMs?)");
+    crypto_config_t config;
+    if (!info[0].IsBuffer() ||
+        info[0].As<Napi::Buffer<uint8_t>>().Length() !=
+            CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image");
+    }
+    _crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(), &config);
+    std::string scheme_name = require_js_string(info[2], ctx, "expectedScheme");
+    const SchemeKeyShape* sig_shape = SchemeShapeByName(scheme_name);
+    if (sig_shape == nullptr) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": expectedScheme must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
+    }
+    std::string pk_hex = require_js_string(info[1], ctx, "nodePublicKeyHex");
+    std::vector<uint8_t> nodePublicKey =
+        hex_decode_exact(pk_hex, sig_shape->public_key_size);
+    if (nodePublicKey.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": nodePublicKeyHex must be " +
+          std::to_string(sig_shape->public_key_size * 2) + " hex characters (" +
+          std::to_string(sig_shape->public_key_size) + "-byte " +
+          sig_shape->name + " public key)");
+    }
+    // Envelope borrow-or-wire resolution; the guard destroys a TEMPORARY
+    // handle (a wire input) but NOT a borrowed one.
+    key_envelope_t* envelope_ptr = nullptr;
+    bool temporary_handle = false;
+    if (info[3].IsObject() &&
+        info[3].As<Napi::Object>().InstanceOf(inst->key_envelope_ctor.Value())) {
+      KeyEnvelope* wrapper = KeyEnvelope::Unwrap(info[3].As<Napi::Object>());
+      if (wrapper == nullptr || wrapper->envelope_ == nullptr)
+        throw Napi::Error::New(env,
+            std::string(ctx) + ": a destroyed envelope refuses");
+      envelope_ptr = wrapper->envelope_;
+    } else if (info[3].IsBuffer()) {
+      auto wire = info[3].As<Napi::Buffer<uint8_t>>();
+      envelope_ptr = crypto_key_envelope_deserialize_v4(wire.Data(), wire.Length());
+      if (envelope_ptr == nullptr)
+        throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+      temporary_handle = true;
+    } else {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": envelope must be a KeyEnvelope or its v4 wire Buffer");
+    }
+    // A refusal IS the verify answer — the C seam returns bool, so a
+    // refused mask/scheme/expiry is FALSE, never a thrown error.
+    const uint64_t now_ms =
+        info.Length() >= 5 && !info[4].IsNull() && !info[4].IsUndefined()
+            ? require_u64_numeric(info[4], ctx, "nowMs") : 0;
+    bool verified = crypto_key_envelope_verify_ex(
+        &config, nodePublicKey.data(), (uint32_t)nodePublicKey.size(),
+        sig_shape->scheme, envelope_ptr, now_ms);
+    if (temporary_handle) crypto_key_envelope_destroy(envelope_ptr);
+    return Napi::Boolean::New(env, verified);
+  }
+
+  // KeyEnvelope.decrypt(config, envelope, options) → Buffer — the PLAINTEXT
+  // serialized CP-ABE key (cleanse-after-import semantics: import with
+  // Node.abeKeyFromWire, never persist). The C seam's error codes surface
+  // VERBATIM (alg_disabled / unauthorized / cryptographic_error).
+  static Napi::Value Decrypt(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "KeyEnvelope.decrypt";
+    auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
+    if (info.Length() < 3)
+      throw Napi::TypeError::New(env,
+          "Expected (config, envelope, options)");
+    crypto_config_t config;
+    if (!info[0].IsBuffer() ||
+        info[0].As<Napi::Buffer<uint8_t>>().Length() !=
+            CRABS_NODE_CRYPTO_CONFIG_PACKED_SIZE) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": config must be the packed 15-byte crypto config image");
+    }
+    _crypto_config_unpack(info[0].As<Napi::Buffer<uint8_t>>().Data(), &config);
+    if (!info[2].IsObject())
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": expected options { classicalSecretKeyHex, kemSecretKeyHex? }");
+    Napi::Object options = info[2].As<Napi::Object>();
+    if (!options.Has("classicalSecretKeyHex") ||
+        !options.Get("classicalSecretKeyHex").IsString()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": classicalSecretKeyHex must be an even-length hex string (32-byte secp256k1 | 48-byte P-384 scalar; the C seam pins the exact length per envelope mode)");
+    }
+    std::string classical_hex =
+        options.Get("classicalSecretKeyHex").As<Napi::String>().Utf8Value();
+    // The mode's exact scalar length is the envelope's own secret — the C
+    // seam pins it per enc_alg; JS validates hex shape + even length only.
+    if (classical_hex.empty() || classical_hex.length() % 2 != 0) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": classicalSecretKeyHex must be an even-length hex string (32-byte secp256k1 | 48-byte P-384 scalar; the C seam pins the exact length per envelope mode)");
+    }
+    const size_t classical_len = classical_hex.length() / 2;
+    std::vector<uint8_t> classical_sk(classical_len);
+    SecretBytesGuard classical_guard{&classical_sk, &classical_hex};
+    if (!hex_decode(classical_hex, classical_sk.data(), classical_len)) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": classicalSecretKeyHex must be hex — 32-byte secp256k1 | 48-byte P-384 scalar; the C seam pins the exact length per envelope mode");
+    }
+
+    std::vector<uint8_t> kem_sk;
+    SecretBytesGuard kem_guard{&kem_sk, nullptr};
+    if (options.Has("kemSecretKeyHex") &&
+        !options.Get("kemSecretKeyHex").IsNull() &&
+        !options.Get("kemSecretKeyHex").IsUndefined()) {
+      std::string kem_hex =
+          options.Get("kemSecretKeyHex").As<Napi::String>().Utf8Value();
+      kem_sk = hex_decode_exact(kem_hex, CRABS_MLKEM768_SK_SIZE);
+      // The hex copy of the KEM secret never outlives this block.
+      if (!kem_hex.empty()) OPENSSL_cleanse(&kem_hex[0], kem_hex.size());
+      if (kem_sk.empty()) {
+        throw Napi::TypeError::New(env,
+            std::string(ctx) +
+            ": kemSecretKeyHex must be 4800 hex characters (2400-byte ML-KEM-768 secret)");
+      }
+    }
+
+    key_envelope_t* envelope_ptr = nullptr;
+    bool temporary_handle = false;
+    if (info[1].IsObject() &&
+        info[1].As<Napi::Object>().InstanceOf(inst->key_envelope_ctor.Value())) {
+      KeyEnvelope* wrapper = KeyEnvelope::Unwrap(info[1].As<Napi::Object>());
+      if (wrapper == nullptr || wrapper->envelope_ == nullptr)
+        throw Napi::Error::New(env,
+            std::string(ctx) + ": a destroyed envelope refuses");
+      envelope_ptr = wrapper->envelope_;
+    } else if (info[1].IsBuffer()) {
+      auto wire = info[1].As<Napi::Buffer<uint8_t>>();
+      envelope_ptr = crypto_key_envelope_deserialize_v4(wire.Data(), wire.Length());
+      if (envelope_ptr == nullptr)
+        throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+      temporary_handle = true;
+    } else {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": envelope must be a KeyEnvelope or its v4 wire Buffer");
+    }
+
+    // The recovered plaintext (key material!) never outlives the frame —
+    // the guard cleanses it after the copy-out on every path.
+    std::vector<uint8_t> plain(4096, 0);
+    size_t plain_len = 0;
+    crabs_error_e rc = crypto_key_envelope_decrypt_sk_ex(
+        &config, envelope_ptr, classical_sk.data(), (uint32_t)classical_len,
+        kem_sk.empty() ? nullptr : kem_sk.data(), (uint32_t)kem_sk.size(),
+        plain.data(), plain.size(), &plain_len);
+    Napi::Value out = env.Null();
+    if (rc == CRABS_SUCCESS) {
+      out = Napi::Buffer<uint8_t>::Copy(env, plain.data(), plain_len);
+    }
+    OPENSSL_cleanse(plain.data(), plain.size());
+    if (temporary_handle) crypto_key_envelope_destroy(envelope_ptr);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return out;
+  }
+
+  // KeyEnvelope.generateSigningKeypair(scheme) — minimal key MATERIAL seam
+  // for the envelope parameters (raw fixed-size keygen over the C keygen
+  // primitives; phase-3a Task 4's dispatch keygen will carry the fuller
+  // scheme-parameterized surface). scheme: 'ecdsa-secp256k1'|'ecdsa-p384'|
+  // 'mldsa65' → { scheme, publicKeyHex, secretKeyHex }. secretKeyHex IS
+  // THE KEY — a bearer instrument; the decoding scratch is cleansed.
+  static Napi::Value GenerateSigningKeypair(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "KeyEnvelope.generateSigningKeypair";
+    if (info.Length() < 1 || !info[0].IsString())
+      throw Napi::TypeError::New(env, "Expected (schemeName)");
+    std::string scheme = require_js_string(info[0], ctx, "schemeName");
+    if (scheme == "ecdsa-secp256k1") {
+      ecdsa_keypair_t* keypair = crypto_ecdsa_generate();
+      if (keypair == nullptr)
+        throw crabs_error(env, CRABS_ERR_CRYPTOGRAPHIC_ERROR, ctx);
+      Napi::Object out = Napi::Object::New(env);
+      out.Set("scheme", Napi::String::New(env, scheme));
+      out.Set("publicKeyHex",
+              Napi::String::New(env, hex_encode(keypair->public_key, 33)));
+      out.Set("secretKeyHex",
+              Napi::String::New(env, hex_encode(keypair->private_key, 32)));
+      crypto_ecdsa_keypair_destroy(keypair);   // cleanses the struct
+      return out;
+    }
+    const SchemeKeyShape* sig_shape = SchemeShapeByName(scheme);
+    if (scheme != "ecdsa-p384" && scheme != "mldsa65") {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) +
+          ": scheme must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
+    }
+    std::vector<uint8_t> public_key(sig_shape->public_key_size);
+    std::vector<uint8_t> secret_key(sig_shape->secret_key_size);
+    crabs_error_e rc =
+        (scheme == "ecdsa-p384")
+            ? crypto_p384_keypair(public_key.data(), secret_key.data())
+            : crypto_mldsa65_keypair(public_key.data(), secret_key.data());
+    SecretBytesGuard secret_guard{&secret_key, nullptr};
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("scheme", Napi::String::New(env, scheme));
+    out.Set("publicKeyHex",
+            Napi::String::New(env, hex_encode(public_key.data(), public_key.size())));
+    out.Set("secretKeyHex",
+            Napi::String::New(env, hex_encode(secret_key.data(), secret_key.size())));
+    return out;
+  }
+
+  // KeyEnvelope.generateMlkem768Keypair() → { scheme: 'mlkem768',
+  // publicKeyHex, secretKeyHex } — the recipient KEM material for the
+  // hybrid-mlkem envelope alg (1184-byte pk / 2400-byte sk).
+  static Napi::Value GenerateMlkem768Keypair(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    static const char ctx[] = "KeyEnvelope.generateMlkem768Keypair";
+    std::vector<uint8_t> public_key(CRABS_MLKEM768_PK_SIZE);
+    std::vector<uint8_t> secret_key(CRABS_MLKEM768_SK_SIZE);
+    crabs_error_e rc = crypto_mlkem768_keypair(public_key.data(), secret_key.data());
+    SecretBytesGuard secret_guard{&secret_key, nullptr};
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("scheme", Napi::String::New(env, "mlkem768"));
+    out.Set("publicKeyHex",
+            Napi::String::New(env, hex_encode(public_key.data(), public_key.size())));
+    out.Set("secretKeyHex",
+            Napi::String::New(env, hex_encode(secret_key.data(), secret_key.size())));
+    return out;
+  }
+
+  // The v4 wire image (crypto_key_envelope_serialize_v4 — FROZEN layout).
+  // Only a v4 envelope serializes; a refusal is an Error here.
+  Napi::Value Serialize(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (envelope_ == nullptr)
+      throw Napi::Error::New(env, "KeyEnvelope.serialize: a destroyed envelope refuses");
+    std::vector<uint8_t> wire(CRABS_KEY_ENVELOPE_MAX_SIZE, 0);
+    size_t written = crypto_key_envelope_serialize_v4(envelope_, wire.data(),
+                                                      wire.size());
+    if (written == 0)
+      throw Napi::Error::New(env,
+          "KeyEnvelope.serialize: only a v4 envelope carries the v4 wire form");
+    Napi::Buffer<uint8_t> out = Napi::Buffer<uint8_t>::Copy(env, wire.data(), written);
+    // Sealed-blob hygiene: zero the staging copy once this copy-out read it
+    // (the C mint frames' defense-in-depth; the blob itself is encrypted).
+    OPENSSL_cleanse(wire.data(), wire.size());
+    return out;
+  }
+
+  void Destroy(const Napi::CallbackInfo& info) {
+    (void)info;
+    if (envelope_ != nullptr) {
+      crypto_key_envelope_destroy(envelope_);
+      envelope_ = nullptr;
+    }
+  }
+
+ private:
+  key_envelope_t* envelope_ = nullptr;
+};
+
+// The scheme shape table (defined out-of-line so kSchemeShapes can stay a
+// static member array without an inline-storage dance).
+const KeyEnvelope::SchemeKeyShape KeyEnvelope::kSchemeShapes[3] = {
+    {"ecdsa-secp256k1", ECDSA_SECP256K1, 32, 33},
+    {"ecdsa-p384", ECDSA_P384, CRABS_P384_SK_SIZE, CRABS_P384_PK_SIZE},
+    {"mldsa65", DILITHIUM_3, CRABS_MLDSA65_SK_SIZE, CRABS_MLDSA65_PK_SIZE},
+};
+
 // C change-hook trampoline: forward-declared before Node so the constructor
 // can register it; defined here so it can reach Node::EmitChange.
 static void _node_change_hook_thunk(state_t* state,
@@ -6871,6 +7473,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   Blueprint::Init(env, exports);
   Operation::Init(env, exports);
   Node::Init(env, exports);
+  KeyEnvelope::Init(env, exports);
 
   // Enum constant tables, mirroring the wasm bindings' tables — the same
   // naming blueprint fields take in wire form.

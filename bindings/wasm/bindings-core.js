@@ -151,6 +151,27 @@ function writeBytes(M, bytes) {
   return { ptr, len: bytes.length };
 }
 
+// Hex → bytes for staging callers that validate the exact length themselves
+// (the strict decode is the floor beneath them).
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let byteIndex = 0; byteIndex < bytes.length; byteIndex++) {
+    bytes[byteIndex] = parseInt(hex.substr(byteIndex * 2, 2), 16);
+  }
+  return bytes;
+}
+
+// writeString writes '' as a NULL pointer, which the C seam treats as a
+// missing argument — writeCstring always writes the NUL-terminated bytes, so
+// an EMPTY string keeps its legal C semantics (crypto.h create_ex takes an
+// empty attribute_string as "no attributes").
+function writeCstring(M, str) {
+  const lengthWithNul = M.lengthBytesUTF8(str) + 1;
+  const ptr = M._malloc(lengthWithNul);
+  M.stringToUTF8(str, ptr, lengthWithNul);
+  return ptr;
+}
+
 // Stage a 32-byte seal key from 64 hex chars. The caller MUST cleanse and
 // free the returned pointer after the C call:
 //   M.HEAPU8.fill(0, ptr, ptr + 32); M._free(ptr);
@@ -365,7 +386,7 @@ const ERROR_MESSAGES = {
   0x3004: 'type_mismatch',
   0x4001: 'serialization_error', 0x4002: 'cryptographic_error',
   0x5001: 'internal_error', 0x5002: 'out_of_memory', 0x5003: 'invalid_param',
-  0x5004: 'scheme_already_registered',
+  0x5004: 'scheme_already_registered', 0x5005: 'alg_disabled',
   0x6001: 'key_suspended', 0x6002: 'key_revoked', 0x6003: 'key_expired', 0x6004: 'key_not_active',
   0x6005: 'vault_unavailable',
   0x7001: 'already_performed', 0x7002: 'already_executed', 0x7003: 'condition_not_met',
@@ -619,6 +640,82 @@ function applyCryptoConfigOverride(M, amPtr, crypto, ctx) {
   wrapRc(rc, ctx);
 }
 
+// Read the machine's LIVE packed config (the getCryptoConfig blob) — the
+// default crypto selection source for seams that take a "config option or
+// defaults to the machine's current config" (the KeyEnvelope create seam).
+function readPackedCryptoConfig(M, amPtr, ctx) {
+  const packedPtr = M._malloc(CRYPTO_PACKED_SIZE);
+  try {
+    const rc = M._crabs_wasm_get_crypto_config(amPtr, packedPtr, CRYPTO_PACKED_SIZE);
+    if (rc !== 0) throw crabsError(rc, ctx);
+    return M.HEAPU8.slice(packedPtr, packedPtr + CRYPTO_PACKED_SIZE);
+  } finally {
+    M._free(packedPtr);
+  }
+}
+
+// Stage a variable-length SECRET hex blob. The caller MUST zero + free the
+// returned pointer on every path (the stageSealKey32 contract, widened):
+//   M.HEAPU8.fill(0, ptr, ptr + byteLen); M._free(ptr);
+function stageSecretHex(M, secretHex, byteLen, label, field) {
+  if (typeof secretHex !== 'string' ||
+      !new RegExp(`^[0-9a-fA-F]{${byteLen * 2}}$`).test(secretHex)) {
+    throw new TypeError(
+        `${label}: ${field} must be ${byteLen * 2} hex characters (${byteLen} bytes)`);
+  }
+  const ptr = M._malloc(byteLen);
+  hexDecode(M, secretHex, ptr, byteLen);
+  return ptr;
+}
+
+// Validate an unsigned integer/bignum stamp (state_version, issued_at,
+// expires_at) into a BigInt for the C u64 seam — mirrors the mintKeyEnvelope
+// expiresAt gate.
+function stampAsBigInt(value, ctx, field) {
+  if (value === undefined || value === null) return 0n;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`${ctx}: ${field} must be a non-negative whole number`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'bigint') {
+    if (value < 0n) {
+      throw new RangeError(`${ctx}: ${field} must be a non-negative whole number`);
+    }
+    return value;
+  }
+  throw new TypeError(`${ctx}: ${field} must be a number or BigInt`);
+}
+
+// Resolve the statics' "envelope instance or its wire bytes" argument: a
+// live KeyEnvelope forwards its C handle; wire bytes parse into a TEMPORARY
+// envelope handle (the strict v4 deserializer — malformed wire is the typed
+// invalid_param) that the CALLER MUST destroy in its finally.
+function resolveEnvelopeArg(M, envelope, envelopeCtor, ctx) {
+  if (envelope instanceof envelopeCtor) {
+    if (envelope._ptr === null) {
+      throw new Error(`${ctx}: a destroyed envelope refuses`);
+    }
+    return { ptr: envelope._ptr, temporary: false };
+  }
+  if (!ArrayBuffer.isView(envelope) || envelope.byteLength === 0) {
+    throw new TypeError(
+        `${ctx}: expected a KeyEnvelope or its v4 wire bytes (Uint8Array)`);
+  }
+  const wire = new Uint8Array(envelope.buffer, envelope.byteOffset, envelope.byteLength);
+  const { ptr, len } = writeBytes(M, wire);
+  let handle = null;
+  try {
+    handle = M._crypto_key_envelope_deserialize_v4(ptr, len);
+  } finally {
+    M.HEAPU8.fill(0, ptr, ptr + len);
+    M._free(ptr);
+  }
+  if (!handle) throw crabsError(0x5003, ctx);   // the strict parser's invalid_param
+  return { ptr: handle, temporary: true };
+}
+
 // Protocol states (protocol_state_e, src/CRABS/data_model.h:58-65) as the
 // JS words the recipes use; the executor consumes the numbers 0..4 in the
 // op's per-resource required_state / next_state arrays.
@@ -765,6 +862,412 @@ class AbeKey {
     const out = new Uint8Array(M.HEAPU8.subarray(data, data + len));
     M._crabs_wasm_key_wire_buffer_destroy(ser);
     return out;
+  }
+}
+
+// ============================================================
+// KeyEnvelope (phase-3a Task 2: the v4 `_ex` seams)
+// ============================================================
+
+// Envelope wire shapes (all values are the C constants, src/Crypto/crypto.h
+// + pqc.h): the 32-byte recipient id stamped into v4 envelopes, the 16 KiB
+// v4 wire ceiling, and the scheme key shapes create_ex's signing-sk switch
+// pins (32/33 | 48/49 | 4032/1952 — signature_scheme_e ids).
+const KEY_ENVELOPE_RECIPIENT_ID_BYTES = 32;   // CRABS_ENVELOPE_RECIPIENT_ID_SIZE
+const KEY_ENVELOPE_WIRE_CAP = 16384;          // CRABS_KEY_ENVELOPE_MAX_SIZE
+const MLKEM768_PK_BYTES = 1184;               // CRABS_MLKEM768_PK_SIZE
+const MLKEM768_SK_BYTES = 2400;               // CRABS_MLKEM768_SK_SIZE
+const KEY_ENVELOPE_SCHEME_SHAPES = {
+  'ecdsa-secp256k1': { id: 0x01, skBytes: 32,   pkBytes: 33 },
+  'ecdsa-p384':      { id: 0x0E, skBytes: 48,   pkBytes: 49 },
+  'mldsa65':         { id: 0x09, skBytes: 4032, pkBytes: 1952 },
+};
+
+// A handle over the C key_envelope_t. mintKeyEnvelope/decryptKeyEnvelope
+// (the Node surface) cover the frozen legacy v3 FLOW; this class is the
+// scheme-parameterized v4 TRANSPORT PRIMITIVE underneath the same C seam
+// family (crypto_key_envelope_*_ex): the caller names the signing key, the
+// recipient's P-384 (+ optional ML-KEM) public material, the recipient id,
+// and the config selection — C mints the CP-ABE key from the machine's
+// authority, seals it per the config's envelope_write alg, and signs it per
+// the config's sig_write_scheme. JS owns the handle (idempotent destroy);
+// the wire is opaque beyond serialize/deserialize.
+class KeyEnvelope {
+  constructor(M, ptr) {
+    this._M = M;
+    this._ptr = ptr;
+  }
+
+  destroy() {
+    if (this._ptr) {
+      // NULL-tolerant + cleansing in C; the handle dies after the call.
+      this._M._crypto_key_envelope_destroy(this._ptr);
+      this._ptr = null;
+    }
+  }
+
+  // The v4 wire image (crypto_key_envelope_serialize_v4 — FROZEN layout:
+  // format_version 0x04 | enc_alg | user_id | state_version | attrs_hash |
+  // issued_at | expires_at | recipient_key_id | kem_ct | sk_abe | sig tail).
+  // Only a v4 envelope serializes (a refusal is an Error here — nothing
+  // sensible to return). The heap staging copy of the sealed blob is zeroed
+  // after the copy-out (the C mint frames' defense-in-depth).
+  serialize() {
+    if (!this._ptr) {
+      throw new Error('KeyEnvelope.serialize: a destroyed envelope refuses');
+    }
+    const M = this._M;
+    const wirePtr = M._malloc(KEY_ENVELOPE_WIRE_CAP);
+    try {
+      const wireLen = M._crypto_key_envelope_serialize_v4(
+          this._ptr, wirePtr, KEY_ENVELOPE_WIRE_CAP);
+      if (wireLen === 0) {
+        throw new Error(
+            'KeyEnvelope.serialize: only a v4 envelope carries the v4 wire form');
+      }
+      const out = new Uint8Array(M.HEAPU8.subarray(wirePtr, wirePtr + wireLen));
+      M.HEAPU8.fill(0, wirePtr, wirePtr + wireLen);
+      return out;
+    } finally {
+      M._free(wirePtr);
+    }
+  }
+
+  // Create a v4 envelope from the machine's authority. `node` — the machine
+  // minting from (the authority stays inside it); `options`:
+  //   signingSecretKeyHex — the ISSUER's signing key, length pinned by the
+  //     config's sig_write_scheme (secp256k1 64 hex | p384 96 | mldsa65 8064);
+  //   recipientPublicKeyHex — the recipient's COMPRESSED P-384 public key
+  //     (98 hex / 49 bytes — both v4 algs seal to it);
+  //   recipientKemPublicKeyHex — hybrid-mlkem ONLY: the ML-KEM-768 public
+  //     key (2368 hex / 1184 bytes); hybrid without it refuses (no silent
+  //     downgrade);
+  //   recipientKeyIdHex — the recipient's registered key id (64 hex / 32
+  //     bytes; optional, defaults to the all-zero id);
+  //   userId, attributes — the named identity the CP-ABE key is minted for
+  //     (the signed attributes_hash describes EXACTLY this string);
+  //   stateVersion / issuedAt / expiresAt — number or BigInt stamps
+  //     (expiresAt 0 = no expiry);
+  //   config — the packed 15-byte crypto config (getCryptoConfig shape,
+  //     optionally modified); DEFAULT: the machine's current config. The
+  //     config's envelope_write picks the seal alg (the legacy v3 alg
+  //     refuses — create_ex never downgrades) and sig_write_scheme picks
+  //     the signing scheme.
+  // Failures throw the typed refusal of the C seam (create signals failure
+  // by NULL only, so the wrapper reports invalid_param — the length/mode
+  // gates are documented in crypto.h create_ex).
+  static async create(node, options) {
+    if (!(node instanceof Node)) {
+      throw new TypeError('KeyEnvelope.create: expected a Node (the minting machine)');
+    }
+    if (options === undefined || options === null || typeof options !== 'object' ||
+        Array.isArray(options)) {
+      throw new TypeError('KeyEnvelope.create: expected options { signingSecretKeyHex, ... }');
+    }
+    if (node._am === null) {
+      throw new Error('KeyEnvelope.create: a destroyed node cannot mint envelopes');
+    }
+    const M = await getModule();
+    const ctx = 'KeyEnvelope.create';
+
+    // Config selection: the explicit packed option or the machine's LIVE
+    // config — the pre-read lets JS name the scheme/wrong-shape refusals
+    // BEFORE any staging, and the C seam receives the same bytes.
+    const packedConfig = (options.config !== undefined && options.config !== null)
+        ? options.config
+        : readPackedCryptoConfig(M, node._am, ctx);
+    if (!ArrayBuffer.isView(packedConfig) || packedConfig.byteLength !== CRYPTO_PACKED_SIZE) {
+      throw new TypeError(
+          `${ctx}: config must be the packed 15-byte crypto config image (getCryptoConfig shape)`);
+    }
+    const configBytes = packedConfig instanceof Uint8Array
+        ? packedConfig
+        : new Uint8Array(packedConfig.buffer, packedConfig.byteOffset, packedConfig.byteLength);
+    const envelopeWriteAlg = configBytes[0];
+    const sigWriteSchemeId = configBytes[10];
+
+    if (envelopeWriteAlg === 0) {   // CRABS_ENVELOPE_ALG_ECIES_SECP256K1_V3
+      throw new TypeError(
+          `${ctx}: config.envelopeWrite is the legacy v3 alg — create_ex writes only the v4 algs ('ecies-p384'|'hybrid-mlkem'); the frozen v3 envelope is mintKeyEnvelope's form`);
+    }
+    const sigShape = Object.values(KEY_ENVELOPE_SCHEME_SHAPES)
+        .find(shape => shape.id === sigWriteSchemeId);
+    if (!sigShape) {
+      throw new TypeError(
+          `${ctx}: config.sigWrite must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65' (wire id ${sigWriteSchemeId} is not an implemented envelope signer)`);
+    }
+
+    // Recipient shape gates (fail BEFORE any secret is staged).
+    const recipientKeyHex = options.recipientPublicKeyHex;
+    if (typeof recipientKeyHex !== 'string' ||
+        !/^[0-9a-fA-F]{98}$/.test(recipientKeyHex)) {
+      throw new TypeError(
+          `${ctx}: recipientPublicKeyHex must be 98 hex characters (49-byte compressed P-384 public key)`);
+    }
+    const wantsHybrid = envelopeWriteAlg === 2;   // CRABS_ENVELOPE_ALG_HYBRID_MLKEM
+    const recipientKemHex = options.recipientKemPublicKeyHex;
+    if (wantsHybrid && (typeof recipientKemHex !== 'string' ||
+        !/^[0-9a-fA-F]{2368}$/.test(recipientKemHex))) {
+      throw new TypeError(
+          `${ctx}: the hybrid-mlkem alg requires recipientKemPublicKeyHex — 2368 hex characters (1184-byte ML-KEM-768 public key)`);
+    }
+    if (!wantsHybrid && recipientKemHex !== undefined && recipientKemHex !== null) {
+      throw new TypeError(
+          `${ctx}: recipientKemPublicKeyHex only applies to the hybrid-mlkem alg`);
+    }
+    const recipientKeyIdHex = options.recipientKeyIdHex;
+    if (recipientKeyIdHex !== undefined && recipientKeyIdHex !== null &&
+        (typeof recipientKeyIdHex !== 'string' ||
+         !/^[0-9a-fA-F]{64}$/.test(recipientKeyIdHex))) {
+      throw new TypeError(
+          `${ctx}: recipientKeyIdHex must be 64 hex characters (32-byte recipient key id)`);
+    }
+    if (typeof options.userId !== 'string' || options.userId.length === 0) {
+      throw new TypeError(`${ctx}: userId must be a non-empty string`);
+    }
+    if (typeof options.attributes !== 'string') {
+      throw new TypeError(`${ctx}: attributes must be a string (empty = no attributes)`);
+    }
+    const stateVersion = stampAsBigInt(options.stateVersion, ctx, 'stateVersion');
+    const issuedAt = stampAsBigInt(options.issuedAt, ctx, 'issuedAt');
+    const expiresAt = stampAsBigInt(options.expiresAt, ctx, 'expiresAt');
+
+    // Staging: EVERY secret pointer is zeroed + freed on every path.
+    const skPtr = stageSecretHex(M, options.signingSecretKeyHex, sigShape.skBytes,
+                                 ctx, 'signingSecretKeyHex');
+    const classicalPtr = writeBytes(M, hexToBytes(recipientKeyHex));
+    const kemPtr = wantsHybrid ? writeBytes(M, hexToBytes(recipientKemHex)) : { ptr: 0, len: 0 };
+    const keyIdPtr = M._malloc(KEY_ENVELOPE_RECIPIENT_ID_BYTES);
+    if (recipientKeyIdHex === undefined || recipientKeyIdHex === null) {
+      M.HEAPU8.fill(0, keyIdPtr, keyIdPtr + KEY_ENVELOPE_RECIPIENT_ID_BYTES);
+    } else {
+      hexDecode(M, recipientKeyIdHex, keyIdPtr, KEY_ENVELOPE_RECIPIENT_ID_BYTES);
+    }
+    const configPtr = writeBytes(M, configBytes);
+    const userIdPtr = writeCstring(M, options.userId);
+    const attrsPtr = writeCstring(M, options.attributes);
+    const rcPtr = M._malloc(4);
+    try {
+      const envPtr = M._crabs_wasm_key_envelope_create_ex(
+          node._am, configPtr.ptr, configBytes.byteLength, skPtr, sigShape.skBytes,
+          classicalPtr.ptr, 49, kemPtr.ptr, kemPtr.len,
+          keyIdPtr, KEY_ENVELOPE_RECIPIENT_ID_BYTES, userIdPtr, attrsPtr,
+          stateVersion, issuedAt, expiresAt, rcPtr);
+      if (!envPtr) throw crabsError(M.getValue(rcPtr, 'i32'), ctx);
+      return new KeyEnvelope(M, envPtr);
+    } finally {
+      // Signing-key bytes never linger in the module heap past the call.
+      M.HEAPU8.fill(0, skPtr, skPtr + sigShape.skBytes);
+      freeAll(M, skPtr, classicalPtr.ptr, kemPtr.ptr, keyIdPtr, configPtr.ptr,
+              userIdPtr, attrsPtr, rcPtr);
+    }
+  }
+
+  // Strict v4 parse of a KeyEnvelope.serialize() wire (malformed/short wire
+  // → the typed invalid_param; a v3 wire refuses the same way — the legacy
+  // form belongs to mintKeyEnvelope). Returns a JS-owned KeyEnvelope.
+  static async deserialize(wire) {
+    requireWireBytes(wire, 'KeyEnvelope.deserialize');
+    if (wire.length === 0) {
+      throw new Error('KeyEnvelope.deserialize: empty wire refuses');
+    }
+    const M = await getModule();
+    const { ptr, len } = writeBytes(
+        M, new Uint8Array(wire.buffer, wire.byteOffset, wire.byteLength));
+    try {
+      const envPtr = M._crypto_key_envelope_deserialize_v4(ptr, len);
+      if (!envPtr) throw crabsError(0x5003, 'KeyEnvelope.deserialize');
+      return new KeyEnvelope(M, envPtr);
+    } finally {
+      M.HEAPU8.fill(0, ptr, ptr + len);   // sealed blob — never lingers
+      M._free(ptr);
+    }
+  }
+
+  // Verify an envelope's signature + freshness against an issuer public key
+  // (crypto_key_envelope_verify_ex). config — the packed 15-byte image
+  // (the sig accept mask must admit the envelope's own scheme, else FALSE —
+  // a refusal, never an error). nodePublicKeyHex — length per expectedScheme.
+  // expectedScheme — 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65' (the envelope's
+  // own signature_scheme byte must EQUAL it: no downgrade via a flipped
+  // wire byte). envelope — a KeyEnvelope or its v4 wire bytes (a wire input
+  // parses a temporary handle destroyed before returning). nowMs — the
+  // caller's epoch-ms clock (0 = no clock: any expiry unknown → refused for
+  // non-zero expires_at, the C expiry convention). Returns boolean.
+  static async verify(configPacked, nodePublicKeyHex, expectedScheme,
+                      envelope, nowMs) {
+    if (!ArrayBuffer.isView(configPacked) || configPacked.byteLength !== CRYPTO_PACKED_SIZE) {
+      throw new TypeError(
+          'KeyEnvelope.verify: config must be the packed 15-byte crypto config image');
+    }
+    const sigShape = KEY_ENVELOPE_SCHEME_SHAPES[expectedScheme];
+    if (!sigShape) {
+      throw new TypeError(
+          "KeyEnvelope.verify: expectedScheme must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
+    }
+    if (typeof nodePublicKeyHex !== 'string' ||
+        !new RegExp(`^[0-9a-fA-F]{${sigShape.pkBytes * 2}}$`).test(nodePublicKeyHex)) {
+      throw new TypeError(
+          `KeyEnvelope.verify: nodePublicKeyHex must be ${sigShape.pkBytes * 2} hex characters (${sigShape.pkBytes}-byte ${expectedScheme} public key)`);
+    }
+    if (nowMs !== undefined && nowMs !== null &&
+        (typeof nowMs !== 'number' && typeof nowMs !== 'bigint')) {
+      throw new TypeError('KeyEnvelope.verify: nowMs must be a number or BigInt');
+    }
+    const M = await getModule();
+    const { ptr: envPtr, temporary } = resolveEnvelopeArg(M, envelope, KeyEnvelope, 'KeyEnvelope.verify');
+    // Every refusable argument resolves BEFORE any staging — a throw on the
+    // stamp would otherwise leak the config/pk stagings below.
+    const nowStamp = stampAsBigInt(nowMs, 'KeyEnvelope.verify', 'nowMs');
+    const configPtr = writeBytes(
+        M, configPacked instanceof Uint8Array
+            ? configPacked
+            : new Uint8Array(configPacked.buffer, configPacked.byteOffset, configPacked.byteLength));
+    const pkPtr = M._malloc(sigShape.pkBytes);
+    hexDecode(M, nodePublicKeyHex, pkPtr, sigShape.pkBytes);
+    try {
+      const verified = M._crabs_wasm_key_envelope_verify_ex(
+          configPtr.ptr, CRYPTO_PACKED_SIZE, pkPtr, sigShape.pkBytes, sigShape.id,
+          envPtr, nowStamp);
+      return verified === 1;
+    } finally {
+      freeAll(M, configPtr.ptr, pkPtr);
+      if (temporary) M._crypto_key_envelope_destroy(envPtr);
+    }
+  }
+
+  // Open the sealed CP-ABE key: crypto_key_envelope_decrypt_sk_ex with the
+  // recipient's private material. config — packed 15-byte image (the
+  // envelope accept mask GATES: a refused format refuses with the C seam's
+  // code VERBATIM — alg_disabled). envelope — KeyEnvelope or its wire bytes.
+  // options.classicalSecretKeyHex — the P-384 key (96 hex) whose public key
+  // sealed the envelope (64 hex for a legacy-secp256k1-classical form read
+  // through this seam). options.kemSecretKeyHex — hybrid ONLY: the ML-KEM-768
+  // secret (4800 hex / 2400 bytes); hybrid without it refuses with the SAME
+  // unauthorized a wrong key produces (no oracle). Wrong-key / tampered-blob
+  // tag failures refuse unauthorized verbatim. The returned bytes are the
+  // PLAINTEXT SERIALIZED CP-ABE KEY — cleanse-after-import semantics; import
+  // with Node.abeKeyFromWire, never persist.
+  static async decrypt(configPacked, envelope, options) {
+    if (!ArrayBuffer.isView(configPacked) || configPacked.byteLength !== CRYPTO_PACKED_SIZE) {
+      throw new TypeError(
+          'KeyEnvelope.decrypt: config must be the packed 15-byte crypto config image');
+    }
+    if (options === undefined || options === null || typeof options !== 'object' ||
+        Array.isArray(options)) {
+      throw new TypeError(
+          'KeyEnvelope.decrypt: expected options { classicalSecretKeyHex, kemSecretKeyHex? }');
+    }
+    if (typeof options.classicalSecretKeyHex !== 'string' ||
+        options.classicalSecretKeyHex.length === 0 ||
+        options.classicalSecretKeyHex.length % 2 !== 0 ||
+        !/^[0-9a-fA-F]+$/.test(options.classicalSecretKeyHex)) {
+      throw new TypeError(
+          'KeyEnvelope.decrypt: classicalSecretKeyHex must be an even-length hex string (32-byte secp256k1 | 48-byte P-384 scalar; the C seam pins the exact length per envelope mode)');
+    }
+    if (options.kemSecretKeyHex !== undefined && options.kemSecretKeyHex !== null &&
+        (typeof options.kemSecretKeyHex !== 'string' ||
+         !/^[0-9a-fA-F]{4800}$/.test(options.kemSecretKeyHex))) {
+      throw new TypeError(
+          'KeyEnvelope.decrypt: kemSecretKeyHex must be 4800 hex characters (2400-byte ML-KEM-768 secret)');
+    }
+    const M = await getModule();
+    const { ptr: envPtr, temporary } = resolveEnvelopeArg(M, envelope, KeyEnvelope, 'KeyEnvelope.decrypt');
+    const configPtr = writeBytes(
+        M, configPacked instanceof Uint8Array
+            ? configPacked
+            : new Uint8Array(configPacked.buffer, configPacked.byteOffset, configPacked.byteLength));
+    const classicalLen = options.classicalSecretKeyHex.length / 2;
+    const classicalPtr = M._malloc(classicalLen);
+    hexDecode(M, options.classicalSecretKeyHex, classicalPtr, classicalLen);
+    const kemLen = MLKEM768_SK_BYTES;
+    const kemPtr = (options.kemSecretKeyHex !== undefined &&
+                    options.kemSecretKeyHex !== null)
+        ? stageSecretHex(M, options.kemSecretKeyHex, kemLen,
+                         'KeyEnvelope.decrypt', 'kemSecretKeyHex')
+        : 0;
+    const rcPtr = M._malloc(4);
+    let plain = null;
+    try {
+      plain = M._crabs_wasm_key_envelope_decrypt_sk_ex(
+          configPtr.ptr, CRYPTO_PACKED_SIZE, envPtr,
+          classicalPtr, classicalLen, kemPtr, kemPtr ? kemLen : 0, rcPtr);
+      if (!plain) throw crabsError(M.getValue(rcPtr, 'i32'), 'KeyEnvelope.decrypt');
+      const plainLen = M._crabs_wasm_buffer_len(plain);
+      const plainData = M._crabs_wasm_buffer_data(plain);
+      const out = new Uint8Array(M.HEAPU8.subarray(plainData, plainData + plainLen));
+      return out;
+    } finally {
+      // Both private-key stagings never linger past the call.
+      M.HEAPU8.fill(0, classicalPtr, classicalPtr + classicalLen);
+      freeAll(M, configPtr.ptr, classicalPtr, rcPtr);
+      if (kemPtr) {
+        M.HEAPU8.fill(0, kemPtr, kemPtr + kemLen);
+        M._free(kemPtr);
+      }
+      // The plaintext ABE key staging never outlives the frame: the KEY-WIRE
+      // cleansed destroy wipes the buffer contents once this copy-out read.
+      if (plain) M._crabs_wasm_key_wire_buffer_destroy(plain);
+      if (temporary) M._crypto_key_envelope_destroy(envPtr);
+    }
+  }
+
+  // Minimal PQ/secp key MATERIAL seam for the envelope parameters (raw
+  // fixed-size keygen over the C primitives; phase-3a Task 4's dispatch
+  // keygen will carry the fuller scheme-parameterized surface):
+  //   generateSigningKeypair('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65')
+  //     → { scheme, publicKeyHex, secretKeyHex } (compressed pk form)
+  //   generateMlkem768Keypair()
+  //     → { scheme: 'mlkem768', publicKeyHex, secretKeyHex } (1184/2400 B)
+  // secretKeyHex IS THE KEY — a bearer instrument; the C-side scratch is
+  // cleansed before release.
+  static async generateSigningKeypair(schemeName) {
+    const M = await getModule();
+    if (schemeName === 'ecdsa-secp256k1') {
+      const kpPtr = M._crypto_ecdsa_generate();   // ecdsa_keypair_t: sk(32)||pk(33)
+      if (!kpPtr) throw new Error('KeyEnvelope.generateSigningKeypair failed');
+      const secretKeyHex = hexEncode(M.HEAPU8.subarray(kpPtr, kpPtr + 32), 32);
+      const publicKeyHex = hexEncode(M.HEAPU8.subarray(kpPtr + 32, kpPtr + 65), 33);
+      M._crypto_ecdsa_keypair_destroy(kpPtr);     // cleanses
+      return { scheme: schemeName, publicKeyHex, secretKeyHex };
+    }
+    if (schemeName !== 'ecdsa-p384' && schemeName !== 'mldsa65') {
+      throw new TypeError(
+          "KeyEnvelope.generateSigningKeypair: scheme must be one of 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'");
+    }
+    const sigShape = KEY_ENVELOPE_SCHEME_SHAPES[schemeName];
+    const pkPtr = M._malloc(sigShape.pkBytes);
+    const skPtr = M._malloc(sigShape.skBytes);
+    const rc = (schemeName === 'ecdsa-p384')
+        ? M._crypto_p384_keypair(pkPtr, skPtr)
+        : M._crypto_mldsa65_keypair(pkPtr, skPtr);
+    try {
+      if (rc !== 0) throw crabsError(rc, 'KeyEnvelope.generateSigningKeypair');
+      const publicKeyHex = hexEncode(M.HEAPU8.subarray(pkPtr, pkPtr + sigShape.pkBytes), sigShape.pkBytes);
+      const secretKeyHex = hexEncode(M.HEAPU8.subarray(skPtr, skPtr + sigShape.skBytes), sigShape.skBytes);
+      return { scheme: schemeName, publicKeyHex, secretKeyHex };
+    } finally {
+      M.HEAPU8.fill(0, skPtr, skPtr + sigShape.skBytes);
+      freeAll(M, pkPtr, skPtr);
+    }
+  }
+
+  static async generateMlkem768Keypair() {
+    const M = await getModule();
+    const pkPtr = M._malloc(MLKEM768_PK_BYTES);
+    const skPtr = M._malloc(MLKEM768_SK_BYTES);
+    const rc = M._crypto_mlkem768_keypair(pkPtr, skPtr);
+    try {
+      if (rc !== 0) throw crabsError(rc, 'KeyEnvelope.generateMlkem768Keypair');
+      const publicKeyHex = hexEncode(M.HEAPU8.subarray(pkPtr, pkPtr + MLKEM768_PK_BYTES), MLKEM768_PK_BYTES);
+      const secretKeyHex = hexEncode(M.HEAPU8.subarray(skPtr, skPtr + MLKEM768_SK_BYTES), MLKEM768_SK_BYTES);
+      return { scheme: 'mlkem768', publicKeyHex, secretKeyHex };
+    } finally {
+      // The secret copy-out is cleansed before the staging buffers free.
+      M.HEAPU8.fill(0, skPtr, skPtr + MLKEM768_SK_BYTES);
+      M._free(pkPtr);
+      M._free(skPtr);
+    }
   }
 }
 
@@ -4555,7 +5058,7 @@ class RaftHost {
 // Module exports
 // ============================================================
 
-  return { Node, KeyPair, Operation, Blueprint, TRUST_MODE, DATA_TYPE, CRDT_TYPE, WRITE_DOMAIN, getModule, wireVersions };
+  return { Node, KeyPair, Operation, Blueprint, KeyEnvelope, TRUST_MODE, DATA_TYPE, CRDT_TYPE, WRITE_DOMAIN, getModule, wireVersions };
 }
 
 // UMD: CommonJS for Node/bundlers; window.CRABSWasmCore for plain <script>

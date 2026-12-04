@@ -1,0 +1,313 @@
+'use strict';
+
+// PQ key envelope `_ex` seams (phase-3a Task 2, crabs-wasm): the
+// scheme-parameterized v4 transport primitives (KeyEnvelope class —
+// create/verify/decrypt/serialize/deserialize) over the
+// crypto_key_envelope_*_ex family, mirroring the native battery
+// (test/test_key_envelope_v4.cpp) and the node binding battery
+// (bindings/node/test/key-envelope-v4.js).
+//
+// Config source convention (shared with Task 1's surfaces): create takes a
+// `config` OPTION (the packed 15-byte getCryptoConfig image, optionally
+// modified) or defaults to the machine's live config; verify/decrypt take
+// the packed image explicitly (verify/decrypt carry no machine).
+//
+// Scheme names mirror the registry map: 'ecdsa-secp256k1' | 'ecdsa-p384' |
+// 'mldsa65' — the same names the crypto.sigWrite option accepts
+// (crypto_config.h accept bits: sig 0 secp256k1 / 1 p384 / 2 mldsa65;
+// envelope bits 0 v3 / 1 v4-secp / 2 p384 / 3 hybrid).
+//
+// Failure surfacing (the C seam contract): create/deserialize signal refusal
+// by NULL only → typed invalid_param; decrypt_sk_ex surfaces its code
+// VERBATIM (alg_disabled for a refused format, unauthorized for a wrong key
+// or tampered blob), and verify is a boolean (a refusal IS the answer).
+
+const assert = require('assert');
+const { Node, KeyPair, KeyEnvelope } = require('..');
+
+const payload = 'envelope-sealed capability';
+
+async function main() {
+  const node = await Node.create('admin', { ordering: 'hlc' });
+  const defaultConfig = node.getCryptoConfig();   // the packed 15-byte image
+  assert(defaultConfig instanceof Uint8Array && defaultConfig.length === 15,
+    'getCryptoConfig returns the packed 15-byte image');
+
+  const configWithField = (offset, value) => {
+    const copy = new Uint8Array(defaultConfig);
+    copy[offset] = value;
+    return copy;
+  };
+
+  // ------------------------------------------------------------------
+  // 1. P-384 ECIES envelope round trip (the DEFAULT config's write alg):
+  //    create → serialize → deserialize → verify → decrypt → the recovered
+  //    plaintext is a live CP-ABE reader key for THIS machine's authority.
+  // ------------------------------------------------------------------
+  const issuer = await KeyPair.generate();   // sigWrite = secp256k1
+  const reader = await KeyEnvelope.generateSigningKeypair('ecdsa-p384');
+  const envelope = await KeyEnvelope.create(node, {
+    signingSecretKeyHex: issuer.privateKeyHex(),
+    recipientPublicKeyHex: reader.publicKeyHex,
+    recipientKeyIdHex: '11'.repeat(32),
+    userId: 'alice',
+    attributes: 'role:admin',
+    stateVersion: 7,
+    issuedAt: 1000,
+  });
+  const wire = envelope.serialize();
+  assert.ok(wire instanceof Uint8Array && wire.length > 0,
+    'serialize returns the v4 wire bytes');
+  const loaded = await KeyEnvelope.deserialize(wire);
+  assert.ok(
+    await KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', loaded, 2000),
+    'the issuer key verifies under the signed scheme');
+  assert.ok(
+    await KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', wire, 2000),
+    'verify accepts the raw wire bytes too');
+  const plain = await KeyEnvelope.decrypt(defaultConfig, loaded,
+                                          { classicalSecretKeyHex: reader.secretKeyHex });
+  assert.ok(plain instanceof Uint8Array && plain.length > 0,
+    'decrypt recovers the sealed ABE key');
+  const recoveredKey = node.abeKeyFromWire(plain);
+  const sealed = node.encrypt(payload, 'role_admin');
+  assert.ok(Buffer.from(node.abeDecrypt(recoveredKey, sealed)).equals(Buffer.from(payload)),
+    'the envelope-recovered key decrypts (sk_abe round-tripped)');
+  recoveredKey.destroy();
+  loaded.destroy();
+  envelope.destroy();
+
+  // ------------------------------------------------------------------
+  // 2. Hybrid ML-KEM round trip: config's envelope_write byte → hybrid, the
+  //    recipient carries P-384 + ML-KEM-768 material, decrypt needs the
+  //    KEM secret — and hybrid WITHOUT one refuses with the SAME
+  //    unauthorized a wrong key produces (no error oracle).
+  // ------------------------------------------------------------------
+  const hybridConfig = configWithField(0, 2);
+  const kemReader = await KeyEnvelope.generateMlkem768Keypair();
+  assert.strictEqual(kemReader.publicKeyHex.length, 2368,
+    'the ML-KEM-768 public key is the 1184-byte C shape');
+  const hybridEnvelope = await KeyEnvelope.create(node, {
+    signingSecretKeyHex: issuer.privateKeyHex(),
+    recipientPublicKeyHex: reader.publicKeyHex,
+    recipientKemPublicKeyHex: kemReader.publicKeyHex,
+    userId: 'hybrid-reader',
+    attributes: 'role:admin',
+    config: hybridConfig,
+  });
+  const hybridWire = hybridEnvelope.serialize();
+  const hybridLoaded = await KeyEnvelope.deserialize(hybridWire);
+  const hybridPlain = await KeyEnvelope.decrypt(
+      defaultConfig, hybridLoaded,
+      { classicalSecretKeyHex: reader.secretKeyHex,
+        kemSecretKeyHex: kemReader.secretKeyHex });
+  const hybridKey = node.abeKeyFromWire(hybridPlain);
+  assert.ok(Buffer.from(node.abeDecrypt(hybridKey, sealed)).equals(Buffer.from(payload)),
+    'the hybrid-recovered key decrypts (kem secret required and sufficient)');
+  hybridKey.destroy();
+  hybridLoaded.destroy();
+  hybridEnvelope.destroy();
+  await assert.rejects(
+    () => KeyEnvelope.decrypt(defaultConfig, hybridWire,
+                              { classicalSecretKeyHex: reader.secretKeyHex }),
+    (refusal) => refusal instanceof Error && /unauthorized/.test(refusal.message),
+    'hybrid decrypt without the kem secret refuses with the no-oracle unauthorized');
+
+  // ------------------------------------------------------------------
+  // 3. A fully-PQ envelope: an ML-DSA-65-signed envelope round trips
+  //    through the same seams (scheme parameterization end to end). The
+  //    signing sk shape is the 4032-byte C size, the expectedScheme name
+  //    maps to the DILITHIUM_3 id, and the verify pk gate is the 1952-byte
+  //    ML-DSA public key.
+  // ------------------------------------------------------------------
+  const mldsaConfig = configWithField(10, 0x09);
+  const pqSigner = await KeyEnvelope.generateSigningKeypair('mldsa65');
+  assert.strictEqual(pqSigner.publicKeyHex.length, 3904,
+    'the ML-DSA-65 public key is the 1952-byte C shape');
+  const pqEnvelope = await KeyEnvelope.create(node, {
+    signingSecretKeyHex: pqSigner.secretKeyHex,
+    recipientPublicKeyHex: reader.publicKeyHex,
+    userId: 'pq-reader',
+    attributes: 'role:admin',
+    config: mldsaConfig,
+  });
+  const pqWire = pqEnvelope.serialize();
+  assert.ok(
+    await KeyEnvelope.verify(mldsaConfig, pqSigner.publicKeyHex, 'mldsa65',
+                             await KeyEnvelope.deserialize(pqWire), 0),
+    'the mldsa65-signed envelope verifies under its scheme');
+  // The envelope's own scheme byte must EQUAL the expectation: a mismatched
+  // expectation refuses FALSE (no downgrade via a flipped wire byte).
+  assert.strictEqual(
+    await KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', pqWire, 0),
+    false,
+    'a wrong expectedScheme refuses false (the envelope scheme byte must match)');
+  const pqPlain = await KeyEnvelope.decrypt(
+      defaultConfig, pqWire, { classicalSecretKeyHex: reader.secretKeyHex });
+  assert.ok(pqPlain.length > 0, 'the mldsa65-signed envelope still opens');
+  pqEnvelope.destroy();
+
+  // ------------------------------------------------------------------
+  // 4. Config-mask refusals, VERBATIM:
+  //    - decrypt under a classic-accept-only config → alg_disabled (the C
+  //      decrypt seam's documented gate code);
+  //    - verify under a config whose sig mask clears the envelope scheme →
+  //      false.
+  // ------------------------------------------------------------------
+  const classicOnlyConfig = new Uint8Array(15);
+  classicOnlyConfig[1] = 0x01;   // envelopeAcceptMask: v3-secp256k1 read only
+  classicOnlyConfig[6] = 0x03;
+  classicOnlyConfig[11] = 0x07;
+  await assert.rejects(
+    () => KeyEnvelope.decrypt(classicOnlyConfig, wire,
+                              { classicalSecretKeyHex: reader.secretKeyHex }),
+    (refusal) => refusal instanceof Error && /alg_disabled/.test(refusal.message),
+    'a classic-accept-only mask refuses the v4 envelope decrypt with alg_disabled verbatim');
+  const noSecpMask = configWithField(11, 0x06);   // secp bit off
+  assert.strictEqual(
+    await KeyEnvelope.verify(noSecpMask, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', wire, 0),
+    false,
+    'a cleared sig accept bit refuses envelope verification (false, not an error)');
+
+  // ------------------------------------------------------------------
+  // 5. Expiry enforcement rides verify (boundary convention: valid AT the
+  //    boundary, expired strictly past it; 0 = no expiry).
+  // ------------------------------------------------------------------
+  const expiring = await KeyEnvelope.create(node, {
+    signingSecretKeyHex: issuer.privateKeyHex(),
+    recipientPublicKeyHex: reader.publicKeyHex,
+    userId: 'expiring-reader',
+    attributes: 'role:admin',
+    expiresAt: 1000,
+  });
+  const expiringWire = expiring.serialize();
+  assert.ok(
+    await KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', expiringWire, 1000),
+    'the envelope is valid AT its expiry boundary');
+  assert.strictEqual(
+    await KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', expiringWire, 1001),
+    false,
+    'the envelope is expired strictly past its boundary');
+  expiring.destroy();
+
+  // ------------------------------------------------------------------
+  // 6. Wrong recipient → unauthorized (AEAD tag failure, indistinguishable
+  //    from tampering by design).
+  // ------------------------------------------------------------------
+  const stranger = await KeyEnvelope.generateSigningKeypair('ecdsa-p384');
+  await assert.rejects(
+    () => KeyEnvelope.decrypt(defaultConfig, wire,
+                              { classicalSecretKeyHex: stranger.secretKeyHex }),
+    (refusal) => refusal instanceof Error && /unauthorized/.test(refusal.message),
+    'a non-recipient key refuses unauthorized verbatim');
+
+  // ------------------------------------------------------------------
+  // 7. Malformed inputs → typed refusals, never a crash: short/truncated
+  //    wire deserialize, a legacy v3 wire through the strict v4 parser,
+  //    wrong signing-key length, the legacy write alg, hybrid-without-kem,
+  //    and a wrong recipient key shape.
+  // ------------------------------------------------------------------
+  await assert.rejects(() => KeyEnvelope.deserialize(wire.subarray(0, 40)),
+    (refusal) => refusal instanceof Error && /invalid_param/.test(refusal.message),
+    'a truncated wire refuses invalid_param');
+  await assert.rejects(() => KeyEnvelope.deserialize(new Uint8Array(0)),
+    /empty wire refuses/, 'an empty wire refuses');
+  await assert.rejects(() => KeyEnvelope.deserialize(new Uint8Array(3900).fill(0x04)),
+    (refusal) => refusal instanceof Error && /invalid_param/.test(refusal.message),
+    'a garbage v4-length blob refuses invalid_param (length gates, not corruption)');
+
+  // v3 byte-compat pin: the frozen legacy envelope (node.mintKeyEnvelope)
+  // stays a separate form — the strict v4 parser REFUSES it, and the legacy
+  // mint/open flow still works unchanged (byte-compat extended, not broken;
+  // the full legacy battery stays in test/key-transport.js).
+  const carolKey = await KeyPair.generate();
+  node.registerUser('carol', carolKey.publicKeyHex(), 'adult');
+  const legacyWire = node.mintKeyEnvelope('carol');
+  assert.ok(legacyWire instanceof Uint8Array && legacyWire.length > 0,
+    'the legacy v3 mint still produces its wire');
+  await assert.rejects(() => KeyEnvelope.deserialize(legacyWire),
+    (refusal) => refusal instanceof Error && /invalid_param/.test(refusal.message),
+    'the v4 parser refuses a legacy v3 wire (separate frozen forms)');
+  const legacyOpen = node.decryptKeyEnvelope(
+      legacyWire, { privateKeyHex: carolKey.privateKeyHex() });
+  legacyOpen.destroy();
+
+  await assert.rejects(
+    () => KeyEnvelope.create(node, {
+      signingSecretKeyHex: issuer.privateKeyHex(),
+      recipientPublicKeyHex: reader.publicKeyHex,
+      userId: 'short-sig',
+      attributes: 'role:admin',
+      config: configWithField(10, 0x09),   // mldsa65 write…
+    }),
+    (refusal) => /signingSecretKeyHex must be 8064 hex characters/.test(refusal.message),
+    'a 32-byte signing key against an mldsa65 write scheme refuses with the shape refusal');
+
+  await assert.rejects(
+    () => KeyEnvelope.create(node, {
+      signingSecretKeyHex: issuer.privateKeyHex(),
+      recipientPublicKeyHex: reader.publicKeyHex,
+      userId: 'legacy-alg',
+      attributes: 'role:admin',
+      config: configWithField(0, 0),
+    }),
+    /legacy v3 alg/,
+    'the legacy write alg refuses at create (no silent downgrade)');
+
+  await assert.rejects(
+    () => KeyEnvelope.create(node, {
+      signingSecretKeyHex: issuer.privateKeyHex(),
+      recipientPublicKeyHex: reader.publicKeyHex,
+      userId: 'no-kem',
+      attributes: 'role:admin',
+      config: hybridConfig,
+    }),
+    /hybrid-mlkem alg requires recipientKemPublicKeyHex/,
+    'hybrid without the kem public key refuses');
+
+  await assert.rejects(
+    () => KeyEnvelope.create(node, {
+      signingSecretKeyHex: issuer.privateKeyHex(),
+      recipientPublicKeyHex: reader.publicKeyHex,
+      recipientKemPublicKeyHex: kemReader.publicKeyHex,
+      userId: 'stray-kem',
+      attributes: 'role:admin',
+    }),
+    /recipientKemPublicKeyHex only applies/,
+    'a kem public key on a non-hybrid alg refuses');
+
+  await assert.rejects(
+    () => KeyEnvelope.create(node, {
+      signingSecretKeyHex: issuer.privateKeyHex(),
+      recipientPublicKeyHex: issuer.publicKeyHex(),   // 33-byte secp form
+      userId: 'wrong-pk',
+      attributes: 'role:admin',
+    }),
+    /recipientPublicKeyHex must be 98 hex characters/,
+    'a 33-byte (secp256k1) recipient key refuses with the shape refusal');
+
+  // Destroyed handles refuse; destroy is idempotent.
+  const disposed = await KeyEnvelope.create(node, {
+    signingSecretKeyHex: issuer.privateKeyHex(),
+    recipientPublicKeyHex: reader.publicKeyHex,
+    userId: 'disposable',
+    attributes: '',
+  });
+  disposed.destroy();
+  disposed.destroy();
+  assert.throws(() => disposed.serialize(), /destroyed envelope refuses/,
+    'a destroyed envelope refuses serialize');
+
+  console.log('key-envelope-v4: all assertions passed');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

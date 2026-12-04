@@ -61,6 +61,144 @@ export namespace KeyPair {
 }
 
 /**
+ * A v4 key envelope handle — the scheme-parameterized TRANSPORT PRIMITIVE
+ * beneath the frozen legacy envelope flow (Node.mintKeyEnvelope /
+ * Node.decryptKeyEnvelope). The caller names the ISSUER'S signing key, the
+ * RECIPIENT's compressed P-384 (+ optional ML-KEM-768) public material, the
+ * 32-byte recipient id, the identity, and the config selection — C mints
+ * the CP-ABE key from the machine's authority (the same abe_mk the legacy
+ * flow uses), seals it per the config's envelope_write alg, and signs it
+ * per the config's sig_write_scheme. JS owns the handle (destroy():
+ * idempotent). The wire bytes are opaque beyond serialize/deserialize, and
+ * the recovered plaintext of decrypt is the serialized CP-ABE key for
+ * Node.abeKeyFromWire.
+ *
+ * Scheme names mirror the registry map (the crypto.sigWrite option):
+ * 'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'. Accept-mask conventions
+ * (crypto_config.h): sig bits 0 secp256k1 / 1 p384 / 2 mldsa65, envelope
+ * bits 0 v3-secp256k1 / 1 v4-secp256k1 / 2 ecies-p384 / 3 hybrid-mlkem.
+ *
+ * Failure surfacing (the C seam contract): create/deserialize signal
+ * refusal by NULL only → typed 'invalid_param' (documented crypto.h gates);
+ * decrypt surfaces its C code VERBATIM ('alg_disabled' when the config's
+ * envelope accept mask refuses the format, 'unauthorized' on tag mismatch /
+ * missing hybrid kem secret — no error oracle); verify is a boolean —
+ * a refusal IS the answer (a cleared sig accept bit or a scheme byte
+ * mismatch refuses FALSE, never a thrown error).
+ */
+export interface KeyEnvelope {
+  /**
+   * The FROZEN v4 wire image (crypto_key_envelope_serialize_v4:
+   * format_version 0x04 | enc_alg | user_id(64) | state_version(8le) |
+   * attributes_hash(32) | issued_at(8le) | expires_at(8le) |
+   * recipient_key_id(32) | kem_ct | sk_abe | sig_scheme(1) | sig_len(4le) |
+   * sig). Only a v4 envelope serializes; a destroyed envelope refuses.
+   */
+  serialize(): Uint8Array;
+  destroy(): void;
+}
+
+export namespace KeyEnvelope {
+  /**
+   * Create a v4 envelope from the machine's authority. `node` — the
+   * minting machine (its authority stays inside it). options:
+   *   signingSecretKeyHex    — the ISSUER's signing key; length pinned by
+   *                            the config's sig_write_scheme (secp256k1 64
+   *                            hex | p384 96 | mldsa65 8064);
+   *   recipientPublicKeyHex  — the recipient's COMPRESSED P-384 public key
+   *                            (98 hex / 49 bytes — both v4 algs seal to
+   *                            it);
+   *   recipientKemPublicKeyHex — hybrid-mlkem ONLY: the ML-KEM-768 public
+   *                            key (2368 hex / 1184 bytes) — hybrid without
+   *                            it refuses (no silent downgrade);
+   *   recipientKeyIdHex      — the recipient's registered key id (64 hex /
+   *                            32 bytes; default all-zero);
+   *   userId, attributes     — the named identity the CP-ABE key is minted
+   *                            for (the signed attributes_hash describes
+   *                            EXACTLY this string; empty = no attributes);
+   *   stateVersion / issuedAt / expiresAt — number or BigInt stamps
+   *                            (expiresAt 0 = no expiry);
+   *   config                 — the packed 15-byte crypto config image
+   *                            (getCryptoConfig shape, optionally
+   *                            modified). DEFAULT: the machine's CURRENT
+   *                            config. envelope_write picks the seal alg
+   *                            (the legacy v3 alg refuses — create_ex
+   *                            never downgrades); sig_write_scheme picks
+   *                            the signer.
+   */
+  function create(node: Node, options: {
+    signingSecretKeyHex: string;
+    recipientPublicKeyHex: string;
+    recipientKemPublicKeyHex?: string;
+    recipientKeyIdHex?: string;
+    userId: string;
+    attributes: string;
+    stateVersion?: number | bigint;
+    issuedAt?: number | bigint;
+    expiresAt?: number | bigint;
+    config?: Uint8Array;
+  }): Promise<KeyEnvelope>;
+  /**
+   * Strict v4 parse of a serialize() wire (crypto_key_envelope_deserialize_
+   * v4). Malformed/truncated/non-0x04 input — a legacy v3 wire refuses the
+   * same way (the v3 form is mintKeyEnvelope's) — is the typed
+   * 'invalid_param'.
+   */
+  function deserialize(wire: Uint8Array): Promise<KeyEnvelope>;
+  /**
+   * Verify signature + freshness (crypto_key_envelope_verify_ex). config —
+   * the packed 15-byte image (its sig accept mask must admit the envelope's
+   * scheme). nodePublicKeyHex — length per expectedScheme (66 | 98 |
+   * 3904 hex). expectedScheme — 'ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65'
+   * (the envelope's own scheme byte must EQUAL it). envelope — a handle or
+   * its raw wire bytes. nowMs — the caller's epoch-ms clock (boundary
+   * convention: valid AT expires_at, expired strictly past it; 0 = no
+   * clock). Returns boolean.
+   */
+  function verify(config: Uint8Array, nodePublicKeyHex: string,
+                  expectedScheme: 'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65',
+                  envelope: KeyEnvelope | Uint8Array, nowMs?: number | bigint):
+      Promise<boolean>;
+  /**
+   * Open the sealed CP-ABE key (crypto_key_envelope_decrypt_sk_ex).
+   * config — the packed 15-byte image: the envelope accept mask GATES, so a
+   * refused format is the C seam code VERBATIM ('alg_disabled'). envelope —
+   * a handle or its raw wire bytes. options.classicalSecretKeyHex — the
+   * P-384 scalar (96 hex) whose public key sealed the envelope (64 hex for
+   * a secp256k1-classical form read through this seam; the C seam pins the
+   * exact length per envelope mode). options.kemSecretKeyHex — hybrid ONLY:
+   * the ML-KEM-768 secret (4800 hex / 2400 bytes); hybrid WITHOUT it
+   * refuses with the SAME 'unauthorized' a wrong key produces (no oracle).
+   * The returned bytes are the PLAINTEXT SERIALIZED CP-ABE KEY —
+   * cleanse-after-import semantics: import with Node.abeKeyFromWire, never
+   * persist.
+   */
+  function decrypt(config: Uint8Array,
+                   envelope: KeyEnvelope | Uint8Array,
+                   options: { classicalSecretKeyHex: string;
+                              kemSecretKeyHex?: string }):
+      Promise<Uint8Array>;
+  /**
+   * Key MATERIAL seam for the envelope parameters (raw fixed-size keygen;
+   * phase-3a Task 4's dispatch keygen will carry the fuller scheme-generic
+   * surface). scheme: 'ecdsa-secp256k1' → 33/32-byte compressed pair;
+   * 'ecdsa-p384' → 49/48; 'mldsa65' → 1952/4032. The secretKeyHex IS THE
+   * KEY — a bearer instrument.
+   */
+  function generateSigningKeypair(
+      scheme: 'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65'):
+      Promise<{ scheme: string; publicKeyHex: string; secretKeyHex: string }>;
+  /**
+   * The recipient KEM material for hybrid-mlkem envelopes (1184-byte pk /
+   * 2400-byte sk). The secretKeyHex IS THE KEY — a bearer instrument.
+   */
+  function generateMlkem768Keypair(): Promise<{
+    scheme: string; publicKeyHex: string; secretKeyHex: string;
+  }>;
+}
+
+
+/**
  * A machine-derived CP-ABE reader key (gap-fill A11 + parity-fill P4):
  * abeKeygen derives it from the machine's OWN master authority, so JS never
  * touches the master secret — the machine mints it, JS holds only the

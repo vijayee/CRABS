@@ -42,8 +42,8 @@ if (!nativeModule) {
 }
 
 // Re-export the native classes
-const { Node, KeyPair, Operation, Blueprint, AbeKey, TRUST_MODE, DATA_TYPE, CRDT_TYPE,
-    wireVersions } = nativeModule;
+const { Node, KeyPair, Operation, Blueprint, AbeKey, KeyEnvelope, TRUST_MODE, DATA_TYPE,
+    CRDT_TYPE, wireVersions } = nativeModule;
 
 // Mirror the wasm wrapper's frozen-object contract for the version table.
 const frozenWireVersions = Object.freeze(wireVersions);
@@ -365,5 +365,5 @@ function createRaftHost(node, options = {}) {
   return host;
 }
 
-module.exports = { Node, KeyPair, Operation, Blueprint, AbeKey, TRUST_MODE, DATA_TYPE, CRDT_TYPE,
-    wireVersions: frozenWireVersions, createRaftHost };
+module.exports = { Node, KeyPair, Operation, Blueprint, AbeKey, KeyEnvelope, TRUST_MODE,
+    DATA_TYPE, CRDT_TYPE, wireVersions: frozenWireVersions, createRaftHost };

@@ -2994,6 +2994,159 @@ int32_t crabs_wasm_key_envelope_import(attribute_machine_t* am,
   return (int32_t)CRABS_SUCCESS;
 }
 
+// ============================================================
+// Key envelope v4 `_ex` seams (phase-3a bindings parity, Task 2)
+// ============================================================
+// Scheme-parameterized transport primitives over the C v4 envelope API
+// (src/Crypto/crypto.h). Unlike crabs_wasm_mint_key_envelope (the refresh
+// materialization FLOW: registered ACTIVE users, the machine's own node key,
+// the frozen v3 wire), these take the ISSUER'S signing key, the RECIPIENT'S
+// P-384 / ML-KEM public material and the config SELECTION explicitly — the
+// JS wrapper (bindings-core.js KeyEnvelope class) owns the scheme-name
+// mapping, C stays name-free.
+//
+// The crypto_config_t arrives as the 15-byte packed image
+// (the crabs_wasm_get_crypto_config layout comment above); a NULL packed
+// pointer routes to the machine's LIVE config — the binding contract "the
+// JS surface passes a crypto config option or defaults to the machine's
+// current config". Verify/decrypt carry no machine at all (the C seams take
+// no master key), so their packed config is REQUIRED.
+//
+// create/deserialize failures surface only through the C seam's NULL return
+// (those entry points have no error code), so the *out_rc channel reports
+// the REFUSAL codes: invalid_param for a refusal the JS layer could have
+// named (length gates, malformed wire, the legacy-alg write refusal), and
+// cryptographic_error specifically when the machine has no live authority
+// to mint from. decrypt surfaces its C seam code VERBATIM (unauthorized on
+// tag mismatch, alg_disabled when the config mask refuses the format).
+
+EMSCRIPTEN_KEEPALIVE
+key_envelope_t* crabs_wasm_key_envelope_create_ex(
+    attribute_machine_t* am,
+    const uint8_t* packed_config, uint32_t packed_config_len,
+    const uint8_t* signing_sk, uint32_t signing_sk_len,
+    const uint8_t* classical_pub, uint32_t classical_pub_len,
+    const uint8_t* kem_pub, uint32_t kem_pub_len,
+    const uint8_t* recipient_key_id, uint32_t recipient_key_id_len,
+    const char* user_id,
+    const char* attribute_string,
+    uint64_t state_version,
+    uint64_t issued_at,
+    uint64_t expires_at,
+    int32_t* out_rc) {
+  if (out_rc == NULL) return NULL;
+  *out_rc = (int32_t)CRABS_ERR_INVALID_PARAM;
+  if (!am || !signing_sk || !classical_pub || !recipient_key_id ||
+      !user_id || !attribute_string) {
+    return NULL;
+  }
+  if (!am->base_state.abe_mk) {
+    // No live authority: the ABE key inside the envelope cannot be minted.
+    *out_rc = (int32_t)CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    return NULL;
+  }
+  crypto_config_t config_storage;
+  const crypto_config_t* config = NULL;
+  if (packed_config != NULL) {
+    if (packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
+        _crypto_config_unpack(packed_config, packed_config_len,
+                              &config_storage) != CRABS_SUCCESS) {
+      return NULL;   // *out_rc stays invalid_param
+    }
+    config = &config_storage;
+  } else {
+    config = state_get_crypto_config(&am->base_state);
+    if (!config) {
+      *out_rc = (int32_t)CRABS_ERR_INTERNAL;
+      return NULL;
+    }
+  }
+  crypto_recipient_pub_t recipient;
+  memset(&recipient, 0, sizeof(recipient));
+  recipient.classical_pub = classical_pub;
+  recipient.classical_pub_len = classical_pub_len;
+  // A zero kem length means "no KEM key" — hybrid mode refuses downstream
+  // in the C seam (no silent downgrade to classical confidentiality).
+  recipient.kem_pub = (kem_pub_len > 0) ? kem_pub : NULL;
+  if (recipient_key_id_len != CRABS_ENVELOPE_RECIPIENT_ID_SIZE) return NULL;
+
+  key_envelope_t* envelope = crypto_key_envelope_create_ex(
+      config, (const abe_master_key_t*)am->base_state.abe_mk,
+      signing_sk, signing_sk_len, &recipient, recipient_key_id,
+      user_id, attribute_string, state_version, issued_at, expires_at);
+  *out_rc = (envelope != NULL) ? (int32_t)CRABS_SUCCESS
+                               : (int32_t)CRABS_ERR_INVALID_PARAM;
+  return envelope;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_key_envelope_verify_ex(
+    const uint8_t* packed_config, uint32_t packed_config_len,
+    const uint8_t* node_public_key, uint32_t node_public_key_len,
+    uint8_t expected_scheme,
+    key_envelope_t* envelope,
+    uint64_t now_ms) {
+  crypto_config_t config_storage;
+  if (!packed_config ||
+      packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
+      _crypto_config_unpack(packed_config, packed_config_len,
+                            &config_storage) != CRABS_SUCCESS ||
+      !node_public_key || !envelope) {
+    return 0;   // a refusal IS the verify answer (the C seam returns bool)
+  }
+  return crypto_key_envelope_verify_ex(&config_storage, node_public_key,
+                                       node_public_key_len,
+                                       (signature_scheme_e)expected_scheme,
+                                       envelope, now_ms) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+serialized_buffer_t* crabs_wasm_key_envelope_decrypt_sk_ex(
+    const uint8_t* packed_config, uint32_t packed_config_len,
+    key_envelope_t* envelope,
+    const uint8_t* classical_sk, uint32_t classical_sk_len,
+    const uint8_t* kem_sk, uint32_t kem_sk_len,
+    int32_t* out_rc) {
+  uint8_t plain[4096];   // the keygen-side serialize cap (crypto.c create_ex)
+  size_t plain_len = 0;
+  serialized_buffer_t* buffer = NULL;
+  crypto_config_t config_storage;
+
+  if (!out_rc) return NULL;
+  *out_rc = (int32_t)CRABS_ERR_INVALID_PARAM;
+  if (!packed_config ||
+      packed_config_len != CRABS_CRYPTO_CONFIG_PACKED_SIZE ||
+      _crypto_config_unpack(packed_config, packed_config_len,
+                            &config_storage) != CRABS_SUCCESS ||
+      !envelope || !classical_sk) {
+    return NULL;
+  }
+  crabs_error_e rc = crypto_key_envelope_decrypt_sk_ex(
+      &config_storage, envelope, classical_sk, classical_sk_len,
+      (kem_sk_len > 0) ? kem_sk : NULL, kem_sk_len,
+      plain, sizeof(plain), &plain_len);
+  if (rc != CRABS_SUCCESS) {
+    // The C decrypt cleanses its own failure paths; the scratch is cleansed
+    // here on every exit so no plaintext fragment outlives the frame.
+    OPENSSL_cleanse(plain, sizeof(plain));
+    // The C decrypt's refusal code VERBATIM: alg_disabled (the config mask
+    // gate), unauthorized (AEAD tag mismatch / missing kem key for hybrid),
+    // cryptographic_error (mode/length), invalid_param (this layer's gates).
+    *out_rc = (int32_t)rc;
+    return NULL;
+  }
+  buffer = serialized_buffer_create(plain_len);
+  if (!buffer) {
+    OPENSSL_cleanse(plain, sizeof(plain));
+    *out_rc = (int32_t)CRABS_ERR_OOM;
+    return NULL;
+  }
+  memcpy(buffer->data, plain, plain_len);
+  OPENSSL_cleanse(plain, sizeof(plain));
+  *out_rc = (int32_t)CRABS_SUCCESS;
+  return buffer;
+}
+
 // Master-key durability (§11.5 — the C battery's backup/recovery round trip,
 // TestDurability.MasterKeySerializeRoundTripPreservesAuthority): the 'MK'
 // wire form of the machine's OWN authority. THIS IS THE CROWN JEWEL —
