@@ -138,11 +138,11 @@ cli_result_e cli_node_init(cli_node_t* node, const char* admin_id);
 // keypair, fixed-slot bootstrap admin, empty admin keyring). A p384/mldsa65
 // scheme mints through the dispatch layer and installs the identity via
 // attribute_machine_create_ex + state_set_node_key_ex, which also syncs the
-// state's crypto_config.sig_write_scheme to the identity scheme. NOTE the
-// remaining fixed-wire artifact boundaries (dissolution tombstones, genesis
-// signatures, secp-mode key envelopes): a non-secp256k1 identity
-// rotates/snapshots/signs OPS and (since the attestation wire grew its own
-// scheme tag) mints attestations, but cannot mint the remaining ones.
+// state's crypto_config.sig_write_scheme to the identity scheme. Since the
+// Phase-3b wire breaks, a non-secp256k1 identity also mints attestations
+// (v3 wire), dissolution tombstones (0x10), and genesis signatures (v21
+// snapshots); the remaining PQ-boundary follow-ons are wrapper-seam PQ
+// op-attestation attach and PQ-recipient envelopes (documented deferrals).
 cli_result_e cli_node_init_ex(cli_node_t* node, const char* admin_id,
                               signature_scheme_e node_key_scheme);
 cli_result_e cli_node_load(cli_node_t* node, const char* path);
