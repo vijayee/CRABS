@@ -301,7 +301,13 @@ cli_result_e cli_node_init_ex(cli_node_t* node, const char* admin_id,
     crabs_error_e err = state_set_node_key(&node->attr_machine->base_state,
                                              node->node_key->private_key,
                                              node->node_key->public_key);
-    if (err != CRABS_SUCCESS) return CLI_ERR_EXEC;
+    if (err != CRABS_SUCCESS) {
+      attribute_machine_destroy(node->attr_machine);
+      node->attr_machine = NULL;
+      crypto_ecdsa_keypair_destroy(node->node_key);
+      node->node_key = NULL;
+      return CLI_ERR_EXEC;
+    }
 
     // Custody the bootstrap admin's signing key under their user id so the
     // CLI signs admin operations with the admin's key (audit M-17).
