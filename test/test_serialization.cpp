@@ -2981,6 +2981,22 @@ static void append_manifest_entry(state_t* state, const char* child_id,
   state->child_count++;
 }
 
+// v21 fixture: stage the genesis attestation signature a v21 writer demands.
+// The writer validates the scheme/length pair against the registry (fail
+// loud), so the fixture stores a deterministic secp256k1-shaped 64-byte
+// pattern through the single-store gate — the same ownership convention the
+// spawn path uses.
+static void stage_genesis_signature_ecdsa(child_manifest_entry_t* entry,
+                                          uint8_t multiplier, uint8_t addend) {
+  uint8_t signature[CRABS_SIG_SIZE];
+  for (int signature_byte = 0; signature_byte < CRABS_SIG_SIZE; signature_byte++) {
+    signature[signature_byte] = (uint8_t)(signature_byte * multiplier + addend);
+  }
+  ASSERT_EQ(child_manifest_entry_genesis_signature_set(
+                entry, ECDSA_SECP256K1, signature, CRABS_SIG_SIZE),
+            CRABS_SUCCESS);
+}
+
 TEST(TestSerialization, V11ManifestRoundTrip) {
   state_t* state = state_create();
   ASSERT_NE(state, nullptr);
@@ -2995,12 +3011,19 @@ TEST(TestSerialization, V11ManifestRoundTrip) {
     state->children[0].genesis_snapshot_hash[hash_byte] = (uint8_t)(hash_byte + 0xA0);
     state->children[1].genesis_snapshot_hash[hash_byte] = (uint8_t)(0x5A ^ hash_byte);
   }
-  for (int signature_byte = 0; signature_byte < CRABS_SIG_SIZE; signature_byte++) {
-    state->children[0].genesis_attestation_signature[signature_byte] =
-        (uint8_t)(signature_byte * 7 + 1);
-    state->children[1].genesis_attestation_signature[signature_byte] =
-        (uint8_t)(signature_byte * 11 + 3);
-  }
+  // Snapshot v21: the genesis signature is a scheme-tagged heap block —
+  // staged through the setter, with the patterns captured locally for the
+  // restored-state comparison below (the state owns the stored blocks).
+  stage_genesis_signature_ecdsa(&state->children[0], 7, 1);
+  stage_genesis_signature_ecdsa(&state->children[1], 11, 3);
+  uint8_t red_signature[CRABS_SIG_SIZE];
+  uint8_t blue_signature[CRABS_SIG_SIZE];
+  memcpy(red_signature, state->children[0].genesis_attestation_signature,
+         CRABS_SIG_SIZE);
+  memcpy(blue_signature, state->children[1].genesis_attestation_signature,
+         CRABS_SIG_SIZE);
+  EXPECT_EQ(state->children[0].genesis_attestation_sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
 
   // Parent binding: the child resolves endorsements as "machine-self-id"
   // against the parent key that signed its genesis attestation. Snapshot v20:
@@ -3035,8 +3058,7 @@ TEST(TestSerialization, V11ManifestRoundTrip) {
                    state->children[0].genesis_snapshot_hash,
                    CRABS_HASH_SIZE), 0);
   EXPECT_EQ(memcmp(restored->children[0].genesis_attestation_signature,
-                   state->children[0].genesis_attestation_signature,
-                   CRABS_SIG_SIZE), 0);
+                   red_signature, CRABS_SIG_SIZE), 0);
 
   EXPECT_STREQ(restored->children[1].child_id, "child-blue");
   EXPECT_EQ(restored->children[1].mode, LINEAGE_DELEGATED_COPY);
@@ -3047,8 +3069,7 @@ TEST(TestSerialization, V11ManifestRoundTrip) {
                    state->children[1].genesis_snapshot_hash,
                    CRABS_HASH_SIZE), 0);
   EXPECT_EQ(memcmp(restored->children[1].genesis_attestation_signature,
-                   state->children[1].genesis_attestation_signature,
-                   CRABS_SIG_SIZE), 0);
+                   blue_signature, CRABS_SIG_SIZE), 0);
 
   EXPECT_TRUE(restored->lineage_parent_bound);
   EXPECT_STREQ(restored->lineage_parent_id, "parent-root");
@@ -3066,15 +3087,17 @@ TEST(TestSerialization, V11ManifestRoundTrip) {
 // values, so malformed entries are produced by patching a real blob and
 // recomputing the checksum trailer — the same deterministic approach as
 // V10CorruptUserEntryFailsWholeLoad. Wire layout of one entry (fixed order):
-//   [u16 len]['child-red'] [u8 mode] [32B hash] [64B sig]
-//   [u64 ttl] [u64 spawned_at] [u8 status]
+//   [u16 len]['child-red'] [u8 mode] [32B hash] [scheme(1)+len(4le)+64B sig]
+//   [u64 ttl] [u64 spawned_at] [u8 status]   (snapshot v21)
 // so the needle {09 00 'child-red'} locates the entry head: mode sits at
-// needle + 11, status at needle + 124.
+// needle + 11, status at needle + 129 (v11–v20 kept the untagged sig slot and
+// pinned status at +124; the v21 tag adds 5).
 TEST(TestSerialization, V11RejectsBadManifestEntry) {
   state_t* state = state_create();
   ASSERT_NE(state, nullptr);
   append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
                         60000, 1700000000000);
+  stage_genesis_signature_ecdsa(&state->children[0], 1, 0);
   serialized_buffer_t* buf = crabs_serialize_state(state);
   ASSERT_NE(buf, nullptr);
   state_destroy(state);   // frees the children array; buf is independent
@@ -3115,6 +3138,7 @@ TEST(TestSerialization, V11RejectsBadParentBoundFlag) {
   ASSERT_NE(state, nullptr);
   append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
                         60000, 1700000000000);
+  stage_genesis_signature_ecdsa(&state->children[0], 1, 0);
   // Snapshot v20: the writer validates the pin — stage a real pair.
   ecdsa_keypair_t* flag_pin_key = crypto_ecdsa_generate();
   ASSERT_NE(flag_pin_key, nullptr);
@@ -3178,6 +3202,31 @@ TEST(TestSerialization, V10ShapeBlobStillLoadsUnderV11) {
   state_destroy(restored);
 }
 
+// Snapshot v21 writer fail-loud discipline: a manifest entry that could not
+// have been authored by a spawn or a load (no genesis signature staged) must
+// never reach a serialized blob — the writer refuses instead of emitting a
+// slot its own reader would reject (the v20 user-registry pattern).
+TEST(TestSerialization, V21WriterRefusesUnsignedGenesisEntry) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
+                        60000, 1700000000000);
+  // No genesis signature staged: the setter gate never ran for this entry.
+  EXPECT_EQ(state->children[0].genesis_attestation_signature, nullptr);
+
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  EXPECT_EQ(buf, nullptr)
+      << "an unsigned genesis entry must fail loud in the writer";
+
+  // Control: staging the signature (the spawn/load path) makes the state
+  // serializable.
+  stage_genesis_signature_ecdsa(&state->children[0], 1, 0);
+  buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+  serialized_buffer_destroy(buf);
+  state_destroy(state);
+}
+
 // Reader cap: the manifest count is attacker-controlled on the wire, so it is
 // strictly capped at CRABS_MAX_CHILD_MACHINES. The writer does not validate,
 // so a fixture with an over-cap count reaches the reader unchanged.
@@ -3189,6 +3238,8 @@ TEST(TestSerialization, V11RejectsOverCapChildCount) {
     snprintf(child_id, sizeof(child_id), "child-%02u", (unsigned)child_index);
     append_manifest_entry(state, child_id, LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
                           60000, 1700000000000);
+    stage_genesis_signature_ecdsa(&state->children[state->child_count - 1],
+                                  1, 0);
   }
   ASSERT_EQ(state->child_count, CRABS_MAX_CHILD_MACHINES + 1);
 
@@ -3216,12 +3267,8 @@ TEST(TestSerialization, V11SerializationIsByteStableAcrossRoundTrip) {
     state->children[0].genesis_snapshot_hash[hash_byte] = (uint8_t)(hash_byte + 0xA0);
     state->children[1].genesis_snapshot_hash[hash_byte] = (uint8_t)(0x5A ^ hash_byte);
   }
-  for (int signature_byte = 0; signature_byte < CRABS_SIG_SIZE; signature_byte++) {
-    state->children[0].genesis_attestation_signature[signature_byte] =
-        (uint8_t)(signature_byte * 7 + 1);
-    state->children[1].genesis_attestation_signature[signature_byte] =
-        (uint8_t)(signature_byte * 11 + 3);
-  }
+  stage_genesis_signature_ecdsa(&state->children[0], 7, 1);
+  stage_genesis_signature_ecdsa(&state->children[1], 11, 3);
   // Snapshot v20: the pin must be a crypto-valid scheme-tagged key —
   // generate a real pair and stamp the scheme + exact length on the pin.
   ecdsa_keypair_t* pin_key = crypto_ecdsa_generate();
@@ -3335,6 +3382,7 @@ TEST(TestSerialization, V11BoundBlobWithoutDissolvedByteLoadsFalse) {
   ASSERT_NE(state, nullptr);
   append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
                         60000, 1700000000000);
+  stage_genesis_signature_ecdsa(&state->children[0], 1, 0);
   // Snapshot v20: the writer validates the pin — stage a real secp256k1 pair
   // (the surgery below strips its scheme tag to restore the v11 image).
   ecdsa_keypair_t* surgery_pin_key = crypto_ecdsa_generate();
@@ -3354,18 +3402,29 @@ TEST(TestSerialization, V11BoundBlobWithoutDissolvedByteLoadsFalse) {
   state_destroy(state);
 
   // v19 strip first (audit M-8): each child-manifest entry gained a trailing
-  // key_version_at_spawn u64 (0 here). Remove it so the v11-shaped entry
-  // image the surgery below restores is what the patched reader walks.
+  // key_version_at_spawn u64 (0 here). v21 strip second (PQ wire breaks):
+  // the genesis attestation signature gained its scheme tag — after the
+  // 32-byte hash, the entry carries sig_scheme(1) + sig_len(4le) + sig, so
+  // the v11-shaped entry image the surgery below restores needs the 5 tag
+  // bytes dropped too (status sits at +129 with the tag, +124 without).
   const uint8_t manifest_needle[11] = {0x09, 0x00, 'c', 'h', 'i', 'l', 'd', '-', 'r', 'e', 'd'};
   bool manifest_found = false;
   for (size_t m_index = 0; m_index + 11 <= buf->len - CRABS_HASH_SIZE; m_index++) {
     if (memcmp(buf->data + m_index, manifest_needle, 11) == 0) {
-      size_t entry_extra = m_index + 125;  // after status byte (+124)
+      size_t entry_extra = m_index + 130;  // after status byte (+129)
       ASSERT_EQ(memcmp(buf->data + entry_extra,
                        "\x00\x00\x00\x00\x00\x00\x00\x00", 8), 0);
       memmove(buf->data + entry_extra, buf->data + entry_extra + 8,
               buf->len - entry_extra - 8);
       buf->len -= 8;
+      // v21 genesis signature tag: {scheme, 64 as u32le} directly after the
+      // 32-byte hash (needle + mode + hash = +44).
+      const uint8_t genesis_sig_tag[5] = {(uint8_t)ECDSA_SECP256K1, 64, 0, 0, 0};
+      size_t entry_tag_offset = m_index + 44;
+      ASSERT_EQ(memcmp(buf->data + entry_tag_offset, genesis_sig_tag, 5), 0);
+      memmove(buf->data + entry_tag_offset, buf->data + entry_tag_offset + 5,
+              buf->len - entry_tag_offset - 5);
+      buf->len -= 5;
       manifest_found = true;
       break;
     }
@@ -3898,7 +3957,7 @@ TEST(StateSerialize, V14ItemDomainRoundTrip) {
 
   serialized_buffer_t* buf = crabs_serialize_state(original);
   ASSERT_NE(buf, nullptr);
-  ASSERT_EQ((uint32_t)CRABS_SERIAL_VERSION, 20u);   // v20: scheme-tagged identity + trailer
+  ASSERT_EQ((uint32_t)CRABS_SERIAL_VERSION, 21u);   // v21: scheme-tagged genesis signature
 
   state_t* restored = crabs_deserialize_state(buf->data, buf->len);
   ASSERT_NE(restored, nullptr);
@@ -5390,7 +5449,7 @@ TEST(TestSerialization, SignedStateV20RoundTripMlDsa65NodeKey) {
 // v19 read path: a byte-for-byte v19 snapshot (fixed 33-byte binding pin +
 // fixed 33-byte chain entries, no scheme tags) still loads and maps the
 // identity fields onto ECDSA_SECP256K1. Crafted by surgery from the current
-// writer's v20 blob: strip the pin's scheme tag, strip each chain entry's
+// writer's blob: strip the pin's scheme tag, strip each chain entry's
 // tag, patch the version byte back to 19, recompute the checksum.
 TEST(TestSerialization, SnapshotV19FixtureStillLoads) {
   keychain_wire_fixture_t fixture;
@@ -5481,17 +5540,210 @@ TEST(TestSerialization, SnapshotV19FixtureStillLoads) {
                    rotated_secp_bytes, 33), 0);
   state_destroy(restored);
 
-  // The same surgery MUST NOT survive at v20: the v20 reader expects
-  // scheme-tagged identity slots (scheme(1) + len(4le) + key), so a v19-shaped
-  // blob re-labeled as v20 carries untagged slots it would misparse. Refuse
-  // loudly instead of guessing: craft that blob and expect NULL.
-  std::vector<uint8_t> v20_mispatched(v19_bytes);
-  uint32_t v20_version = 20;
-  memcpy(v20_mispatched.data() + 4, &v20_version, sizeof(v20_version));
-  rechecksum(&v20_mispatched);
-  EXPECT_EQ(crabs_deserialize_state(v20_mispatched.data(), v20_mispatched.size()),
+  // The same surgery MUST NOT survive at the current version: the v21
+  // reader expects scheme-tagged identity slots (scheme(1) + len(4le) + key),
+  // so a v19-shaped blob re-labeled as the current version carries untagged
+  // slots it would misparse. Refuse loudly instead of guessing: craft that
+  // blob and expect NULL.
+  std::vector<uint8_t> v21_mispatched(v19_bytes);
+  uint32_t v21_version = CRABS_SERIAL_VERSION;
+  memcpy(v21_mispatched.data() + 4, &v21_version, sizeof(v21_version));
+  rechecksum(&v21_mispatched);
+  EXPECT_EQ(crabs_deserialize_state(v21_mispatched.data(), v21_mispatched.size()),
             nullptr)
-      << "untagged identity bytes re-labeled as v20 must fail closed";
+      << "untagged identity bytes re-labeled as the current version must fail "
+         "closed";
+}
+
+// ============================================================
+// Snapshot v21: the child-manifest genesis signature slot
+// ============================================================
+
+// v20 read path: a byte-for-byte v20 snapshot (fixed 64-byte genesis slot in
+// each child-manifest entry) still loads and maps the slot onto the
+// ECDSA_SECP256K1 identity — the SnapshotV19FixtureStillLoads pattern
+// extended one version down. Crafted by surgery from the current writer's
+// v21 blob: strip ONLY the genesis signature tag (5 bytes), patch the
+// version byte back to 20, recompute the checksum.
+TEST(TestSerialization, SnapshotV20FixtureStillLoads) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
+                        60000, 1700000000000);
+  stage_genesis_signature_ecdsa(&state->children[0], 7, 1);
+  uint8_t staged_signature[CRABS_SIG_SIZE];
+  memcpy(staged_signature, state->children[0].genesis_attestation_signature,
+         CRABS_SIG_SIZE);
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+  state_destroy(state);
+
+  auto rechecksum = [](std::vector<uint8_t>* blob) {
+    uint8_t checksum[CRABS_HASH_SIZE];
+    SHA256(blob->data(), blob->size() - CRABS_HASH_SIZE, checksum);
+    memcpy(blob->data() + blob->size() - CRABS_HASH_SIZE, checksum,
+           CRABS_HASH_SIZE);
+  };
+
+  std::vector<uint8_t> v20_bytes(buf->data, buf->data + buf->len);
+  serialized_buffer_destroy(buf);
+
+  // Genesis signature tag: {scheme, 64 as u32le} directly after the entry's
+  // 32-byte hash. Locate it via the deterministic v21 tag shape (the staged
+  // pattern can carry the same prefix) and strip the 5 bytes.
+  const uint8_t needle[11] = {0x09, 0x00, 'c', 'h', 'i', 'l', 'd', '-', 'r', 'e', 'd'};
+  const uint8_t genesis_sig_tag[5] = {(uint8_t)ECDSA_SECP256K1, 64, 0, 0, 0};
+  bool stripped = false;
+  for (size_t m_index = 0; m_index + 11 + 5 + 64 <= v20_bytes.size();
+       m_index++) {
+    if (memcmp(v20_bytes.data() + m_index, needle, 11) == 0 &&
+        memcmp(v20_bytes.data() + m_index + 44, genesis_sig_tag, 5) == 0) {
+      v20_bytes.erase(v20_bytes.begin() + (long)(m_index + 44),
+                      v20_bytes.begin() + (long)(m_index + 49));
+      stripped = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(stripped);
+
+  // Patch the version field back to 20 and recompute the checksum.
+  uint32_t v20_version = 20;
+  memcpy(v20_bytes.data() + 4, &v20_version, sizeof(v20_version));
+  rechecksum(&v20_bytes);
+
+  state_t* restored =
+      crabs_deserialize_state(v20_bytes.data(), v20_bytes.size());
+  ASSERT_NE(restored, nullptr);
+  // The v21 reader maps the fixed 64-byte slot onto ECDSA_SECP256K1.
+  ASSERT_EQ(restored->child_count, 1u);
+  EXPECT_EQ(restored->children[0].genesis_attestation_sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  EXPECT_EQ(restored->children[0].genesis_attestation_signature_len,
+            (uint32_t)CRABS_SIG_SIZE);
+  EXPECT_EQ(memcmp(restored->children[0].genesis_attestation_signature,
+                   staged_signature, CRABS_SIG_SIZE), 0);
+  state_destroy(restored);
+
+  // The same surgery MUST NOT survive at v21: the v21 reader expects the
+  // tagged slot, so a v20-shaped blob re-labeled as v21 carries a slot it
+  // would misparse. Refuse loudly instead of guessing.
+  std::vector<uint8_t> v21_mispatched(v20_bytes);
+  uint32_t v21_version = CRABS_SERIAL_VERSION;
+  memcpy(v21_mispatched.data() + 4, &v21_version, sizeof(v21_version));
+  rechecksum(&v21_mispatched);
+  EXPECT_EQ(crabs_deserialize_state(v21_mispatched.data(), v21_mispatched.size()),
+            nullptr)
+      << "an untagged genesis slot re-labeled as v21 must fail closed";
+}
+
+// v21 genesis signature strictness: the tagged slot's (scheme, len) pair is
+// validated against the registry on read, so a shrunk length tag or a
+// swapped scheme byte refuses even though the sig bytes themselves are
+// untouched and the checksum is re-fixed.
+TEST(TestSerialization, V21GenesisSigTagStrictness) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
+                        60000, 1700000000000);
+  stage_genesis_signature_ecdsa(&state->children[0], 7, 1);
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+  state_destroy(state);
+
+  const uint8_t needle[11] = {0x09, 0x00, 'c', 'h', 'i', 'l', 'd', '-', 'r', 'e', 'd'};
+  const uint8_t genesis_sig_tag[5] = {(uint8_t)ECDSA_SECP256K1, 64, 0, 0, 0};
+  size_t tag_offset = 0;
+  bool found = false;
+  for (size_t m_index = 0; m_index + 11 + 5 + 64 <= buf->len - CRABS_HASH_SIZE;
+       m_index++) {
+    if (memcmp(buf->data + m_index, needle, 11) == 0 &&
+        memcmp(buf->data + m_index + 44, genesis_sig_tag, 5) == 0) {
+      tag_offset = m_index + 44;
+      found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found);
+
+  auto rechecksum = [](serialized_buffer_t* blob) {
+    uint8_t checksum[CRABS_HASH_SIZE];
+    SHA256(blob->data, blob->len - CRABS_HASH_SIZE, checksum);
+    memcpy(blob->data + blob->len - CRABS_HASH_SIZE, checksum, CRABS_HASH_SIZE);
+  };
+
+  // Control: the intact blob loads and the tag round-trips.
+  state_t* control = crabs_deserialize_state(buf->data, buf->len);
+  ASSERT_NE(control, nullptr);
+  EXPECT_EQ(control->children[0].genesis_attestation_sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  state_destroy(control);
+
+  // Shrunk length tag (64 → 61): the length must equal the registry size
+  // for the declared scheme, so the loader refuses.
+  buf->data[tag_offset + 1] = 61;
+  rechecksum(buf);
+  EXPECT_EQ(crabs_deserialize_state(buf->data, buf->len), nullptr)
+      << "a shrunk genesis sig length tag must fail closed";
+  buf->data[tag_offset + 1] = 64;
+
+  // Swapped scheme byte: a P-384 claim against a 64-byte signature is a
+  // registry mismatch (P-384 signs are 96 bytes) — refuse.
+  buf->data[tag_offset] = (uint8_t)ECDSA_P384;
+  rechecksum(buf);
+  EXPECT_EQ(crabs_deserialize_state(buf->data, buf->len), nullptr)
+      << "a cross-scheme genesis sig tag must fail closed";
+
+  serialized_buffer_destroy(buf);
+}
+
+// Truncation sweep over the tagged genesis signature region of one manifest
+// entry: every cut of 1..69 bytes (tag + registry-exact secp signature)
+// removed from the region's start refuses — the shifted image either re-parses
+// the tag from non-registry (scheme, len) bytes or misaligns the sections that
+// follow, and the full-consumption gate catches the survivors. The intact blob
+// loads as the control.
+TEST(TestSerialization, V21GenesisSigRegionTruncationSweep) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+  append_manifest_entry(state, "child-red", LINEAGE_SHARED_ROOT, LINEAGE_ACTIVE,
+                        60000, 1700000000000);
+  stage_genesis_signature_ecdsa(&state->children[0], 7, 1);
+  serialized_buffer_t* buf = crabs_serialize_state(state);
+  ASSERT_NE(buf, nullptr);
+  state_destroy(state);
+
+  const uint8_t needle[11] = {0x09, 0x00, 'c', 'h', 'i', 'l', 'd', '-', 'r', 'e', 'd'};
+  size_t tag_offset = 0;
+  bool found = false;
+  for (size_t m_index = 0; m_index + 11 + 5 + 64 <= buf->len - CRABS_HASH_SIZE;
+       m_index++) {
+    if (memcmp(buf->data + m_index, needle, 11) == 0) {
+      tag_offset = m_index + 44;
+      found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found);
+
+  // Control: the intact blob loads.
+  state_t* control = crabs_deserialize_state(buf->data, buf->len);
+  ASSERT_NE(control, nullptr);
+  state_destroy(control);
+
+  const size_t region_bytes = 5 + CRABS_SIG_SIZE;
+  for (size_t cut = 1; cut <= region_bytes; cut++) {
+    std::vector<uint8_t> truncated(buf->data, buf->data + buf->len);
+    truncated.erase(truncated.begin() + (long)tag_offset,
+                    truncated.begin() + (long)(tag_offset + cut));
+    uint8_t recut_checksum[CRABS_HASH_SIZE];
+    SHA256(truncated.data(), truncated.size() - CRABS_HASH_SIZE, recut_checksum);
+    memcpy(truncated.data() + truncated.size() - CRABS_HASH_SIZE, recut_checksum,
+           CRABS_HASH_SIZE);
+    EXPECT_EQ(crabs_deserialize_state(truncated.data(), truncated.size()),
+              nullptr)
+        << "cut=" << cut;
+  }
+  serialized_buffer_destroy(buf);
 }
 
 // The v20 trailer shape scan must require BOTH the scheme byte and the

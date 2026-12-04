@@ -373,7 +373,17 @@ TEST(TestDurability, LineageSurvivesRestartWithManifestSignatureVerified) {
   //    composition) and capture what must survive the restart.
   // ------------------------------------------------------------------
   ASSERT_EQ(cli_node_save(node, parent_path), CLI_OK);
+  // Snapshot v21: capture the genesis signature bytes locally — a value copy
+  // of the manifest entry would borrow the state-owned heap block, which the
+  // destroys below release.
   child_manifest_entry_t manifest_snapshot = parent_state->children[0];
+  uint8_t genesis_signature_snapshot[CRABS_SIG_SIZE];
+  ASSERT_EQ(manifest_snapshot.genesis_attestation_sig_scheme,
+            (uint8_t)ECDSA_SECP256K1);
+  ASSERT_EQ(manifest_snapshot.genesis_attestation_signature_len,
+            (uint32_t)CRABS_SIG_SIZE);
+  memcpy(genesis_signature_snapshot,
+         manifest_snapshot.genesis_attestation_signature, CRABS_SIG_SIZE);
 
   // Destroy BOTH machines — child first, then the parent. The parent's
   // resident-children registry still holds the (now-dangling) child slot
@@ -413,8 +423,7 @@ TEST(TestDurability, LineageSurvivesRestartWithManifestSignatureVerified) {
                    manifest_snapshot.genesis_snapshot_hash, CRABS_HASH_SIZE),
             0);
   EXPECT_EQ(memcmp(restored_entries[0].genesis_attestation_signature,
-                   manifest_snapshot.genesis_attestation_signature,
-                   CRABS_SIG_SIZE), 0);
+                   genesis_signature_snapshot, CRABS_SIG_SIZE), 0);
 
   // Runtime-only registry is GONE after a restart.
   EXPECT_EQ(lineage_query_resident_child(reloaded_parent, "protocol-red"),

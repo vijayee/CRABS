@@ -11,15 +11,17 @@ const { Operation, wireVersions } = require('..');
   const versions = await wireVersions();
 
   // Constants are exposed and match the authoritative C headers:
-  // state=20 — src/Serialization/serialization.h CRABS_SERIAL_VERSION
-  // (bump in d734f55 made every identity public key field scheme-tagged —
-  // user registry slot, parent-binding key, lineage key-chain entries,
-  // retired-key entries, and the node-key trailer); op=7 —
-  // src/StateMachine/state_machine.h CRABS_OP_FORMAT_VERSION (len-prefixed
-  // scheme-tagged op signatures); signing=4 — src/Serialization/serialization.h
-  // CRABS_SIGNING_FORMAT_VERSION (0x04).
-  if (versions.state !== 20) {
-    throw new Error(`wireVersions.state=${versions.state}, expected 20`);
+  // state=21 — src/Serialization/serialization.h CRABS_SERIAL_VERSION
+  // (PQ wire breaks bump: the child-manifest genesis attestation signature
+  // slot is scheme(1) + len(4le) + sig bytes, v20 and earlier still
+  // readable; the previous bump in d734f55 made every identity public key
+  // field scheme-tagged — user registry slot, parent-binding key, lineage
+  // key-chain entries, retired-key entries, and the node-key trailer);
+  // op=7 — src/StateMachine/state_machine.h CRABS_OP_FORMAT_VERSION
+  // (len-prefixed scheme-tagged op signatures); signing=4 —
+  // src/Serialization/serialization.h CRABS_SIGNING_FORMAT_VERSION (0x04).
+  if (versions.state !== 21) {
+    throw new Error(`wireVersions.state=${versions.state}, expected 21`);
   }
   if (versions.op !== 7) {
     throw new Error(`wireVersions.op=${versions.op}, expected 7`);
@@ -35,7 +37,7 @@ const { Operation, wireVersions } = require('..');
   try {
     versions.state = 0;  // silent no-op under freeze (sloppy mode)
   } catch (_) { /* strict-mode engines throw here — also acceptable */ }
-  if (versions.state !== 20) {
+  if (versions.state !== 21) {
     throw new Error('wireVersions was mutable');
   }
 

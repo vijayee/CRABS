@@ -493,21 +493,50 @@ uint32_t lineage_query_children(const state_t* state,
 child_manifest_entry_t* lineage_find_manifest_entry(const state_t* state,
                                                     const char* child_id);
 
+// Single store gate for a manifest entry's genesis attestation signature
+// (snapshot v21). Deep-copies `signature` into the entry (releasing any
+// previous block first) and stamps the scheme + exact length. Refuses
+// (CRABS_ERR_INVALID_PARAM, leaving the entry untouched) when the entry is
+// NULL, the signature is NULL/empty, the length is over CRABS_MAX_SIG_SIZE,
+// or the length does not equal the scheme's registry-exact size — the same
+// contract attestation_signature_set gives attestation structs.
+crabs_error_e child_manifest_entry_genesis_signature_set(
+    child_manifest_entry_t* entry, signature_scheme_e sig_scheme,
+    const uint8_t* signature, uint32_t signature_len);
+
+// Release one entry's heap genesis signature block: cleanses the bytes and
+// frees them, then zeroes the scheme/pointer/length (an entry that has been
+// released reads as unsigned). No-op on NULL. state_destroy runs this for
+// every entry of the state-owned children array.
+void child_manifest_entry_genesis_signature_release(
+    child_manifest_entry_t* entry);
+
 // A10-L1: re-verify a manifest child's genesis provenance.
 //
 // Exactly what is verified: at spawn, lineage_spawn_machine serialized the
-// fresh child state canonically WITHOUT the sealed-MSK section, took
-// SHA-256 of those bytes into child_manifest_entry_t.genesis_snapshot_hash,
-// and ECDSA-signed the SAME bytes with the parent's node key into
+// fresh child state canonically WITHOUT the sealed-MSK section and signed
+// the result with the parent's node identity into
 // genesis_attestation_signature. The genesis blob itself is neither
 // persisted nor reconstructible parent-side (delegated/sovereign genesis
 // mints fresh random authority parameters via crypto_abe_setup; shared-root
-// genesis embeds the parent's user registry as it stood at that moment).
-// But crypto_ecdsa_sign signs SHA-256(body) directly as the 32-byte ECDSA
-// digest, so the stored hash IS the digest the signature covers — the
-// manifest is fully self-checkable: this verifier confirms the attestation
-// signature verifies under the parent state's CURRENT node public key over
-// digest == genesis_snapshot_hash. That cryptographically binds the entry's
+// genesis embeds the parent's user registry as it stood at that moment). The
+// attestation the verifier checks therefore rides on the STORED DIGEST
+// genesis_snapshot_hash == SHA-256(genesis blob):
+//   - ECDSA_SECP256K1 (every wire version): crypto_ecdsa_sign signs
+//     SHA-256(body) directly as the ECDSA digest, so the stored hash IS the
+//     digest the signature covers — verified digest-level under the
+//     resolved provenance key.
+//   - ECDSA_P384 / DILITHIUM_3 (snapshot v21): the signature is
+//     crypto_dispatch_sign over the 32-byte hash VALUE as the message, so
+//     the verifier dispatches the stored hash as the message — no scheme
+//     exposes a digest-level API and the P-384 ECDSA digest input differs
+//     from the stored SHA-256 anyway.
+// In both arms the signature proves the parent's identity key attested
+// exactly this genesis hash at spawn — the manifest is fully self-checkable
+// under the RESOLVED provenance key (the current identity for an
+// up-to-date/unstamped key_version_at_spawn, the retirement history
+// otherwise), which must be the SAME scheme as the entry's own signature
+// tag. That cryptographically binds the entry's
 // hash ↔ signature ↔ the parent's key, so tampering with either stored
 // field is detected. (child_id itself is bound only by manifest row
 // placement — it appears inside the unavailable blob, not the digest — so

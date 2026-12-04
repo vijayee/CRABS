@@ -64,8 +64,12 @@
 #define CRABS_DESER_MAX_CHILDREN CRABS_MAX_CHILD_MACHINES
 // Minimum wire size of one child-manifest entry: empty string16 id (2), mode
 // (1), 32-byte genesis hash, 64-byte attestation signature, two u64s (16),
-// status (1) = 116 bytes.
+// status (1) = 116 bytes. v21: the genesis signature rides under its scheme
+// tag (1 + 4 length bytes) — the tagged smallest form is secp256k1's 64-byte
+// signature at 121 bytes, and the bound is version-selected by the reader.
 #define CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES 116
+#define CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES_V21 \
+  (CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES + 1 + sizeof(uint32_t))
 // v13: wire size of one lineage key-chain entry: u64 key version + a 33-byte
 // compressed public key. v20: the key became scheme(1) + len(4le) + bytes —
 // 33 bytes is still the smallest seeded scheme's pk, so the floor drops by
@@ -2351,13 +2355,37 @@ static serialized_buffer_t* _serialize_state_internal(const state_t* state,
   // (canonical wire). The writer derives nothing from the entries — the count
   // is state->child_count, matching the state-owned array invariant (children
   // non-NULL iff child_count > 0; state_destroy frees the array wholesale).
+  // v21: the genesis attestation signature slot is scheme-tagged
+  // (sig_scheme(1) + sig_len(4le) + bytes, registry-exact) with the entry's
+  // scheme/length pair pre-validated before the section emits.
   _write_uint32_le(buf, state->child_count);
   for (uint32_t child_index = 0; child_index < state->child_count; child_index++) {
     const child_manifest_entry_t* manifest_entry = &state->children[child_index];
+    // v21: the genesis signature is validated BEFORE the first entry byte is
+    // emitted — fail loud (v20 identity discipline) when an entry could not
+    // have been authored by a spawn or a load (no signature, or a scheme /
+    // length pair the registry refuses). The failure shape matches the user
+    // registry section (free buf, NULL).
+    const signature_scheme_e genesis_scheme =
+        (signature_scheme_e)manifest_entry->genesis_attestation_sig_scheme;
+    const uint32_t genesis_sig_len =
+        manifest_entry->genesis_attestation_signature_len;
+    if (manifest_entry->genesis_attestation_signature == NULL ||
+        genesis_sig_len == 0 ||
+        genesis_sig_len !=
+            crypto_dispatch_signature_size(genesis_scheme)) {
+      free(buf->data);
+      free(buf);
+      return NULL;
+    }
     _write_string16(buf, manifest_entry->child_id);
     _write_uint8(buf, (uint8_t)manifest_entry->mode);
     _write_bytes(buf, manifest_entry->genesis_snapshot_hash, CRABS_HASH_SIZE);
-    _write_bytes(buf, manifest_entry->genesis_attestation_signature, CRABS_SIG_SIZE);
+    // v21: sig_scheme(1) + sig_len(4le) + signature bytes (registry-exact).
+    _write_uint8(buf, (uint8_t)genesis_scheme);
+    _write_uint32_le(buf, genesis_sig_len);
+    _write_bytes(buf, manifest_entry->genesis_attestation_signature,
+                 genesis_sig_len);
     _write_uint64_le(buf, manifest_entry->attestation_ttl_ms);
     _write_uint64_le(buf, manifest_entry->spawned_at);
     _write_uint8(buf, (uint8_t)manifest_entry->status);
@@ -3092,7 +3120,9 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
       // cap and by the remaining buffer (audit A-3/A-5 pattern).
       if (child_manifest_count > CRABS_DESER_MAX_CHILDREN ||
           child_manifest_count >
-              (buf.len - buf.offset) / CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES) {
+              (buf.len - buf.offset) / (version >= 21
+                  ? CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES_V21
+                  : CRABS_DESER_MIN_CHILD_ENTRY_WIRE_BYTES)) {
         goto fail;
       }
       if (child_manifest_count > 0) {
@@ -3117,9 +3147,46 @@ static state_t* _deserialize_state_internal(const uint8_t* data, size_t len,
                            CRABS_HASH_SIZE)) {
             goto fail;
           }
-          if (!_read_bytes(&buf, manifest_entry->genesis_attestation_signature,
-                           CRABS_SIG_SIZE)) {
-            goto fail;
+          // v21: the genesis attestation signature is scheme-tagged —
+          // sig_scheme(1) + sig_len(4le) + bytes, with the length validated
+          // against the registry BEFORE any allocation (bounds-before-alloc,
+          // audit A-3 discipline); an unknown scheme or a non-registry length
+          // refuses. v20 and earlier carry the fixed 64-byte ECDSA slot,
+          // which maps to the ECDSA_SECP256K1 identity byte-exactly (the
+          // child-manifest analog of the identity/trailer legacy reads).
+          if (version >= 21) {
+            uint8_t entry_sig_scheme;
+            uint32_t entry_sig_len;
+            if (!_read_uint8(&buf, &entry_sig_scheme)) goto fail;
+            if (!_read_uint32_le(&buf, &entry_sig_len)) goto fail;
+            if (entry_sig_len == 0 ||
+                entry_sig_len != crypto_dispatch_signature_size(
+                                     (signature_scheme_e)entry_sig_scheme)) {
+              goto fail;
+            }
+            if (entry_sig_len > buf.len - buf.offset) goto fail;
+            uint8_t* sig_bytes = get_clear_memory(entry_sig_len);
+            if (sig_bytes == NULL) goto fail;
+            if (!_read_bytes(&buf, sig_bytes, entry_sig_len)) {
+              free(sig_bytes);
+              goto fail;
+            }
+            manifest_entry->genesis_attestation_sig_scheme = entry_sig_scheme;
+            manifest_entry->genesis_attestation_signature = sig_bytes;
+            manifest_entry->genesis_attestation_signature_len = entry_sig_len;
+          } else {
+            uint8_t* legacy_sig = get_clear_memory(CRABS_SIG_SIZE);
+            if (legacy_sig == NULL) goto fail;
+            if (!_read_bytes(&buf, legacy_sig, CRABS_SIG_SIZE)) {
+              free(legacy_sig);
+              goto fail;
+            }
+            // The pre-v21 fixed slot is the frozen secp256k1 form by
+            // definition (v20-and-earlier identity convention).
+            manifest_entry->genesis_attestation_sig_scheme =
+                (uint8_t)ECDSA_SECP256K1;
+            manifest_entry->genesis_attestation_signature = legacy_sig;
+            manifest_entry->genesis_attestation_signature_len = CRABS_SIG_SIZE;
           }
           if (!_read_uint64_le(&buf, &manifest_entry->attestation_ttl_ms)) goto fail;
           if (!_read_uint64_le(&buf, &manifest_entry->spawned_at)) goto fail;

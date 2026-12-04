@@ -400,8 +400,17 @@ void state_destroy(state_t* state) {
   if (state->op_type_defs != NULL) free(state->op_type_defs);
   if (state->op_handlers != NULL) free(state->op_handlers);
   // Lineage child manifest: heap array owned by this state (spawn appends,
-  // deserialization restores) — free it wholesale.
-  if (state->children != NULL) free(state->children);
+  // deserialization restores). Snapshot v21: each entry carries a heap-owned
+  // genesis signature block first cleansed + released, then the array is
+  // freed wholesale.
+  if (state->children != NULL) {
+    for (uint32_t child_index = 0; child_index < state->child_count;
+         child_index++) {
+      child_manifest_entry_genesis_signature_release(
+          &state->children[child_index]);
+    }
+    free(state->children);
+  }
   // A10-M6 parent key chain + stashed last transition: state-owned heap
   // (accept appends the chain, rotate stashes the record).
   if (state->lineage_key_chain != NULL) free(state->lineage_key_chain);

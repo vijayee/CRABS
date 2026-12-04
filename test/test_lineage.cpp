@@ -381,6 +381,14 @@ TEST(TestLineage, StateDestroyReleasesChildrenArray) {
   ASSERT_NE(state->children, nullptr);
   memset(state->children, 0, sizeof(child_manifest_entry_t) * 2);
   state->child_count = 2;
+  // Snapshot v21: one entry carries a heap genesis signature block — state
+  // destroy must cleanse + release it wholesale (the ASan/valgrind suites
+  // catch a leak or a wrong-pointer free here).
+  uint8_t signature[CRABS_SIG_SIZE];
+  memset(signature, 0xAB, sizeof(signature));
+  ASSERT_EQ(child_manifest_entry_genesis_signature_set(
+                &state->children[1], ECDSA_SECP256K1, signature,
+                CRABS_SIG_SIZE), CRABS_SUCCESS);
   state_destroy(state);
 }
 
@@ -2204,6 +2212,14 @@ static void append_manifest_entry_fixture(state_t* state, const char* child_id,
   entry->attestation_ttl_ms = 60000;
   entry->spawned_at = 1700000000000;
   state->child_count++;
+  // Snapshot v21: the writer validates the genesis scheme/length pair against
+  // the registry (fail loud), so every fixture entry stages a deterministic
+  // secp256k1-shaped 64-byte signature through the single-store gate.
+  uint8_t signature[CRABS_SIG_SIZE];
+  memset(signature, (int)(0x40 + state->child_count), sizeof(signature));
+  ASSERT_EQ(child_manifest_entry_genesis_signature_set(
+                entry, ECDSA_SECP256K1, signature, CRABS_SIG_SIZE),
+            CRABS_SUCCESS);
 }
 
 TEST(TestLineage, ManifestStatusExtensionRoundTrips) {
@@ -2247,15 +2263,15 @@ TEST(TestLineage, ManifestStatusOutOfRangeRejected) {
   ASSERT_NE(buf, nullptr);
   state_destroy(state);
 
-  // Status sits at needle + 124 in the manifest entry image (11-byte id
-  // needle: mode at +11, 32B hash, 64B sig, ttl u64, spawned_at u64,
-  // status at +124; v19 appends key_version_at_spawn AFTER it — the old
-  // +125 offset accidentally corrupted the parent-binding flag instead).
+  // Status sits at needle + 129 in the manifest entry image (11-byte id
+  // needle: mode at +11, 32B hash, scheme(1)+len(4le)+64B sig (v21 tag adds
+  // 5), ttl u64, spawned_at u64, status at +129; v19 appends
+  // key_version_at_spawn AFTER it.
   const uint8_t needle[11] = {0x09, 0x00, 'c', 'h', 'i', 'l', 'd', '-', 'r', 'e', 'd'};
   bool found = false;
   for (size_t index = 0; index + 11 <= buf->len - CRABS_HASH_SIZE; index++) {
     if (memcmp(buf->data + index, needle, 11) == 0) {
-      buf->data[index + 124] = 0x7F;
+      buf->data[index + 129] = 0x7F;
       found = true;
       break;
     }
@@ -3388,10 +3404,9 @@ TEST(TestLineage, TombstoneDeliveryRefusesForgedMisaddressedAndUnbound) {
 // Tombstone body version 0x10: scheme-tagged tombstones (phase-3b wire break)
 // ============================================================
 
-// Fixture surgery for the PQ writers: a sealed PQ parent cannot yet SPAWN
-// (the genesis signature slot is the next wire task), so the dissolved
-// manifest entry the tombstone honesty gate resolves is appended by hand —
-// mode/status are the only fields that gate touches.
+// Fixture: the dissolved manifest entry the tombstone honesty gate resolves
+// is appended by hand — mode DISSOLVED cannot come from a spawn (only the
+// dissolve op sets it), and the gate reads nothing else.
 static void add_dissolved_manifest_entry(state_t* parent,
                                          const char* child_id) {
   child_manifest_entry_t* grown = (child_manifest_entry_t*)realloc(
@@ -5366,6 +5381,194 @@ TEST(GenesisProvenance, UnknownChildNotFound) {
   attribute_machine_destroy(child);
   machine_blueprint_destroy(blueprint);
   spawn_parent_destroy(&harness);
+}
+
+// ============================================================
+// Snapshot v21: PQ genesis signatures (spawn gate lift)
+// ============================================================
+//
+// Snapshot v21 lifts the secp-only spawn gate: a P-384 / ML-DSA-65 parent
+// signs the child's genesis with its OWN identity — crypto_dispatch_sign
+// over the 32-byte genesis hash value for the non-secp schemes (the secp
+// legacy digest contract stays byte-identical), so provenance verifies with
+// only the manifest entry in hand. The tagged slot round-trips through the
+// v21 state wire and re-verifies after a reload.
+
+// Full PQ spawn lifecycle for one scheme: shared-root AND delegated spawns
+// succeed, the manifest entry carries the scheme-tagged genesis signature,
+// provenance verifies pre- and post-reload, tamper refuses, and a foreign
+// key of the same scheme (or any key of a different scheme) never verifies.
+static void run_pq_spawn_genesis_e2e(signature_scheme_e scheme,
+                                     const char* scheme_label) {
+  // PQ parent machine, wired the way real machines build: create_ex
+  // registers the genesis admin against the scheme-tagged identity, the
+  // node identity is installed on the embedded state.
+  uint8_t private_key[CRABS_MAX_SECRET_KEY];
+  uint8_t public_key[CRABS_MAX_PUBLIC_KEY];
+  uint32_t private_key_len = 0;
+  uint32_t public_key_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(scheme, public_key, sizeof(public_key),
+                                   &public_key_len, private_key,
+                                   sizeof(private_key), &private_key_len),
+            CRABS_SUCCESS) << scheme_label;
+  attribute_machine_t* am = attribute_machine_create_ex(
+      "parent-pq", scheme, public_key, public_key_len);
+  ASSERT_NE(am, nullptr) << scheme_label;
+  state_t* parent = &am->base_state;
+  ASSERT_EQ(state_set_node_key_ex(parent, scheme, private_key, private_key_len,
+                                  public_key, public_key_len),
+            CRABS_SUCCESS) << scheme_label;
+  parent->attr_machine = am;
+
+  // Shared-root spawn: the manifest entry carries the tagged genesis slot.
+  machine_blueprint_t* blueprint = make_valid_blueprint();
+  ASSERT_NE(blueprint, nullptr);
+  attribute_machine_t* child = nullptr;
+  ASSERT_EQ(lineage_spawn_machine(parent, blueprint, &child), CRABS_SUCCESS)
+      << scheme_label;
+  ASSERT_NE(child, nullptr);
+
+  const child_manifest_entry_t* manifest_entry =
+      lineage_find_manifest_entry(parent, "child-red");
+  ASSERT_NE(manifest_entry, nullptr) << scheme_label;
+  EXPECT_EQ(manifest_entry->genesis_attestation_sig_scheme, (uint8_t)scheme)
+      << scheme_label;
+  EXPECT_EQ(manifest_entry->genesis_attestation_signature_len,
+            crypto_dispatch_signature_size(scheme)) << scheme_label;
+  EXPECT_EQ(lineage_verify_child_provenance(parent, "child-red"),
+            CRABS_SUCCESS) << scheme_label;
+
+  // Delegated spawn: the genesis admin is the PQ parent key through the
+  // scheme-generic constructor, and the genesis blob (fresh authority) is
+  // still verifiable from the manifest.
+  machine_blueprint_t* delegated_blueprint =
+      make_fresh_authority_blueprint("child-pq-del", LINEAGE_DELEGATED_COPY);
+  ASSERT_NE(delegated_blueprint, nullptr);
+  attribute_machine_t* delegated_child = nullptr;
+  ASSERT_EQ(lineage_spawn_machine(parent, delegated_blueprint,
+                                  &delegated_child), CRABS_SUCCESS)
+      << scheme_label;
+  ASSERT_NE(delegated_child, nullptr);
+  const child_manifest_entry_t* delegated_entry =
+      lineage_find_manifest_entry(parent, "child-pq-del");
+  ASSERT_NE(delegated_entry, nullptr) << scheme_label;
+  EXPECT_EQ(delegated_entry->genesis_attestation_sig_scheme, (uint8_t)scheme)
+      << scheme_label;
+  EXPECT_EQ(lineage_verify_child_provenance(parent, "child-pq-del"),
+            CRABS_SUCCESS) << scheme_label;
+  // The delegated spawn grew the manifest array — re-resolve the shared-root
+  // entry's borrowed pointer before the reload comparisons below (A10-5
+  // discipline: never hold a manifest entry pointer across an append).
+  manifest_entry = lineage_find_manifest_entry(parent, "child-red");
+  ASSERT_NE(manifest_entry, nullptr) << scheme_label;
+
+  // Wire reload: serialize the parent's snapshot, restore it, and verify
+  // both entries from the reloaded manifest.
+  serialized_buffer_t* buf = crabs_serialize_state(parent);
+  ASSERT_NE(buf, nullptr) << scheme_label;
+  state_t* reloaded = crabs_deserialize_state(buf->data, buf->len);
+  ASSERT_NE(reloaded, nullptr) << scheme_label;
+  // Node identities do not serialize (M-1 custody is out-of-band): reinstall
+  // the parent's key on the reloaded machine the way every reload path does,
+  // then verify from the restored manifest.
+  ASSERT_EQ(state_set_node_key_ex(reloaded, scheme, private_key,
+                                  private_key_len, public_key, public_key_len),
+            CRABS_SUCCESS) << scheme_label;
+  ASSERT_EQ(reloaded->child_count, 2u) << scheme_label;
+  EXPECT_EQ(reloaded->children[0].genesis_attestation_sig_scheme,
+            (uint8_t)scheme) << scheme_label;
+  EXPECT_EQ(reloaded->children[0].genesis_attestation_signature_len,
+            crypto_dispatch_signature_size(scheme)) << scheme_label;
+  EXPECT_EQ(memcmp(reloaded->children[0].genesis_attestation_signature,
+                   manifest_entry->genesis_attestation_signature,
+                   manifest_entry->genesis_attestation_signature_len), 0)
+      << scheme_label;
+  EXPECT_EQ(lineage_verify_child_provenance(reloaded, "child-red"),
+            CRABS_SUCCESS) << scheme_label;
+  EXPECT_EQ(lineage_verify_child_provenance(reloaded, "child-pq-del"),
+            CRABS_SUCCESS) << scheme_label;
+
+  // Tamper refuses; restore succeeds.
+  reloaded->children[0].genesis_attestation_signature[0] ^= 0x01;
+  EXPECT_EQ(lineage_verify_child_provenance(reloaded, "child-red"),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR) << scheme_label;
+  reloaded->children[0].genesis_attestation_signature[0] ^= 0x01;
+  EXPECT_EQ(lineage_verify_child_provenance(reloaded, "child-red"),
+            CRABS_SUCCESS) << scheme_label;
+
+  // Foreign key of the SAME scheme refuses: the impostor carries the entry's
+  // (hash, sig) pair but its own node identity resolved as the provenance
+  // key dispatches a wrong-key verify fail-closed (stamp 1 == fresh parent's
+  // current version, so the CURRENT-key resolution arm runs).
+  state_t* impostor = state_create();
+  ASSERT_NE(impostor, nullptr);
+  uint8_t impostor_private_key[CRABS_MAX_SECRET_KEY];
+  uint8_t impostor_public_key[CRABS_MAX_PUBLIC_KEY];
+  uint32_t impostor_private_key_len = 0;
+  uint32_t impostor_public_key_len = 0;
+  ASSERT_EQ(crypto_dispatch_keygen(scheme, impostor_public_key,
+                                   sizeof(impostor_public_key),
+                                   &impostor_public_key_len,
+                                   impostor_private_key,
+                                   sizeof(impostor_private_key),
+                                   &impostor_private_key_len),
+            CRABS_SUCCESS) << scheme_label;
+  ASSERT_EQ(state_set_node_key_ex(impostor, scheme, impostor_private_key,
+                                  impostor_private_key_len, impostor_public_key,
+                                  impostor_public_key_len), CRABS_SUCCESS)
+      << scheme_label;
+  child_manifest_entry_t* stolen_entry =
+      (child_manifest_entry_t*)calloc(1, sizeof(child_manifest_entry_t));
+  ASSERT_NE(stolen_entry, nullptr);
+  strncpy(stolen_entry->child_id, "child-red", CRABS_MAX_USER_ID - 1);
+  stolen_entry->genesis_attestation_sig_scheme =
+      reloaded->children[0].genesis_attestation_sig_scheme;
+  uint8_t* stolen_signature = (uint8_t*)malloc(
+      reloaded->children[0].genesis_attestation_signature_len);
+  ASSERT_NE(stolen_signature, nullptr);
+  memcpy(stolen_signature, reloaded->children[0].genesis_attestation_signature,
+         reloaded->children[0].genesis_attestation_signature_len);
+  impostor->children = stolen_entry;
+  impostor->child_count = 1;
+  EXPECT_EQ(child_manifest_entry_genesis_signature_set(
+                impostor->children, (signature_scheme_e)
+                    stolen_entry->genesis_attestation_sig_scheme,
+                stolen_signature,
+                reloaded->children[0].genesis_attestation_signature_len),
+            CRABS_SUCCESS) << scheme_label;
+  memcpy(impostor->children[0].genesis_snapshot_hash,
+         reloaded->children[0].genesis_snapshot_hash, CRABS_HASH_SIZE);
+  free(stolen_signature);
+  EXPECT_EQ(lineage_verify_child_provenance(impostor, "child-red"),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR) << scheme_label;
+  // Scheme mismatch refuses even before any primitive: a secp provenance key
+  // can never verify a PQ-tagged genesis slot.
+  ecdsa_keypair_t* secp_key = crypto_ecdsa_generate();
+  ASSERT_NE(secp_key, nullptr) << scheme_label;
+  ecdsa_keypair_t secp_snapshot = *secp_key;
+  ASSERT_EQ(state_set_node_key(impostor, secp_key->private_key,
+                               secp_key->public_key), CRABS_SUCCESS)
+      << scheme_label;
+  EXPECT_EQ(lineage_verify_child_provenance(impostor, "child-red"),
+            CRABS_ERR_CRYPTOGRAPHIC_ERROR) << scheme_label;
+  state_destroy(impostor);
+  crypto_ecdsa_keypair_destroy(secp_key);
+
+  serialized_buffer_destroy(buf);
+  state_destroy(reloaded);
+  attribute_machine_destroy(delegated_child);
+  attribute_machine_destroy(child);
+  attribute_machine_destroy(am);
+  machine_blueprint_destroy(delegated_blueprint);
+  machine_blueprint_destroy(blueprint);
+}
+
+TEST(TestLineage, P384ParentSpawnsSchemeTaggedGenesis) {
+  run_pq_spawn_genesis_e2e(ECDSA_P384, "P384");
+}
+
+TEST(TestLineage, MLDSAParentSpawnsSchemeTaggedGenesis) {
+  run_pq_spawn_genesis_e2e(DILITHIUM_3, "MLDSA65");
 }
 
 // ============================================================

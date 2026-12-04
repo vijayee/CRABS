@@ -203,6 +203,39 @@ crabs_error_e attestation_signature_set(attestation_t* attestation,
   return CRABS_SUCCESS;
 }
 
+crabs_error_e child_manifest_entry_genesis_signature_set(
+    child_manifest_entry_t* entry, signature_scheme_e sig_scheme,
+    const uint8_t* signature, uint32_t signature_len) {
+  if (entry == NULL || signature == NULL || signature_len == 0 ||
+      signature_len > CRABS_MAX_SIG_SIZE ||
+      signature_len != crypto_dispatch_signature_size(sig_scheme)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  uint8_t* copy = get_clear_memory(signature_len);
+  if (copy == NULL) {
+    return CRABS_ERR_OOM;
+  }
+  memcpy(copy, signature, signature_len);
+  if (entry->genesis_attestation_signature != NULL) {
+    free(entry->genesis_attestation_signature);
+  }
+  entry->genesis_attestation_signature = copy;
+  entry->genesis_attestation_signature_len = signature_len;
+  entry->genesis_attestation_sig_scheme = (uint8_t)sig_scheme;
+  return CRABS_SUCCESS;
+}
+
+void child_manifest_entry_genesis_signature_release(
+    child_manifest_entry_t* entry) {
+  if (entry == NULL || entry->genesis_attestation_signature == NULL) return;
+  OPENSSL_cleanse(entry->genesis_attestation_signature,
+                  entry->genesis_attestation_signature_len);
+  free(entry->genesis_attestation_signature);
+  entry->genesis_attestation_signature = NULL;
+  entry->genesis_attestation_signature_len = 0;
+  entry->genesis_attestation_sig_scheme = SCHEME_UNSPECIFIED;
+}
+
 crabs_error_e attestation_create(state_t* parent,
                                  attestation_t* attestation_out,
                                  const char* parent_id, const char* child_id,
@@ -1678,12 +1711,13 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
   crabs_error_e status = lineage_blueprint_validate(blueprint);
   if (status != CRABS_SUCCESS) return status;
 
-  // Genesis provenance is a parent ECDSA signature — a machine that cannot
-  // sign cannot mint. Snapshot v20: the genesis signature slot (and the
-  // genesis admin registration below) is the fixed secp256k1 form, so a
-  // non-secp256k1 parent identity refuses fail-closed here — PQ parent
-  // spawning is the follow-up wire task, never a silent wrong-scheme sign.
-  if (!state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
+  // Genesis provenance is a parent identity signature — a machine that
+  // cannot sign cannot mint. Snapshot v21 (PQ wire breaks): the genesis
+  // signature slot is scheme-tagged, so the parent signs with its OWN
+  // identity scheme (secp256k1 / P-384 / ML-DSA-65 alike) instead of being
+  // gated to the fixed secp256k1 slot. Valid-identity semantics preserved:
+  // a parent with no installed node key still refuses fail-closed here.
+  if (!parent->node_key_valid) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
 
@@ -1748,10 +1782,24 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
     // admin's key is the PARENT's node public key: the machine that mints
     // the child vouches for its genesis admin, and only it holds the
     // matching private key at this point (the child's own node key is set
-    // later, by whoever loads it).
-    child = attribute_machine_create(
-        blueprint->bootstrap_admin,
-        state_node_public_key(parent, NULL));
+    // later, by whoever loads it). Snapshot v21: a P-384 / ML-DSA-65 parent
+    // registers the admin through the scheme-generic gate with an
+    // installed keyring identity (the register_user_ex convention); a secp
+    // parent keeps the legacy constructor so the fixed-slot admin shape is
+    // byte-identical to every secp spawn that came before.
+    if (state_node_key_is_scheme(parent, ECDSA_SECP256K1)) {
+      child = attribute_machine_create(
+          blueprint->bootstrap_admin,
+          state_node_public_key(parent, NULL));
+    } else {
+      uint32_t admin_public_key_len = 0;
+      const uint8_t* admin_public_key =
+          state_node_public_key(parent, &admin_public_key_len);
+      child = attribute_machine_create_ex(
+          blueprint->bootstrap_admin,
+          (signature_scheme_e)state_node_sig_scheme(parent),
+          admin_public_key, admin_public_key_len);
+    }
     if (child == NULL) return CRABS_ERR_OOM;
     child_state = &child->base_state;
     // The child's auth pipeline resolves users through ITS OWN registry.
@@ -1851,20 +1899,50 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
       status = CRABS_ERR_SERIALIZATION_ERROR;
     } else {
       uint8_t genesis_hash[CRABS_HASH_SIZE];
-      uint8_t genesis_signature[CRABS_SIG_SIZE];
+      uint8_t genesis_signature[CRABS_MAX_SIG_SIZE];
+      uint32_t genesis_signature_len = 0;
+      // The signing identity at genesis time: the manifest entry's scheme
+      // tag and the key_version_at_spawn stamp both derive from it.
+      const signature_scheme_e signing_scheme =
+          (signature_scheme_e)state_node_sig_scheme(parent);
       status = crypto_sha256(genesis_blob->data, genesis_blob->len,
                              genesis_hash);
       if (status == CRABS_SUCCESS) {
         uint32_t signing_key_len = 0;
         const uint8_t* signing_key =
             state_node_private_key(parent, &signing_key_len);
-        if (signing_key == NULL || signing_key_len != 32) {
-          // Defensive complement to the secp256k1 spawn gate.
+        if (signing_key == NULL) {
+          // Defensive complement to the valid-identity spawn gate.
           status = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+        } else if (signing_scheme == ECDSA_SECP256K1) {
+          // The v20 legacy digest contract, kept byte-identical: secp256k1
+          // genesis signatures are ECDSA over SHA-256(genesis blob) — the
+          // value stored as genesis_snapshot_hash — so provenance verifies
+          // at digest level WITHOUT the blob. crypto_dispatch_sign over the
+          // blob bytes produces exactly those 64 bytes.
+          if (signing_key_len != (uint32_t)crypto_dispatch_secret_key_size(
+                                     signing_scheme)) {
+            status = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+          } else {
+            status = crypto_ecdsa_sign(signing_key,
+                                       genesis_blob->data, genesis_blob->len,
+                                       genesis_signature);
+            if (status == CRABS_SUCCESS) {
+              genesis_signature_len = CRABS_SIG_SIZE;
+            }
+          }
         } else {
-          status = crypto_ecdsa_sign(signing_key,
-                                     genesis_blob->data, genesis_blob->len,
-                                     genesis_signature);
+          // P-384 / ML-DSA-65 (v21): the identity signs the 32-byte
+          // genesis_hash VALUE as the message. EC schemes have no digest-
+          // level API and the P-384 ECDSA digest input would differ from
+          // the stored SHA-256 anyway, so signing the hash as the message
+          // is the only form verifiable with just the manifest entry.
+          status = crypto_dispatch_sign(signing_scheme,
+                                        signing_key, signing_key_len,
+                                        genesis_hash, CRABS_HASH_SIZE,
+                                        genesis_signature,
+                                        sizeof(genesis_signature),
+                                        &genesis_signature_len);
         }
       }
       if (status == CRABS_SUCCESS) {
@@ -1900,41 +1978,51 @@ crabs_error_e lineage_spawn_machine(state_t* parent,
           manifest_entry->mode = blueprint->trust_mode;
           memcpy(manifest_entry->genesis_snapshot_hash, genesis_hash,
                  CRABS_HASH_SIZE);
-          memcpy(manifest_entry->genesis_attestation_signature,
-                 genesis_signature, CRABS_SIG_SIZE);
-          manifest_entry->attestation_ttl_ms = blueprint->attestation_ttl_ms;
-          // The parent never reads the wall clock itself — spawn stamps the
-          // manifest with the parent's HLC time source (state_get_time_ms;
-          // 0 when the source reports no valid time — the default SYSTEM_
-          // CLOCK source backs this with the unauthenticated platform clock,
-          // so protocol authors needing authenticated spawn times configure
-          // an authenticated source).
-          if (!state_get_time_ms(parent, &manifest_entry->spawned_at)) {
-            manifest_entry->spawned_at = 0;
-          }
-          manifest_entry->status = LINEAGE_ACTIVE;
-          // Audit M-8: stamp the parent key version this attestation was
-          // signed under — the same normalization the child's chain pin
-          // uses — so provenance keeps resolving after lineage_key_rotate
-          // replaces the parent's current key.
-          manifest_entry->key_version_at_spawn =
-              parent->lineage_key_version != 0
-                  ? parent->lineage_key_version
-                  : (uint64_t)CRABS_LINEAGE_KEY_VERSION_START;
-          parent->child_count += 1;
+          // The signing scheme IS the parent's identity scheme; the setter
+          // stamps it alongside the registry-exact bytes. The only failure
+          // shape is OOM (the dispatcher already guaranteed the exact
+          // registry size), which rolls the append back the same way the
+          // realloc OOM arm does: the child is destroyed below and neither
+          // the registry nor the manifest keeps residue.
+          if (child_manifest_entry_genesis_signature_set(
+                  manifest_entry, signing_scheme,
+                  genesis_signature, genesis_signature_len) == CRABS_SUCCESS) {
+            manifest_entry->attestation_ttl_ms = blueprint->attestation_ttl_ms;
+            // The parent never reads the wall clock itself — spawn stamps the
+            // manifest with the parent's HLC time source (state_get_time_ms;
+            // 0 when the source reports no valid time — the default SYSTEM_
+            // CLOCK source backs this with the unauthenticated platform clock,
+            // so protocol authors needing authenticated spawn times configure
+            // an authenticated source).
+            if (!state_get_time_ms(parent, &manifest_entry->spawned_at)) {
+              manifest_entry->spawned_at = 0;
+            }
+            manifest_entry->status = LINEAGE_ACTIVE;
+            // Audit M-8: stamp the parent key version this attestation was
+            // signed under — the same normalization the child's chain pin
+            // uses — so provenance keeps resolving after lineage_key_rotate
+            // replaces the parent's current key.
+            manifest_entry->key_version_at_spawn =
+                parent->lineage_key_version != 0
+                    ? parent->lineage_key_version
+                    : (uint64_t)CRABS_LINEAGE_KEY_VERSION_START;
+            parent->child_count += 1;
 
-          // Attribute the spawn to the parent's node identity (same HLC-id
-          // idiom as the scheduler's change events): per-node devtools
-          // drains and node.on('change') dispatch both filter by the node
-          // field, so an un-attributed spawn event reaches no observer.
-          const char* parent_node_id = parent->hlc_state_initialized
-              ? parent->hlc_state.last.node_id
-              : parent->config.bootstrap_admin;
-          state_notify_change(parent, CRABS_CHANGE_SPAWN,
-                              CRABS_LINEAGE_OP_SPAWN, NULL, NULL,
-                              parent_node_id, blueprint->child_id,
-                              "machine spawned", CRABS_SUCCESS);
-          *child_out = child;
+            // Attribute the spawn to the parent's node identity (same HLC-id
+            // idiom as the scheduler's change events): per-node devtools
+            // drains and node.on('change') dispatch both filter by the node
+            // field, so an un-attributed spawn event reaches no observer.
+            const char* parent_node_id = parent->hlc_state_initialized
+                ? parent->hlc_state.last.node_id
+                : parent->config.bootstrap_admin;
+            state_notify_change(parent, CRABS_CHANGE_SPAWN,
+                                CRABS_LINEAGE_OP_SPAWN, NULL, NULL,
+                                parent_node_id, blueprint->child_id,
+                                "machine spawned", CRABS_SUCCESS);
+            *child_out = child;
+          } else {
+            status = CRABS_ERR_OOM;
+          }
         }
       }
       serialized_buffer_destroy(genesis_blob);
@@ -2045,11 +2133,10 @@ crabs_error_e lineage_verify_child_provenance(const state_t* parent_state,
           ? parent_state->lineage_key_version
           : (uint64_t)CRABS_LINEAGE_KEY_VERSION_START;
   // Snapshot v20: the resolved provenance key is scheme-tagged (current
-  // identity or a retired entry). The genesis attestation signature slot is
-  // the fixed secp256k1 form, so only a ECDSA_SECP256K1 provenance key can
-  // verify one — any other scheme refuses fail-closed (a P-384 retiree can
-  // never have signed a secp-slot genesis digest; trying it "as" a secp key
-  // is exactly the wrong-scheme verify this gate prevents).
+  // identity or a retired entry). Snapshot v21: the entry carries its OWN
+  // genesis scheme tag, and the provenance key must be the SAME scheme —
+  // a cross-scheme verify (a P-384 retiree checked against a secp-slot
+  // genesis, or any swap) is refused fail-closed before any primitive runs.
   const lineage_key_chain_entry_t* provenance_entry = NULL;
   lineage_key_chain_entry_t current_as_entry;
   memset(&current_as_entry, 0, sizeof(current_as_entry));
@@ -2098,15 +2185,42 @@ crabs_error_e lineage_verify_child_provenance(const state_t* parent_state,
       provenance_entry = &current_as_entry;
     }
   }
+  const signature_scheme_e genesis_scheme =
+      (signature_scheme_e)manifest_entry->genesis_attestation_sig_scheme;
   if (provenance_entry == NULL ||
-      provenance_entry->sig_scheme != (uint8_t)ECDSA_SECP256K1 ||
-      provenance_entry->public_key_len != 33) {
+      provenance_entry->sig_scheme != (uint8_t)genesis_scheme ||
+      provenance_entry->public_key_len !=
+          crypto_dispatch_public_key_size(genesis_scheme)) {
     return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
-  return crypto_ecdsa_verify_digest(
-             provenance_entry->public_key,
-             manifest_entry->genesis_snapshot_hash,
-             manifest_entry->genesis_attestation_signature)
+  if (manifest_entry->genesis_attestation_signature == NULL ||
+      manifest_entry->genesis_attestation_signature_len !=
+          crypto_dispatch_signature_size(genesis_scheme)) {
+    // An unsigned/corrupt entry (SCHEME_UNSPECIFIED included) never verifies.
+    return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  if (genesis_scheme == ECDSA_SECP256K1) {
+    // Legacy digest contract (v21 keeps it byte-identical): the secp256k1
+    // genesis signature is ECDSA over SHA-256(genesis blob) — the value
+    // stored as genesis_snapshot_hash — so it verifies at digest level
+    // without the blob.
+    return crypto_ecdsa_verify_digest(
+               provenance_entry->public_key,
+               manifest_entry->genesis_snapshot_hash,
+               manifest_entry->genesis_attestation_signature)
+               ? CRABS_SUCCESS
+               : CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  // ECDSA_P384 / DILITHIUM_3 (v21): the genesis signature was produced by
+  // crypto_dispatch_sign over the 32-byte hash VALUE as the message, so the
+  // stored hash doubles as the dispatched message.
+  return crypto_dispatch_verify(
+             genesis_scheme,
+             provenance_entry->public_key, provenance_entry->public_key_len,
+             manifest_entry->genesis_snapshot_hash, CRABS_HASH_SIZE,
+             manifest_entry->genesis_attestation_signature,
+             manifest_entry->genesis_attestation_signature_len)
+                 == CRABS_SUCCESS
              ? CRABS_SUCCESS
              : CRABS_ERR_CRYPTOGRAPHIC_ERROR;
 }

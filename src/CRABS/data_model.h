@@ -423,11 +423,23 @@ typedef enum {
 } lineage_status_e;
 
 // One entry of the parent's serialized child manifest.
+// Snapshot v21: the genesis attestation signature became scheme-tagged heap
+// material — genesis_attestation_signature holds schemes other than the fixed
+// 64-byte secp256k1 form (a P-384 / ML-DSA-65 parent signs genesis with its
+// own identity), and the block is owned by the STATE: state_destroy cleanses +
+// frees it with the children array; stores go through the single
+// child_manifest_entry_genesis_signature_set gate (registry-exact sizes), and
+// a value copy of an entry borrows the pointer (single-owner convention).
 typedef struct {
   char                 child_id[CRABS_MAX_USER_ID];
   lineage_trust_mode_e mode;
   uint8_t              genesis_snapshot_hash[CRABS_HASH_SIZE];
-  uint8_t              genesis_attestation_signature[CRABS_SIG_SIZE];
+  // signature_scheme_e id (SCHEME_UNSPECIFIED = no signature stored); with
+  // genesis_attestation_signature == NULL / len 0 the entry is unsigned and
+  // fails closed on provenance verification.
+  uint8_t              genesis_attestation_sig_scheme;
+  uint8_t*             genesis_attestation_signature;
+  uint32_t             genesis_attestation_signature_len;
   uint64_t             attestation_ttl_ms;
   uint64_t             spawned_at;
   lineage_status_e     status;
