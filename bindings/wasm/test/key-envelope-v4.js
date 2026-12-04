@@ -197,6 +197,23 @@ async function main() {
   expiring.destroy();
 
   // ------------------------------------------------------------------
+  // 5b. nowMs validation lands BEFORE the wire-byte envelope resolution —
+  //     an out-of-range nowMs throws a typed RangeError with no temporary
+  //     handle live (a wire arg parses a temporary that would otherwise
+  //     leak), and verify stays usable right afterwards.
+  // ------------------------------------------------------------------
+  await assert.rejects(
+    () => KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', wire, -1),
+    (refusal) => refusal instanceof RangeError &&
+        /nowMs must be a non-negative whole number/.test(refusal.message),
+    'a negative nowMs refuses as a typed RangeError');
+  assert.ok(
+    await KeyEnvelope.verify(defaultConfig, issuer.publicKeyHex(),
+                             'ecdsa-secp256k1', wire, 2000),
+    'verify still works after the nowMs refusal');
+
+  // ------------------------------------------------------------------
   // 6. Wrong recipient → unauthorized (AEAD tag failure, indistinguishable
   //    from tampering by design).
   // ------------------------------------------------------------------

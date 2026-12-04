@@ -1114,11 +1114,12 @@ class KeyEnvelope {
         (typeof nowMs !== 'number' && typeof nowMs !== 'bigint')) {
       throw new TypeError('KeyEnvelope.verify: nowMs must be a number or BigInt');
     }
+    // Every refusable argument resolves BEFORE the temporary handle: the
+    // stamp throw must happen with no live wire-parsed envelope (and before
+    // the config/pk stagings too, so nothing is staged on a throw).
+    const nowStamp = stampAsBigInt(nowMs, 'KeyEnvelope.verify', 'nowMs');
     const M = await getModule();
     const { ptr: envPtr, temporary } = resolveEnvelopeArg(M, envelope, KeyEnvelope, 'KeyEnvelope.verify');
-    // Every refusable argument resolves BEFORE any staging — a throw on the
-    // stamp would otherwise leak the config/pk stagings below.
-    const nowStamp = stampAsBigInt(nowMs, 'KeyEnvelope.verify', 'nowMs');
     const configPtr = writeBytes(
         M, configPacked instanceof Uint8Array
             ? configPacked

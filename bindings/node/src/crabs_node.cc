@@ -7205,6 +7205,12 @@ public:
           std::to_string(sig_shape->public_key_size) + "-byte " +
           sig_shape->name + " public key)");
     }
+    // Refusable numeric argument resolves BEFORE the temporary handle — a
+    // wire input parses a TEMPORARY envelope, so a nowMs throw must happen
+    // with no live temporary to leak.
+    const uint64_t now_ms =
+        info.Length() >= 5 && !info[4].IsNull() && !info[4].IsUndefined()
+            ? require_u64_numeric(info[4], ctx, "nowMs") : 0;
     // Envelope borrow-or-wire resolution; the guard destroys a TEMPORARY
     // handle (a wire input) but NOT a borrowed one.
     key_envelope_t* envelope_ptr = nullptr;
@@ -7229,9 +7235,6 @@ public:
     }
     // A refusal IS the verify answer — the C seam returns bool, so a
     // refused mask/scheme/expiry is FALSE, never a thrown error.
-    const uint64_t now_ms =
-        info.Length() >= 5 && !info[4].IsNull() && !info[4].IsUndefined()
-            ? require_u64_numeric(info[4], ctx, "nowMs") : 0;
     bool verified = crypto_key_envelope_verify_ex(
         &config, nodePublicKey.data(), (uint32_t)nodePublicKey.size(),
         sig_shape->scheme, envelope_ptr, now_ms);
