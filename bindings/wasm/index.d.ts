@@ -283,8 +283,10 @@ export namespace Content {
 
 /** A served dispatch scheme name, or a raw signature_scheme_e id byte
  *  (src/Crypto/sig_scheme.h: 0x01 secp256k1 / 0x09 mldsa65 / 0x0E p384).
- *  An unserved raw id (no built-in vtable) refuses invalid_param everywhere
- *  except validatePublicKey, where it answers false. */
+ *  An unserved raw id (no built-in vtable, hence no registered key shape)
+ *  refuses everywhere except validatePublicKey, where it answers false:
+ *  the size surfaces refuse invalid_param, keygen refuses at entry with the
+ *  typed shapeless-id rule (PqKeyMaterial.scheme can only echo a map name). */
 export type DispatchScheme =
     'ecdsa-secp256k1' | 'ecdsa-p384' | 'mldsa65' | number;
 
@@ -319,8 +321,9 @@ export namespace Dispatch {
   /**
    * Scheme-generic keygen → { scheme, publicKeyHex, secretKeyHex } with
    * registry-exact shapes (secp256k1 66/64 hex | p384 98/96 |
-   * mldsa65 3904/8064). A raw numeric scheme canonicalizes to the name
-   * when served.
+   * mldsa65 3904/8064). A raw numeric scheme canonicalizes to the name; a
+   * shapeless raw id (no registered key shape) refuses at entry — the
+   * PqKeyMaterial contract echoes only registry-map names.
    */
   function keygen(scheme: DispatchScheme): Promise<PqKeyMaterial>;
   /**

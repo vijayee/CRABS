@@ -1383,13 +1383,22 @@ class Dispatch {
   // Signature keygen: Dispatch.keygen('mldsa65') →
   // { scheme: 'mldsa65', publicKeyHex, secretKeyHex } — sizes are read from
   // C (not pinned in JS), matching the registry properties exactly.
-  // A raw numeric scheme canonicalizes to the map name when served.
+  // A raw numeric scheme canonicalizes to the map name, and a SHAPELESS raw
+  // id refuses at entry — the typed PqKeyMaterial contract echoes only
+  // registry-map names, so the result can never carry a bare numeric scheme.
   static async keygen(scheme) {
     const label = 'Dispatch.keygen';
     const M = await getModule();
     const sizes = await Dispatch._schemeSizes(label, scheme);
     const namedScheme = Object.keys(KEY_ENVELOPE_SCHEME_SHAPES)
         .find(name => KEY_ENVELOPE_SCHEME_SHAPES[name].id === sizes.schemeId);
+    if (namedScheme === undefined) {
+      throw new TypeError(
+          `${label}: raw scheme id ${sizes.schemeId} carries no registered ` +
+          'key shape — keygen refuses shapeless ids because the ' +
+          'PqKeyMaterial contract can only echo a registry-map name ' +
+            "('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65')");
+    }
 
     const pkPtr = M._malloc(sizes.publicKey);
     const skPtr = M._malloc(sizes.secretKey);
@@ -1406,8 +1415,7 @@ class Dispatch {
                                      publicKeyLen);
       const secretKeyHex = hexEncode(M.HEAPU8.subarray(skPtr, skPtr + secretKeyLen),
                                      secretKeyLen);
-      return { scheme: namedScheme !== undefined ? namedScheme : sizes.schemeId,
-               publicKeyHex, secretKeyHex };
+      return { scheme: namedScheme, publicKeyHex, secretKeyHex };
     } finally {
       // The sk staging never lingers past the copy-out read.
       M.HEAPU8.fill(0, skPtr, skPtr + sizes.secretKey);

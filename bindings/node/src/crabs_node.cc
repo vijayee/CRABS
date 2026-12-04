@@ -8273,12 +8273,23 @@ private:
 
   // Dispatch.keygen(scheme) → { scheme, publicKeyHex, secretKeyHex }.
   // Sizes are read from the registry (not pinned here); a raw numeric scheme
-  // canonicalizes to the map name when served.
+  // canonicalizes to the map name, and a SHAPELESS raw id refuses at entry —
+  // the typed PqKeyMaterial contract echoes only registry-map names, so the
+  // result can never come back with a bare numeric scheme.
   static Napi::Value Keygen(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     static const char ctx[] = "Dispatch.keygen";
     if (info.Length() < 1) throw Napi::TypeError::New(env, "Expected (scheme)");
     uint32_t scheme_id = ResolveSchemeId(env, info[0], ctx);
+    const KeyEnvelope::SchemeKeyShape* scheme_shape =
+        KeyEnvelope::SchemeShapeById((signature_scheme_e)scheme_id);
+    if (scheme_shape == nullptr) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": raw scheme id " + std::to_string(scheme_id) +
+          " carries no registered key shape — keygen refuses shapeless ids"
+          " because the PqKeyMaterial contract can only echo a registry-map"
+          " name ('ecdsa-secp256k1'|'ecdsa-p384'|'mldsa65')");
+    }
     uint32_t public_key_size = 0;
     uint32_t secret_key_size = 0;
     RequireSizes(env, scheme_id, ctx, &public_key_size, &secret_key_size,
@@ -8295,14 +8306,8 @@ private:
         secret_key.data(), secret_key_size, &sk_len);
     if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
 
-    const KeyEnvelope::SchemeKeyShape* scheme_shape =
-        KeyEnvelope::SchemeShapeById((signature_scheme_e)scheme_id);
     Napi::Object out = Napi::Object::New(env);
-    if (scheme_shape != nullptr) {
-      out.Set("scheme", Napi::String::New(env, scheme_shape->name));
-    } else {
-      out.Set("scheme", Napi::Number::New(env, (double)scheme_id));
-    }
+    out.Set("scheme", Napi::String::New(env, scheme_shape->name));
     out.Set("publicKeyHex",
             Napi::String::New(env, hex_encode(public_key.data(), pk_len)));
     out.Set("secretKeyHex",

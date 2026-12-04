@@ -151,6 +151,17 @@ function main() {
     () => Dispatch.keygen('ed25519'),
     /scheme must be one of/,
     'keygen refuses a mistyped scheme name');
+  // The keygen REFUSAL for shapeless raw ids: the typed PqKeyMaterial
+  // contract returns only registry-map names, so a raw id with no registered
+  // key shape never comes back as a numeric-scheme result.
+  for (const shapelessId of [2, 255]) {
+    assert.throws(
+      () => Dispatch.keygen(shapelessId),
+      (error) => error instanceof TypeError &&
+                 /no registered key shape/.test(error.message),
+      `keygen refuses shapeless raw id ${shapelessId} (typed refusal, ` +
+      'not a numeric-scheme result)');
+  }
   assert.throws(
     () => Dispatch.signatureSize(2),
     /invalid_param/,
