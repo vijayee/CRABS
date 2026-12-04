@@ -3165,6 +3165,17 @@ serialized_buffer_t* crabs_wasm_key_envelope_decrypt_sk_ex(
 // parsed, a non-qualifying key is indistinguishable from tampering),
 // invalid_param for the shape/truncation gates.
 
+// Seal scratch sizing (named so the node seam documents the same numbers):
+// the first attempt stages plaintext + policy + INITIAL_HEADROOM, and a
+// capacity refusal multiplies the scratch by GROW_FACTOR for up to MAX_GROWS
+// attempts — growth is 1× → 4× → 16× of the first-attempt cap (an earlier
+// comment miscounted it as 32x). The loop cannot mask a real shape refusal:
+// the wrappers pre-gate every non-capacity invalid_param crypto_content_seal
+// can produce.
+#define CONTENT_SEAL_INITIAL_HEADROOM 8192
+#define CONTENT_SEAL_GROW_FACTOR 4
+#define CONTENT_SEAL_MAX_GROWS 3
+
 // Seal `plaintext` into a dual-split container under the ABE policy +
 // the reader's ML-KEM-768 `seal_pub`. The machine's own authority wraps the
 // WHO half (the same abe_mk encrypt/abeKeygen mint from — whoever controls
@@ -3174,10 +3185,10 @@ serialized_buffer_t* crabs_wasm_key_envelope_decrypt_sk_ex(
 // generous scratch and re-seals on the capacity refusal: the JS wrapper
 // pre-gates the empty/overlong policy and the >INT_MAX plaintext shapes,
 // so a capacity-rejection is the only invalid_param crypto_content_seal can
-// produce past that gate — the grow loop cannot mask a real shape refusal.
-// The malloc'd container (the caller copies and wipes/frees it) is returned
-// only on success; every failed attempt's scratch is freed, and the C seal
-// cleanses its own partial-write paths.
+// produce past that gate. Ownership of the malloc'd container transfers to
+// the JS wrapper on success (the wrapper copies it into JS, wipes the wasm
+// -heap copy and frees it); every failed attempt's scratch is freed, and
+// the C seal cleanses its own partial-write paths.
 EMSCRIPTEN_KEEPALIVE
 int32_t crabs_wasm_content_seal(attribute_machine_t* am,
                                 const uint8_t* packed_config,
@@ -3213,8 +3224,10 @@ int32_t crabs_wasm_content_seal(attribute_machine_t* am,
     config = state_get_crypto_config(&am->base_state);
     if (!config) return (int32_t)CRABS_ERR_INTERNAL;
   }
-  size_t scratch_cap = (size_t)plaintext_len + strlen(policy) + 8192;
-  for (int grow_attempt = 0; grow_attempt < 3; grow_attempt++) {
+  size_t scratch_cap = (size_t)plaintext_len + strlen(policy) +
+                       CONTENT_SEAL_INITIAL_HEADROOM;
+  for (int grow_attempt = 0; grow_attempt < CONTENT_SEAL_MAX_GROWS;
+       grow_attempt++) {
     uint8_t* scratch = (uint8_t*)malloc(scratch_cap);
     if (!scratch) return (int32_t)CRABS_ERR_OOM;
     size_t written = scratch_cap;
@@ -3228,9 +3241,12 @@ int32_t crabs_wasm_content_seal(attribute_machine_t* am,
     }
     free(scratch);
     if (rc != CRABS_ERR_INVALID_PARAM) return (int32_t)rc;   // verbatim refusal
-    scratch_cap *= 4;
+    scratch_cap *= CONTENT_SEAL_GROW_FACTOR;
   }
-  return (int32_t)CRABS_ERR_INVALID_PARAM;   // still capacity-bound at 32x
+  // Still capacity-bound after the full ladder (attempt caps at
+  // 1× → 4× → 16× of the first cap): the container genuinely exceeds every
+  // staged scratch — invalid_param verbatim.
+  return (int32_t)CRABS_ERR_INVALID_PARAM;
 }
 
 // Open a dual-split container with the reader's CP-ABE key (the WHO half)

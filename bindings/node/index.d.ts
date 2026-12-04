@@ -186,25 +186,26 @@ export interface KeyEnvelopeStatic {
  */
 export interface ContentStatic {
   /**
-   * Seal `plaintext` (Buffer) under `policy` for the reader whose
-   * ML-KEM-768 seal key is `sealPublicKeyHex` (2368 hex / 1184 bytes, from
-   * KeyEnvelope.generateMlkem768Keypair). options.config — the packed
-   * 15-byte crypto config image; DEFAULT the machine's CURRENT config.
-   * Its contentWrite gate applies: a config whose content_write is not the
-   * dual-split alg refuses with 'alg_disabled'.
+   * Seal `plaintext` (Buffer or a typed array view) under `policy` for the
+   * reader whose ML-KEM-768 seal key is `sealPublicKeyHex` (2368 hex /
+   * 1184 bytes, from KeyEnvelope.generateMlkem768Keypair). options.config —
+   * the packed 15-byte crypto config image; DEFAULT the machine's CURRENT
+   * config. Its contentWrite gate applies: a config whose content_write is
+   * not the dual-split alg refuses with 'alg_disabled'.
    */
   seal(node: Node, policy: string, sealPublicKeyHex: string,
-       plaintext: Buffer, options?: { config?: Buffer }): Buffer;
+       plaintext: Buffer | Uint8Array, options?: { config?: Buffer }): Buffer;
   /**
    * Open a container: config — the packed 15-byte image (REQUIRED; its
    * content accept mask gates BEFORE the container is touched),
-   * readerKey — a live AbeKey (Node.abeKeygen), container — the Buffer
-   * seal() produced. options.sealSecretKeyHex — the ML-KEM-768 seal secret
-   * (4800 hex / 2400 bytes) owning the seal key the container was sealed
-   * to. A MISSING or wrong-shaped one refuses with the SAME 'unauthorized'
-   * a wrong key produces (no oracle). Returns the plaintext Buffer.
+   * readerKey — a live AbeKey (Node.abeKeygen), container — the bytes
+   * seal() produced (Buffer or a typed array view). options.
+   * sealSecretKeyHex — the ML-KEM-768 seal secret (4800 hex / 2400 bytes)
+   * owning the seal key the container was sealed to. A MISSING or
+   * wrong-shaped one refuses with the SAME 'unauthorized' a wrong key
+   * produces (no oracle). Returns the plaintext Buffer.
    */
-  open(config: Buffer, readerKey: AbeKey, container: Buffer,
+  open(config: Buffer, readerKey: AbeKey, container: Buffer | Uint8Array,
        options?: { sealSecretKeyHex?: string }): Buffer;
 }
 

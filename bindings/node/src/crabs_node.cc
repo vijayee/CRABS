@@ -7480,6 +7480,17 @@ const KeyEnvelope::SchemeKeyShape KeyEnvelope::kSchemeShapes[3] = {
 // for malformed/truncated containers. The container bytes are opaque
 // beyond open.
 
+// Seal scratch sizing (named so the wasm seam documents the same numbers):
+// the first attempt stages plaintext + policy + INITIAL_HEADROOM, and a
+// capacity refusal multiplies the scratch by GROW_FACTOR for up to MAX_GROWS
+// attempts — growth is 1× → 4× → 16× of the first-attempt cap (an earlier
+// comment miscounted it as 32x). The loop cannot mask a real shape refusal:
+// the wrapper's gates above already refused every non-capacity invalid_param
+// crypto_content_seal can produce.
+#define CONTENT_SEAL_INITIAL_HEADROOM 8192
+#define CONTENT_SEAL_GROW_FACTOR 4
+#define CONTENT_SEAL_MAX_GROWS 3
+
 class Content : public Napi::ObjectWrap<Content> {
 public:
   static Napi::Object Init(Napi::Env env, Napi::Object exports) {
@@ -7496,8 +7507,10 @@ public:
   Content(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Content>(info) {}
 
   // Content.seal(node, policy, sealPublicKeyHex, plaintext, options?) →
-  // Buffer container. Seal-side pre-gates name every shape BEFORE the C
-  // call: the policy bytes (the C cap refuses a policy it would truncate;
+  // Buffer container. Byte-view acceptance mirrors setRegisterBytes: a
+  // Buffer passes through zero-copy, any other typed array view stages into
+  // a Buffer. Seal-side pre-gates name every shape BEFORE the C call: the
+  // policy bytes (the C cap refuses a policy it would truncate;
   // 1..CRABS_MAX_POLICY_EXPR-1 bytes), the 1184-byte ML-KEM seal public
   // key, and the INT_MAX EVP gate on the plaintext.
   static Napi::Value Seal(const Napi::CallbackInfo& info) {
@@ -7508,10 +7521,15 @@ public:
         !info[2].IsString())
       throw Napi::TypeError::New(env,
           "Expected (node, policy, sealPublicKeyHex, plaintext, options?)");
-    if (!info[3].IsBuffer()) {
+    if (!info[3].IsBuffer() && !info[3].IsTypedArray()) {
       throw Napi::TypeError::New(env,
-          std::string(ctx) + ": plaintext must be a Buffer");
+          std::string(ctx) + ": plaintext must be a Buffer or Uint8Array");
     }
+    Napi::Buffer<uint8_t> plaintext = info[3].IsBuffer()
+        ? info[3].As<Napi::Buffer<uint8_t>>()
+        : Napi::Buffer<uint8_t>::Copy(env,
+              info[3].As<Napi::Uint8Array>().Data(),
+              info[3].As<Napi::Uint8Array>().ByteLength());
     auto* node = UnwrapChecked<Node>(env, info[0], inst->node_ctor,
                                      "a Node (the sealing machine)");
     std::string policy =
@@ -7529,7 +7547,6 @@ public:
           std::string(ctx) +
           ": sealPublicKeyHex must be 2368 hex characters (1184-byte ML-KEM-768 seal public key)");
     }
-    auto plaintext = info[3].As<Napi::Buffer<uint8_t>>();
     if (plaintext.Length() > static_cast<size_t>(INT_MAX)) {
       throw Napi::TypeError::New(env,
           std::string(ctx) + ": plaintext must be at most 2^31 - 1 bytes");
@@ -7551,9 +7568,10 @@ public:
     // mask a real shape refusal.
     crabs_error_e rc = CRABS_ERR_INVALID_PARAM;
     std::vector<uint8_t> container;
-    size_t scratch_cap =
-        static_cast<size_t>(plaintext.Length()) + policy.size() + 8192;
-    for (int grow_attempt = 0; grow_attempt < 3; grow_attempt++) {
+    size_t scratch_cap = static_cast<size_t>(plaintext.Length()) +
+                         policy.size() + CONTENT_SEAL_INITIAL_HEADROOM;
+    for (int grow_attempt = 0; grow_attempt < CONTENT_SEAL_MAX_GROWS;
+         grow_attempt++) {
       std::vector<uint8_t> scratch(scratch_cap);
       size_t written = scratch_cap;
       rc = crypto_content_seal(
@@ -7565,24 +7583,27 @@ public:
         break;
       }
       if (rc != CRABS_ERR_INVALID_PARAM) break;   // verbatim refusal
-      scratch_cap *= 4;
+      scratch_cap *= CONTENT_SEAL_GROW_FACTOR;
     }
     if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
     return Napi::Buffer<uint8_t>::Copy(env, container.data(), container.size());
   }
 
   // Content.open(config, readerKey, container, options?) → Buffer — the
-  // plaintext. config — the REQUIRED packed 15-byte image (open carries no
-  // machine; its content accept mask gates BEFORE the container is
-  // touched). readerKey — a live AbeKey (the reader's CP-ABE key). Options
-  // carry the reader's ML-KEM-768 seal secret (the PQ half): a MISSING one
-  // refuses with the SAME unauthorized a wrong key produces — no oracle.
-  // Error codes surface VERBATIM.
+  // plaintext. The container accepts the same byte views seal's plaintext
+  // does (Buffer zero-copy, other typed arrays staged). config — the
+  // REQUIRED packed 15-byte image (open carries no machine; its content
+  // accept mask gates BEFORE the container is touched). readerKey — a live
+  // AbeKey (the reader's CP-ABE key). Options carry the reader's ML-KEM-768
+  // seal secret (the PQ half): a MISSING one refuses with the SAME
+  // unauthorized a wrong key produces — no oracle. Error codes surface
+  // VERBATIM.
   static Napi::Value Open(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     static const char ctx[] = "Content.open";
     auto* inst = env.GetInstanceData<NodeAddonInstanceData>();
-    if (info.Length() < 3 || !info[0].IsBuffer() || !info[2].IsBuffer())
+    if (info.Length() < 3 || !info[0].IsBuffer() ||
+        (!info[2].IsBuffer() && !info[2].IsTypedArray()))
       throw Napi::TypeError::New(env,
           "Expected (config, readerKey, container, options?)");
     crypto_config_t config;
@@ -7604,7 +7625,12 @@ public:
       throw Napi::Error::New(env,
           std::string(ctx) + ": a destroyed reader key refuses");
     }
-    auto container = info[2].As<Napi::Buffer<uint8_t>>();
+    // A Buffer wraps a Buffer zero-copy; another typed array view is staged.
+    Napi::Buffer<uint8_t> container = info[2].IsBuffer()
+        ? info[2].As<Napi::Buffer<uint8_t>>()
+        : Napi::Buffer<uint8_t>::Copy(env,
+              info[2].As<Napi::Uint8Array>().Data(),
+              info[2].As<Napi::Uint8Array>().ByteLength());
     if (container.Length() == 0) {
       throw Napi::RangeError::New(env,
           std::string(ctx) + ": empty container refuses");

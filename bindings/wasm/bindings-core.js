@@ -1374,8 +1374,10 @@ class Content {
       const outLen = M.getValue(outLenPtr, 'i32');
       const outPtr = M.getValue(outPtrPtr, 'i32');
       const container = new Uint8Array(M.HEAPU8.subarray(outPtr, outPtr + outLen));
-      // The C-side container copy never outlives this frame's read.
+      // The C seam hands ownership of this copy to the wrapper: copy it into
+      // JS, wipe the wasm-heap bytes, then free — they never outlive the frame.
       M.HEAPU8.fill(0, outPtr, outPtr + outLen);
+      M._free(outPtr);
       return container;
     } finally {
       wipeFree(M, plainPtr, plainLen);   // the staged plaintext is a secret

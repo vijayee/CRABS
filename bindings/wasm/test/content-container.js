@@ -201,6 +201,58 @@ async function main() {
     () => Content.open(defaultConfig, disposableKey, container),
     /a destroyed key refuses/, 'a destroyed reader key refuses open');
 
+  // ------------------------------------------------------------------
+  // 8. Capacity-force re-seal: the C seam's scratch sizing (named
+  //    CONTENT_SEAL_INITIAL_HEADROOM / CONTENT_SEAL_GROW_FACTOR /
+  //    CONTENT_SEAL_MAX_GROWS in wasm_helpers.c) stages plaintext +
+  //    policy + 8192 first, then re-seals at ×4 on the capacity refusal
+  //    — growth 1× → 4× → 16×. A policy carrying the maximum 43 leaves
+  //    the 255-byte wire cap admits expands the ABE part past that
+  //    initial headroom (measured ~9.5KB), so attempt one must fail
+  //    capacity and the loop must re-seal. The observable proof is the
+  //    container EXCEEDING the first-attempt cap computed here — a
+  //    sub-cap container would be the no-grow fast path.
+  // ------------------------------------------------------------------
+  const CONTENT_SEAL_INITIAL_HEADROOM = 8192;   // mirrors the C seam constant
+  const leafNames = [];
+  for (let firstChar = 0; firstChar < 26 && leafNames.length < 43; firstChar++) {
+    for (let secondChar = 0; secondChar < 26; secondChar++) {
+      leafNames.push(String.fromCharCode(97 + firstChar) +
+                     String.fromCharCode(97 + secondChar));
+      if (leafNames.length >= 43) break;
+    }
+  }
+  const leafPolicy = leafNames.join(' or ');
+  const viewPayload = new Uint8Array([7, 7, 7]);
+  const bigLeafKey = node.abeKeygen(leafNames.join(','));
+  const bigLeafContainer = await Content.seal(node, leafPolicy, kem.publicKeyHex,
+                                              viewPayload,
+                                              { config: dualWriteConfig });
+  const firstAttemptCap = viewPayload.length + leafPolicy.length +
+                          CONTENT_SEAL_INITIAL_HEADROOM;   // ASCII: chars == UTF-8 bytes
+  assert.ok(bigLeafContainer.length > firstAttemptCap,
+    `a 43-leaf policy must expand past the first-attempt cap ` +
+    `(${bigLeafContainer.length} vs ${firstAttemptCap}) — the grow loop re-sealed at x4`);
+  const bigLeafOpened = await Content.open(defaultConfig, bigLeafKey,
+      bigLeafContainer, { sealSecretKeyHex: kem.secretKeyHex });
+  assert.ok(Buffer.from(bigLeafOpened).equals(Buffer.from(viewPayload)),
+    'the re-sealed container still opens to the exact plaintext');
+  bigLeafKey.destroy();
+
+  // One leaf past the wire cap = the over-cap refusal: a policy whose
+  // leaves would have kept pushing ABE expansion refuses at the binding
+  // boundary before any staging. (Even the max-leaf expansion stays far
+  // below 16× the initial cap, so the grow-loop-exhaustion invalid_param
+  // is unreachable through this seam by construction — that exhaustion is
+  // pinned C-side in test/test_content_container.cpp with caller-chosen
+  // capacities.)
+  const overCapPolicy = leafPolicy + ' or zz';
+  await assert.rejects(
+    () => Content.seal(node, overCapPolicy, kem.publicKeyHex, viewPayload,
+                       { config: dualWriteConfig }),
+    /policy must be at most/,
+    'a policy over the 255-byte wire cap refuses at the binding boundary');
+
   console.log('content-container: all assertions passed');
 }
 
