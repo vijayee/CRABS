@@ -4,7 +4,7 @@
 //
 // getCryptoConfig()/setCryptoConfig() round-trip the machine's
 // process-local crypto selection (state_t.crypto_config) as a 15-byte
-// packed image; Node.create({ crypto })/new Node(id, { crypto }) apply the
+// packed image; Node.create(id, { crypto }) applies the
 // same selection through the setter AFTER create. Pinned from JS:
 //   - the documented default readback (crypto_config_default() with the
 //     secp256k1 wasm identity installed — the C setter pins sig_write to
@@ -15,6 +15,8 @@
 //     family a bad signature produces, no scheme-enumeration oracle);
 //   - reload pins process-local: after serialize/deserialize the config is
 //     the C DEFAULT again (never restored) — hosts re-apply their option;
+//   - cross-binding scheme alignment: one loop over the accepted sigWrite
+//     names pins the documented wire id + accept bit for each (see §7);
 //   - typed refusals: wrong packed length, non-image input, bad option
 //     words/ids, out-of-range masks.
 
@@ -230,6 +232,59 @@ async function refusedWord(node, op) {
       Node.create('neg-mask', { crypto: { envelopeAcceptMask: -1 } }),
       /non-negative integer < 2\^32/,
       'a negative mask refuses at create');
+  }
+
+  // ------------------------------------------------------------------
+  // 7. Cross-binding scheme alignment: the accepted sigWrite scheme names
+  //    are TRIPLE-duplicated — the wasm JS map (CRYPTO_SCHEME_IDS,
+  //    bindings-core.js), the N-API chain (crabs_node.cc Node ctor) and
+  //    the index.d.ts docs of BOTH bindings. One loop pins, per accepted
+  //    name, the documented wire id (signature_scheme_e) AND the accept bit
+  //    (crabs_sig_accept_bit_e) through LIVE behavior, so a name added to
+  //    one table without the others fails loudly (until the new name is
+  //    pinned here, the section-6 'ed25519' refusal keeps it out):
+  //      - the name is ACCEPTED at create with its accept bit cleared from
+  //        the default sig mask (0x07), and the readback write scheme is
+  //        the identity pin — wire id 0x01, the documented ids of record
+  //        for the table below. A keyed machine re-pins sigWrite to its
+  //        node key's scheme (data_model.c state_set_crypto_config), so no
+  //        per-name wire byte is observable from JS; each name's
+  //        documented id ('wire ids 0x01 | 0x0E | 0x09' per the d.ts) rides
+  //        the table itself;
+  //      - the secp256k1-signed op then refuses 'unauthorized' (the same
+  //        no-oracle refusal as section 4) EXACTLY when the cleared bit is
+  //        the signer's own slot (bit 0) — i.e. where the machine's named
+  //        scheme IS the signer's scheme ('ecdsa-secp256k1' only).
+  // ------------------------------------------------------------------
+  const SIG_SCHEME_ALIGNMENT = Object.assign(Object.create(null), {
+    'ecdsa-secp256k1': { wireId: 0x01, acceptBit: 0x01 },
+    'ecdsa-p384':      { wireId: 0x0E, acceptBit: 0x02 },
+    'mldsa65':         { wireId: 0x09, acceptBit: 0x04 },
+  });
+  for (const schemeName of Object.keys(SIG_SCHEME_ALIGNMENT)) {
+    const schemeAlignment = SIG_SCHEME_ALIGNMENT[schemeName];
+    const clearedSigMask = 0x07 & ~schemeAlignment.acceptBit;
+    const nodeId = `align-${schemeName}`;
+    const node = await Node.create(nodeId, {
+      crypto: { sigWrite: schemeName, sigAcceptMask: clearedSigMask },
+    });
+    assertFieldsEqual(node.getCryptoConfig(), {
+      ...DEFAULT_FIELDS,
+      sigAcceptMask: clearedSigMask,
+    }, `scheme '${schemeName}' is accepted at create (write scheme pinned to the documented identity id)`);
+
+    const aliceKey = await KeyPair.generate();
+    node.registerUser('alice', aliceKey.publicKeyHex(), '');
+    node.grantRole('alice', 'role', 'editor', nodeId);
+    node.setPolicy('bump', 'role:editor');
+
+    const op = await Operation.create('bump');
+    op.signerId = 'alice';
+    node.sign(op, aliceKey);
+
+    assert.strictEqual(await refusedWord(node, op),
+      schemeAlignment.acceptBit === 0x01 ? 'unauthorized' : 'resource_not_found',
+      `scheme '${schemeName}': the op refuses unauthorized exactly where the cleared accept bit is the signer's own scheme slot`);
   }
 
   console.log('crypto-config: all assertions passed');

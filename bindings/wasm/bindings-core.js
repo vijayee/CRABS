@@ -1344,7 +1344,16 @@ class Node {
     // op->node_id from it, and devtools events are attributed per node by it.
     node.adminId = adminId;
     if (cryptoOverride) {
-      applyCryptoConfigOverride(M, amPtr, cryptoOverride, 'Node.create: crypto');
+      // A failed apply must not leak the fresh machine: the only reachable
+      // failures are C-side rc refusals from the config getter/setter, so
+      // destroy the machine (the same teardown Node.destroy runs) and
+      // rethrow the error as-is.
+      try {
+        applyCryptoConfigOverride(M, amPtr, cryptoOverride, 'Node.create: crypto');
+      } catch (applyError) {
+        M._crabs_wasm_node_destroy(amPtr);
+        throw applyError;
+      }
     }
     return node;
   }
