@@ -451,9 +451,38 @@ void crabs_wasm_wire_versions(uint32_t* out_versions) {
 // Signing
 // ============================================================
 
-EMSCRIPTEN_KEEPALIVE
-crabs_error_e crabs_wasm_sign_operation(attribute_machine_t* am, operation_t* op,
-                                       const uint8_t* private_key) {
+// Shared body of the legacy (fixed 32-byte secp256k1) signer and the
+// scheme-aware _ex signer below. Stamps HLC (R7-15) and the signer's current
+// key version (R7-04), then serializes the canonical form and dispatch-signs
+// it with the caller's key material.
+//
+// sig_scheme and key_id are IN the canonical signed bytes (fields 14/15,
+// serialization.c), so op->sig_scheme is stamped BEFORE serialization and
+// op->key_id per `key_id` (see below). `fill_missing_key_id` controls the
+// default-key behavior:
+//   - _ex (true): an empty/NULL key_id stamps the signer's keyring DEFAULT
+//     key id when one exists (the v1.3 "sign with my default key" reading);
+//     a signer with an empty default keeps the field unset, and the v2
+//     verify resolves the key by SCHEME (user_key_find_active,
+//     crypto.c _verify_user_signature) — the same Mode A/B routing
+//     state_machine.c always applies to scheme-tagged ops.
+//   - legacy (stamp_sig_fields false): NEVER stamped, and sig_scheme stays
+//     SCHEME_UNSPECIFIED — the byte-compat rule. Keyring-holding signers
+//     refuse the legacy verify path as unauthorized (R8-C-2), which is the
+//     pinned fail-closed shape; silently upgrading a legacy call to the
+//     signer's keyring key would break both that gate and legacy bytes
+//     (an op stamped sig_scheme=SECP256K1 with an empty key_id would reroute
+//     the v1 verifier's keyring-less users onto the v2 default-key path).
+// The signature lands on the op's heap block (op-wire v7) via
+// operation_signature_set; the staging buffer is cleansed on every path.
+static crabs_error_e _crabs_wasm_sign_op_body(attribute_machine_t* am,
+                                              operation_t* op,
+                                              signature_scheme_e scheme,
+                                              const char* key_id,
+                                              const uint8_t* private_key,
+                                              uint32_t private_key_len,
+                                              bool fill_missing_key_id,
+                                              bool stamp_sig_fields) {
   if (!am || !op || !private_key) return CRABS_ERR_INVALID_PARAM;
 
   if (am->base_state.hlc_state_initialized) {
@@ -473,38 +502,118 @@ crabs_error_e crabs_wasm_sign_operation(attribute_machine_t* am, operation_t* op
     op->signer_key_version = signer->key_version;
   }
 
+  if (key_id != NULL && key_id[0] != '\0') {
+    strncpy(op->key_id, key_id, CRABS_MAX_KEY_ID - 1);
+    op->key_id[CRABS_MAX_KEY_ID - 1] = '\0';
+  } else if (fill_missing_key_id && signer != NULL &&
+             signer->default_key_id[0] != '\0') {
+    strncpy(op->key_id, signer->default_key_id, CRABS_MAX_KEY_ID - 1);
+    op->key_id[CRABS_MAX_KEY_ID - 1] = '\0';
+  }
+  if (stamp_sig_fields) {
+    op->sig_scheme = scheme;
+  }
+
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (!ser) return CRABS_ERR_SERIALIZATION_ERROR;
-  // Sign into a stack buffer, then store on the op's heap signature block
-  // (op-wire v7). P2 Task 5: the signing PRIMITIVE travels through the
-  // scheme dispatcher instead of calling crypto_ecdsa_sign directly — for
-  // ECDSA_SECP256K1 the dispatcher resolves to that same function/primitive
-  // and the same 64-byte raw r||s wire shape as the pre-v7 behavior (ECDSA
-  // nonces are randomized, so consecutive signatures differ while each stays
-  // verifiable — pinned by TestIdentityDispatch.DispatchEcdsaMatchesLegacy
-  // EcdsaSign's cross-verification). This private_key surface stays the fixed 32-byte
-  // secp256k1 form because wasm machines mint legacy secp256k1 identities
-  // (binding byte-compat — see _wasm_node_create_configured); a v20 wasm
-  // identity of another scheme keeps refusing at the sign_with_node_key gate
-  // below rather than mis-signing with a wrong-size secret.
-  uint8_t signature[CRABS_SIG_SIZE];
+
+  // Sign into a heap staging buffer, then store on the op's signature block
+  // (op-wire v7). The signing PRIMITIVE travels through the scheme
+  // dispatcher, so the registry owns the signature size (crabs MAX —
+  // ML-DSA-65's 3309 does not fit the legacy CRABS_SIG_SIZE stack slot).
+  crabs_error_e rc = CRABS_SUCCESS;
+  uint32_t signature_cap = crypto_dispatch_signature_size(scheme);
+  if (signature_cap == 0) {
+    // Unserved scheme: nothing to sign with. (The registry refuses the same
+    // id through dispatch_sign, but sizing to 0 would hand it a zero buffer.)
+    serialized_buffer_destroy(ser);
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  // get_clear_memory aborts on OOM (the allocator's contract), so there is
+  // no NULL path to guard here.
+  uint8_t* signature = (uint8_t*)get_clear_memory(signature_cap);
   uint32_t signature_len = 0;
-  crabs_error_e rc = crypto_dispatch_sign(
-      ECDSA_SECP256K1,
-      private_key, crypto_dispatch_secret_key_size(ECDSA_SECP256K1),
-      ser->data, (uint32_t)ser->len,
-      signature, sizeof(signature), &signature_len);
-  if (rc == CRABS_SUCCESS && signature_len != CRABS_SIG_SIZE) {
-    // Defensive: the dispatcher guarantees the registry-exact size; the op
-    // block and the legacy verify path both assume the secp256k1 slot.
+  rc = crypto_dispatch_sign(scheme, private_key, private_key_len,
+                            ser->data, (uint32_t)ser->len,
+                            signature, signature_cap, &signature_len);
+  if (rc == CRABS_SUCCESS && signature_len == 0) {
+    // Defensive: the dispatcher guarantees the registry-exact size — a zero
+    // length would store a null signature and fail verification downstream.
     rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
   }
   if (rc == CRABS_SUCCESS) {
     rc = operation_signature_set(op, signature, signature_len);
   }
-  OPENSSL_cleanse(signature, CRABS_SIG_SIZE);
+  OPENSSL_cleanse(signature, signature_cap);
+  free(signature);
   serialized_buffer_destroy(ser);
   return rc;
+}
+
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_sign_operation(attribute_machine_t* am, operation_t* op,
+                                       const uint8_t* private_key) {
+  // P2 Task 5: the signing PRIMITIVE travels through the scheme dispatcher
+  // instead of calling crypto_ecdsa_sign directly — for ECDSA_SECP256K1 the
+  // dispatcher resolves to that same function/primitive and the same 64-byte
+  // raw r||s wire shape as the pre-v7 behavior (ECDSA nonces are randomized,
+  // so consecutive signatures differ while each stays verifiable — pinned by
+  // TestIdentityDispatch.DispatchEcdsaMatchesLegacy EcdsaSign's
+  // cross-verification). This private_key surface stays the fixed 32-byte
+  // secp256k1 form (the legacy seam's byte-compat contract) because wasm
+  // machines mint legacy secp256k1 identities (binding byte-compat — see
+  // _wasm_node_create_configured); other schemes sign through
+  // crabs_wasm_sign_operation_ex.
+  crabs_error_e rc = _crabs_wasm_sign_op_body(am, op, ECDSA_SECP256K1, NULL,
+                                              private_key,
+                                              crypto_dispatch_secret_key_size(
+                                                  ECDSA_SECP256K1),
+                                              false, false);
+  // Defensive: the dispatcher guarantees the registry-exact size; the op
+  // block and the legacy verify path both assume the secp256k1 slot. The
+  // shared body already refuses a zero-length signature; a NON-64-byte
+  // secp256k1 signature cannot ship onto the legacy slot either.
+  if (rc == CRABS_SUCCESS && (op->signature == NULL ||
+                              op->signature_len != CRABS_SIG_SIZE)) {
+    rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+  }
+  return rc;
+}
+
+// Scheme-aware op signing (snapshot v20 / phase-3a Task 5): the same stamp +
+// serialize + dispatch-sign body as the legacy seam, but `scheme` names the
+// vtable and `key_id` names the SIGNER'S KEYRING KEY the executing machine
+// resolves the v2 verify against (Mode A/B — state_machine.c routes ops
+// carrying key_id/sig_scheme through crypto_verify_operation_auth_v2). The
+// secret key must be the EXACT registry size for `scheme`.
+//
+// key_id: an explicit id wins; NULL/empty falls back to the signer's keyring
+// default (ex-registered users carry CRABS_USER_BOOTSTRAP_KEY_ID as their
+// default). A signer with neither keeps the field unset — the same refusal
+// shape the legacy path already surfaces. The scheme argument is range-
+// checked like the other scheme seams; unserved ids refuse (the registry has
+// no signature size for them).
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_sign_operation_ex(attribute_machine_t* am,
+                                           operation_t* op,
+                                           int32_t sig_scheme,
+                                           const char* key_id,
+                                           const uint8_t* private_key,
+                                           uint32_t private_key_len) {
+  if (!am || !op || !private_key) return CRABS_ERR_INVALID_PARAM;
+  if (sig_scheme < SCHEME_UNSPECIFIED || sig_scheme > SCHEME_CUSTOM) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  signature_scheme_e scheme = (signature_scheme_e)sig_scheme;
+  if (crypto_dispatch_signature_size(scheme) == 0) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  if (private_key_len == 0 ||
+      private_key_len != crypto_dispatch_secret_key_size(scheme)) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  return _crabs_wasm_sign_op_body(am, op, scheme, key_id, private_key,
+                                  private_key_len, true, true);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -2685,6 +2794,121 @@ crabs_error_e crabs_wasm_user_key_rotate(user_t* user, const char* old_key_id,
   return user_key_rotate(user, old_key_id, new_key_id,
                           (signature_scheme_e)new_scheme,
                           new_public_key, new_public_key_len, new_label);
+}
+
+// ============================================================
+// Scheme-aware user identity (snapshot v20, phase-3a Task 5)
+//
+// The v20 identity story: a secp256k1 user's key lives in the legacy [33]
+// slot; an ex-registered non-secp user's key lives in the keyring as their
+// bootstrap DEFAULT key (attribute_machine_register_user_ex); the v20 user
+// slot itself only ever encodes ECDSA_SECP256K1 + 33 bytes or the absent
+// marker (SCHEME_UNSPECIFIED + len 0 — serialization.c
+// _serialize_user). These seams read the SAME identity the wire encodes,
+// plus the keyring default identity the slot leaves out.
+// ============================================================
+
+// Scheme-generic user registration (attribute_machine_register_user_ex):
+// the key is stored in the user's keyring as their bootstrap DEFAULT key;
+// for ECDSA_SECP256K1 the legacy [33] slot is ALSO filled (same identity
+// bytes register_user installs). The C surface owns every validation —
+// exact registry size per scheme, dispatch validator presence, the
+// privileged-attribute gate, cross-identity exclusivity — so the JS wrapper
+// only stage-gates the hex shape. `scheme` is range-checked like the other
+// scheme seams; SCHEME_UNSPECIFIED (0) is the legacy sentinel and refuses.
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_register_user_ex(attribute_machine_t* am,
+                                          const char* user_id,
+                                          int32_t sig_scheme,
+                                          const uint8_t* public_key,
+                                          uint32_t public_key_len,
+                                          const char* initial_attrs) {
+  if (!am || !user_id || !public_key) return CRABS_ERR_INVALID_PARAM;
+  if (sig_scheme < SCHEME_UNSPECIFIED || sig_scheme > SCHEME_CUSTOM) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  return attribute_machine_register_user_ex(am, user_id,
+                                            (signature_scheme_e)sig_scheme,
+                                            public_key, public_key_len,
+                                            initial_attrs);
+}
+
+// Keyring key registration (user_key_register — v1.3 Amendment 3 §4.1):
+// adds a NEW key to an existing user's keyring (first key becomes the
+// default; later keys need an explicit user_key_set_default). Scheme-aware
+// from the start — variable-length key bytes pinned by the registry, no
+// legacy fixed-33 wrapper to stay compatible with. The C surface owns the
+// per-scheme validation; `scheme` is range-checked here. user_key_revoke /
+// user_key_set_default stay C-only: the wire ops (__revoke_key__ and the
+// rotate/suspend/activate family) own their policy story, and a bare
+// user_t-scoped revoke seam would let a wrapper strand a user with no
+// default key and no machine-level gate.
+EMSCRIPTEN_KEEPALIVE
+crabs_error_e crabs_wasm_user_key_register(user_t* user,
+                                           const char* key_id,
+                                           int32_t sig_scheme,
+                                           const uint8_t* public_key,
+                                           uint32_t public_key_len,
+                                           const char* label) {
+  if (!user || !key_id || !public_key) return CRABS_ERR_INVALID_PARAM;
+  if (sig_scheme < SCHEME_UNSPECIFIED || sig_scheme > SCHEME_CUSTOM) {
+    return CRABS_ERR_INVALID_PARAM;
+  }
+  return user_key_register(user, key_id, (signature_scheme_e)sig_scheme,
+                            public_key, public_key_len, label);
+}
+
+// The identity scheme readback (int32, signature_scheme_e; -1 on NULL):
+//   - a non-zero legacy [33] slot identifies the user as ECDSA_SECP256K1 —
+//     the v20 slot's only non-absent form;
+//   - otherwise the keyring DEFAULT key's scheme (the ex-registered
+//     convention);
+//   - otherwise SCHEME_UNSPECIFIED (no identity to name, e.g. the default
+//     vacated by a suspend).
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_user_identity_scheme(user_t* user) {
+  if (!user) return -1;
+  for (uint32_t slot_index = 0; slot_index < sizeof(user->public_key);
+       slot_index++) {
+    if (user->public_key[slot_index] != 0) {
+      return (int32_t)ECDSA_SECP256K1;
+    }
+  }
+  user_key_t* default_key = user_key_find(user, user->default_key_id);
+  if (default_key != NULL) {
+    return (int32_t)default_key->scheme;
+  }
+  return (int32_t)SCHEME_UNSPECIFIED;
+}
+
+// The identity key bytes readback (same resolution order as
+// crabs_wasm_user_identity_scheme): the legacy [33] slot when non-zero, else
+// the keyring DEFAULT key's bytes (variable-length, up to
+// CRABS_MAX_PUBLIC_KEY). Returns the copied byte count; 0 = absent (zeroed
+// slot, no default key) or a too-small buffer — callers stage
+// CRABS_MAX_PUBLIC_KEY capacity and distinguish via the scheme readback.
+EMSCRIPTEN_KEEPALIVE
+int32_t crabs_wasm_user_identity_public_key(user_t* user, uint8_t* out,
+                                            uint32_t cap) {
+  if (!user || !out) return 0;
+  bool slot_zeroed = true;
+  for (uint32_t slot_index = 0; slot_index < sizeof(user->public_key);
+       slot_index++) {
+    if (user->public_key[slot_index] != 0) {
+      slot_zeroed = false;
+      break;
+    }
+  }
+  if (!slot_zeroed) {
+    if (sizeof(user->public_key) > cap) return 0;
+    memcpy(out, user->public_key, sizeof(user->public_key));
+    return (int32_t)sizeof(user->public_key);
+  }
+  user_key_t* default_key = user_key_find(user, user->default_key_id);
+  if (default_key == NULL) return 0;
+  if (default_key->public_key_len > cap) return 0;
+  memcpy(out, default_key->public_key, default_key->public_key_len);
+  return (int32_t)default_key->public_key_len;
 }
 
 // ============================================================

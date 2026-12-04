@@ -112,6 +112,10 @@ BASE_EXPORTS='[
   "_attribute_machine_create",
   "_attribute_machine_destroy",
   "_attribute_machine_register_user",
+  "_crabs_wasm_register_user_ex",
+  "_crabs_wasm_user_key_register",
+  "_crabs_wasm_user_identity_scheme",
+  "_crabs_wasm_user_identity_public_key",
   "_attribute_machine_grant_role",
   "_attribute_machine_self_assert",
   "_attribute_machine_verify_identity",
@@ -229,6 +233,7 @@ BASE_EXPORTS='[
   "_crabs_wasm_raft_committed_members",
   "_crabs_wasm_raft_joint_members",
   "_crabs_wasm_node_create_ex",
+  "_crabs_wasm_sign_operation_ex",
   "_crabs_wasm_execute_replay"
 ]'
 

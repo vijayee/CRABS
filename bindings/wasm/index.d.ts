@@ -625,9 +625,46 @@ export interface UserKeyInfo {
 export interface RotateKeyOptions {
   /** sig_scheme.h word or raw id; defaults to 'ecdsa_secp256k1'. */
   scheme?: string | number;
-  /** REQUIRED — the new key's public bytes, hex (even-length, ≤ 512 bytes). */
+  /** REQUIRED — the new key's public bytes, hex (even-length, ≤ 2048 bytes). */
   publicKeyHex: string;
   label?: string;
+}
+
+/**
+ * Keyring registration material (phase-3a Task 5, user_key_register):
+ * scheme-aware from the start, so nothing here pins the legacy fixed-33
+ * shape.
+ */
+export interface RegisterKeyOptions {
+  /** DispatchScheme name-or-id; default 'ecdsa-secp256k1'. */
+  scheme?: string | number;
+  /** REQUIRED — the key's public bytes, hex (registry-exact per scheme). */
+  publicKeyHex: string;
+  label?: string;
+}
+
+/**
+ * Scheme-aware operation signing material (Node.signEx). After signing,
+ * sig_scheme + key_id are IN the signed canonical bytes — every later
+ * verify of this op resolves them through the executing machine's keyring.
+ */
+export interface SignOperationExOptions {
+  scheme: string | number;   // DispatchScheme — REQUIRED
+  /** REQUIRED — registry-exact secret hex (64 | 96 | 8064 hex). */
+  secretKeyHex: string;
+  /** The signer's keyring key id; omitted → the user's DEFAULT key. */
+  keyId?: string;
+}
+
+/** The v20 identity readback (Node.getUserIdentity). */
+export interface UserIdentity {
+  /** The served scheme NAME, or the raw signature_scheme_e id when
+   *  unserved by the Task-1 map (SCHEME_UNSPECIFIED = 0 = absent). */
+  scheme: string | number;
+  /** signature_scheme_e id (1 = ECDSA_SECP256K1, 0 = absent). */
+  schemeId: number;
+  /** The identity key bytes, hex ('' = absent). */
+  publicKeyHex: string;
 }
 
 export interface TriggerConfig {
@@ -902,6 +939,21 @@ export interface Node {
    */
   setCryptoConfig(packed: Uint8Array): void;
   registerUser(userId: string, publicKeyHex: string, initialAttrs?: string): void;
+  /**
+   * Scheme-generic user registration (attribute_machine_register_user_ex,
+   * phase-3a Task 5). The key installs into the user's KEYRING as their
+   * bootstrap DEFAULT key (id 'bootstrap'); for 'ecdsa-secp256k1' the
+   * legacy [33] slot is ALSO filled, but an ex-registered user must sign
+   * ops through signEx (key_id + scheme) — the legacy op path refuses once
+   * a keyring exists (R8-C-2, fail-closed). Non-secp identities leave the
+   * legacy slot zero-filled: their only wire identity is the keyring.
+   * `scheme` follows the DispatchScheme name-or-id convention; the exact
+   * key length is pre-gated from the registry, and every deeper validation
+   * (exact size, dispatch validator, privileged-attribute gate,
+   * cross-identity exclusivity) is the C surface's own and surfaces typed.
+   */
+  registerUserEx(userId: string, publicKeyHex: string, scheme: DispatchScheme,
+                 initialAttrs?: string): void;
   grantRole(targetUser: string, role: string, value: string, signerId: string): void;
   revokeUser(userId: string, signerId?: string): void;
   /**
@@ -934,8 +986,28 @@ export interface Node {
   suspendKey(userId: string, keyId: string): void;
   activateKey(userId: string, keyId: string): void;
   rotateKey(userId: string, oldKeyId: string, newKeyId: string, opts: RotateKeyOptions): void;
+  /**
+   * Register a NEW keyring key (user_key_register, v1.3 Amendment 3 §4.1;
+   * phase-3a Task 5). Scheme-aware from the start: opts.scheme follows the
+   * DispatchScheme convention (default 'ecdsa-secp256k1') and
+   * opts.publicKeyHex is REQUIRED — mirrors rotateKey, the C register signs
+   * no auto-generated material. The first keyring key becomes the user's
+   * default; the exact key length is pre-gated from the registry.
+   */
+  registerKey(userId: string, keyId: string, opts: RegisterKeyOptions): void;
   listKeys(userId: string): UserKeyInfo[];
   getDefaultKey(userId: string): string;
+  /**
+   * The v20 identity readback (phase-3a Task 5): the SAME identity the v20
+   * user-slot wire form encodes (a non-zero legacy [33] slot = the
+   * ECDSA_SECP256K1 identity; a zeroed slot = absent on the slot wire) PLUS
+   * the keyring DEFAULT key identity ex-registered users carry. Resolution:
+   * non-zero legacy slot → scheme 'ecdsa-secp256k1' + the 33 slot bytes;
+   * keyring default key → that key's scheme + bytes; neither →
+   * SCHEME_UNSPECIFIED (schemeId 0) + '' (no identity now). Unknown users
+   * return undefined (the getUser convention).
+   */
+  getUserIdentity(userId: string): UserIdentity | undefined;
   /** Subscribe to state-change events ('change' only). Returns an
    *  unsubscribe function that removes the listener again. */
   on(eventName: 'change', listener: (event: CrabsChangeEvent) => void): () => void;
@@ -1276,6 +1348,25 @@ export interface Node {
    *  pending (raft GROUP_ORDERED) outcomes also land in applied. */
   replayOps(operations: Operation[]): { applied: number[]; skipped: { index: number; code: number; message: string }[] };
   sign(op: Operation, key: KeyPair | string): void;
+  /**
+   * Scheme-aware operation signing (phase-3a Task 5): the same stamp +
+   * serialize + dispatch-sign seam the legacy sign(op, key) drives, but
+   * opts.scheme names the vtable (DispatchScheme) and opts.keyId names the
+   * SIGNER'S KEYRING KEY the executing machine resolves the Mode-A/B verify
+   * against. opts.secretKeyHex (REQUIRED) must be the EXACT registry secret
+   * size for the scheme (64 | 96 | 8064 hex) and is zeroized on every path.
+   * opts.keyId OPTIONAL: omitted → the signer's keyring DEFAULT key is
+   * stamped (ex-registered users carry 'bootstrap'); a signer with an empty
+   * default keeps the field unset — the same fail-closed verify shape the
+   * legacy path surfaces.
+   *
+   * MUST be used for any user whose identity is a keyring non-secp key: the
+   * legacy sign(op, key) stays the fixed 32-byte secp path and the executor
+   * refuses its ops the moment the signer's keyring is non-empty (R8-C-2).
+   * After signing, sig_scheme + key_id are IN the signed canonical bytes —
+   * execute()'s Mode-A verify resolves them through the keyring.
+   */
+  signEx(op: Operation, opts: SignOperationExOptions): void;
   createTrigger(config: TriggerConfig): void;
 
   // ============================================================

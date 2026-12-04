@@ -1620,11 +1620,22 @@ static void _node_change_hook_thunk(state_t* state,
                                     const crabs_change_event_t* event,
                                     void* user_data);
 
+// Defined after the Dispatch / KeyEnvelope classes (they live below Node):
+// Node's scheme-tagged user surfaces (registerUserEx / registerKey /
+// signEx / getUserIdentity, phase-3a Task 5) resolve the Task-1 name-or-id
+// convention through the same helper Dispatch.sign takes, and name schemes
+// through the same served-shape table.
+static uint32_t _node_resolve_scheme_id(Napi::Env env,
+                                        const Napi::Value& value,
+                                        const char* ctx);
+static const char* _node_scheme_name_by_id(signature_scheme_e scheme);
+
 class Node : public Napi::ObjectWrap<Node> {
 public:
   static Napi::Object Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "Node", {
       InstanceMethod("registerUser", &Node::RegisterUser),
+      InstanceMethod("registerUserEx", &Node::RegisterUserEx),
       InstanceMethod("grantRole", &Node::GrantRole),
       InstanceMethod("selfAssert", &Node::SelfAssert),
       InstanceMethod("verifyIdentity", &Node::VerifyIdentity),
@@ -1633,8 +1644,12 @@ public:
       InstanceMethod("suspendKey", &Node::SuspendKey),
       InstanceMethod("activateKey", &Node::ActivateKey),
       InstanceMethod("rotateKey", &Node::RotateKey),
+      InstanceMethod("registerKey", &Node::RegisterKey),
       InstanceMethod("listKeys", &Node::ListKeys),
       InstanceMethod("getDefaultKey", &Node::GetDefaultKey),
+      // Scheme-aware identity + op signing (phase-3a Task 5)
+      InstanceMethod("getUserIdentity", &Node::GetUserIdentity),
+      InstanceMethod("signEx", &Node::SignOpEx),
       // Admin demotion + user suspension (parity-fill P3, admin-gated)
       InstanceMethod("revokeRole", &Node::RevokeRole),
       InstanceMethod("suspendUser", &Node::SuspendUser),
@@ -2260,6 +2275,49 @@ private:
     return env.Undefined();
   }
 
+  // Scheme-generic user registration (attribute_machine_register_user_ex,
+  // phase-3a Task 5): the key installs into the user's KEYRING as their
+  // bootstrap DEFAULT key (id "bootstrap"); ECDSA_SECP256K1 ALSO fills the
+  // legacy [33] slot, but an ex-registered user must sign ops with
+  // key_id+scheme (signEx) — the legacy op path refuses once a keyring
+  // exists (R8-C-2). Non-secp identities leave the legacy slot zero-filled.
+  // `scheme` follows the Dispatch name-or-id convention ('ecdsa-secp256k1'|
+  // 'ecdsa-p384'|'mldsa65' or a raw signature_scheme_e id); the exact key
+  // length is pre-gated from the registry; every deeper validation (exact
+  // size per scheme, dispatch validator, privileged-attribute gate,
+  // cross-identity exclusivity) is the C surface's own.
+  Napi::Value RegisterUserEx(const Napi::CallbackInfo& info) {
+    static const char ctx[] = "registerUserEx";
+    Napi::Env env = info.Env();
+    if (info.Length() < 3)
+      throw Napi::TypeError::New(env, "Expected (userId, publicKeyHex, scheme[, initialAttrs])");
+    std::string user_id = require_js_string(info[0], ctx, "userId");
+    std::string pk_hex = require_js_string(info[1], ctx, "publicKeyHex");
+    uint32_t scheme_id = _node_resolve_scheme_id(env, info[2], ctx);
+    uint32_t pk_bytes = crypto_dispatch_public_key_size(
+        static_cast<signature_scheme_e>(scheme_id));
+    if (pk_bytes == 0)
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+    std::vector<uint8_t> pk = hex_decode_exact(pk_hex, pk_bytes);
+    if (pk.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": publicKeyHex must be " +
+          std::to_string(pk_bytes * 2) + " hex characters (" +
+          std::to_string(pk_bytes) + "-byte scheme registration key)");
+    }
+    const char* attrs = NULL;
+    std::string attrs_str;
+    if (info.Length() > 3 && info[3].IsString()) {
+      attrs_str = info[3].As<Napi::String>().Utf8Value();
+      attrs = attrs_str.c_str();
+    }
+    crabs_error_e rc = attribute_machine_register_user_ex(
+        am_, user_id.c_str(), static_cast<signature_scheme_e>(scheme_id),
+        pk.data(), pk_bytes, attrs);
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return env.Undefined();
+  }
+
   Napi::Value GrantRole(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 4)
@@ -2423,11 +2481,11 @@ private:
     if (pk_hex.size() % 2 != 0 ||
         pk_hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
       throw Napi::Error::New(env,
-          "rotateKey: publicKeyHex must be even-length hex, at most 512 bytes");
+          "rotateKey: publicKeyHex must be even-length hex, at most CRABS_MAX_PUBLIC_KEY (2048) bytes");
     }
     if (pk_hex.size() / 2 > CRABS_MAX_PUBLIC_KEY) {
       throw Napi::Error::New(env,
-          "rotateKey: publicKeyHex must be even-length hex, at most 512 bytes");
+          "rotateKey: publicKeyHex must be even-length hex, at most CRABS_MAX_PUBLIC_KEY (2048) bytes");
     }
     std::vector<uint8_t> pk_bytes;
     pk_bytes.reserve(pk_hex.size() / 2);
@@ -2490,6 +2548,108 @@ private:
     user_t* user = RequireUser(env, "getDefaultKey", user_id);
     if (user->default_key_id[0] == '\0') return Napi::String::New(env, "");
     return Napi::String::New(env, user->default_key_id);
+  }
+
+  // Register a NEW keyring key (user_key_register, v1.3 Amendment 3 §4.1;
+  // phase-3a Task 5): scheme-aware from the start — opts.scheme follows the
+  // Dispatch name-or-id convention (DEFAULT 'ecdsa-secp256k1') and
+  // opts.publicKeyHex is REQUIRED, mirroring rotateKey (the C register signs
+  // no auto-generated material). First key becomes the user's default; the
+  // exact key length is pre-gated from the registry; deeper validation (exact
+  // size per scheme, dispatch validator, bytes-in-use exclusivity) is the C
+  // surface's own. user_key_revoke / user_key_set_default stay C-only: the
+  // wire ops own their policy story.
+  Napi::Value RegisterKey(const Napi::CallbackInfo& info) {
+    static const char ctx[] = "registerKey";
+    Napi::Env env = info.Env();
+    if (info.Length() < 3 || !info[2].IsObject())
+      throw Napi::TypeError::New(env,
+          "Expected (userId, keyId, { publicKeyHex, scheme?, label? })");
+    std::string user_id = require_js_string(info[0], ctx, "userId");
+    std::string key_id = require_js_string(info[1], ctx, "keyId");
+    Napi::Object opts = info[2].As<Napi::Object>();
+    if (!opts.Has("publicKeyHex") || !opts.Get("publicKeyHex").IsString() ||
+        opts.Get("publicKeyHex").As<Napi::String>().Utf8Value().empty()) {
+      throw Napi::TypeError::New(env,
+          "registerKey: opts.publicKeyHex is required (the C register signs no auto-generated material)");
+    }
+    std::string pk_hex = opts.Get("publicKeyHex").As<Napi::String>().Utf8Value();
+    uint32_t scheme_id = ECDSA_SECP256K1;
+    if (opts.Has("scheme") && !opts.Get("scheme").IsUndefined()) {
+      scheme_id = _node_resolve_scheme_id(env, opts.Get("scheme"), ctx);
+    }
+    uint32_t pk_bytes = crypto_dispatch_public_key_size(
+        static_cast<signature_scheme_e>(scheme_id));
+    if (pk_bytes == 0)
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+    if (pk_bytes > CRABS_MAX_PUBLIC_KEY) {
+      throw Napi::RangeError::New(env,
+          std::string(ctx) + ": the scheme key exceeds the keyring ceiling");
+    }
+    std::vector<uint8_t> pk = hex_decode_exact(pk_hex, pk_bytes);
+    if (pk.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": opts.publicKeyHex must be " +
+          std::to_string(pk_bytes * 2) + " hex characters (" +
+          std::to_string(pk_bytes) + "-byte scheme registration key)");
+    }
+    std::string label;
+    if (opts.Has("label") && opts.Get("label").IsString()) {
+      label = opts.Get("label").As<Napi::String>().Utf8Value();
+    }
+    user_t* user = RequireUser(env, ctx, user_id);
+    crabs_error_e rc = user_key_register(
+        user, key_id.c_str(), static_cast<signature_scheme_e>(scheme_id),
+        pk.data(), pk_bytes, label.empty() ? NULL : label.c_str());
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
+    return env.Undefined();
+  }
+
+  // The v20 identity readback (phase-3a Task 5): the SAME identity the v20
+  // user-slot wire form encodes (non-zero legacy [33] slot = the
+  // ECDSA_SECP256K1 identity; zeroed slot = absent on the slot wire) PLUS
+  // the keyring DEFAULT key identity ex-registered users carry. Unknown
+  // users return undefined (the getUser convention).
+  Napi::Value GetUserIdentity(const Napi::CallbackInfo& info) {
+    static const char ctx[] = "getUserIdentity";
+    Napi::Env env = info.Env();
+    std::string user_id = require_js_string(info[0], ctx, "userId");
+    user_t* user = attribute_machine_find_user(am_, user_id.c_str());
+    if (!user) return env.Undefined();
+
+    bool slot_zeroed = true;
+    for (uint32_t slot_index = 0; slot_index < sizeof(user->public_key);
+         slot_index++) {
+      if (user->public_key[slot_index] != 0) { slot_zeroed = false; break; }
+    }
+    const user_key_t* default_key =
+        slot_zeroed ? user_key_find(user, user->default_key_id) : NULL;
+
+    signature_scheme_e identity_scheme =
+        !slot_zeroed ? ECDSA_SECP256K1
+                     : (default_key ? default_key->scheme : SCHEME_UNSPECIFIED);
+    const uint8_t* identity_pk = NULL;
+    uint32_t identity_pk_len = 0;
+    if (!slot_zeroed) {
+      identity_pk = user->public_key;
+      identity_pk_len = (uint32_t)sizeof(user->public_key);
+    } else if (default_key != NULL) {
+      identity_pk = default_key->public_key;
+      identity_pk_len = default_key->public_key_len;
+    }
+
+    const char* scheme_name = _node_scheme_name_by_id(identity_scheme);
+    Napi::Object obj = Napi::Object::New(env);
+    if (scheme_name != nullptr) {
+      obj.Set("scheme", Napi::String::New(env, scheme_name));
+    } else {
+      obj.Set("scheme", Napi::Number::New(env, (double)identity_scheme));
+    }
+    obj.Set("schemeId", Napi::Number::New(env, (double)identity_scheme));
+    obj.Set("publicKeyHex",
+            Napi::String::New(env, identity_pk
+                ? hex_encode(identity_pk, identity_pk_len) : ""));
+    return obj;
   }
 
   // --- Admin demotion + user suspension (parity-fill P3) ---
@@ -4866,6 +5026,105 @@ private:
       OPENSSL_cleanse(&hex[0], hex.size());
       if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, "sign");
     }
+    return info.This();
+  }
+
+  // Scheme-aware operation signing (phase-3a Task 5): the same HLC stamp +
+  // key_version stamp + canonical serialize + dispatch-sign body SignOp
+  // drives, but `scheme` names the vtable (Dispatch name-or-id convention)
+  // and `keyId` names the SIGNER'S KEYRING KEY the executing machine
+  // resolves the Mode-A/B verify against (state_machine.c routes ops
+  // carrying key_id/sig_scheme through crypto_verify_operation_auth_v2).
+  //
+  // MUST be used for any user whose identity is a keyring non-secp key: the
+  // legacy SignOp is the fixed 32-byte secp path, and the executor refuses
+  // its ops the moment the signer's keyring is non-empty (R8-C-2). After
+  // signing, sig_scheme + key_id are IN the signed canonical bytes — they
+  // cannot be changed post-signature.
+  //
+  // keyId OPTIONAL: when omitted/empty, the signer's keyring DEFAULT key id
+  // is stamped instead (ex-registered users carry "bootstrap" as their
+  // default); a signer with an empty default keeps the field unset — the
+  // same fail-closed verify shape the legacy path surfaces.
+  Napi::Value SignOpEx(const Napi::CallbackInfo& info) {
+    static const char ctx[] = "signEx";
+    Napi::Env env = info.Env();
+    if (info.Length() < 3)
+      throw Napi::TypeError::New(env,
+          "Expected (Operation, scheme, secretKeyHex[, keyId])");
+    auto* instance_data = env.GetInstanceData<NodeAddonInstanceData>();
+    Operation* op = UnwrapChecked<Operation>(env, info[0],
+                                             instance_data->operation_ctor,
+                                             "an Operation");
+    uint32_t scheme_id = _node_resolve_scheme_id(env, info[1], ctx);
+    signature_scheme_e scheme = static_cast<signature_scheme_e>(scheme_id);
+    uint32_t secret_key_size =
+        crypto_dispatch_secret_key_size(scheme);
+    uint32_t signature_size = crypto_dispatch_signature_size(scheme);
+    if (secret_key_size == 0 || signature_size == 0)
+      throw crabs_error(env, CRABS_ERR_INVALID_PARAM, ctx);
+
+    std::string secret_key_hex = require_js_string(info[2], ctx, "secretKeyHex");
+    std::vector<uint8_t> secret_key = hex_decode_exact(secret_key_hex,
+                                                       secret_key_size);
+    if (secret_key.empty()) {
+      throw Napi::TypeError::New(env,
+          std::string(ctx) + ": secretKeyHex must be " +
+          std::to_string(secret_key_size * 2) + " hex characters (" +
+          std::to_string(secret_key_size) + "-byte scheme secret key)");
+    }
+    // The hex source of the secret never outlives the frame either — the
+    // guard spans every remaining path (the serialization may throw).
+    SecretBytesGuard secret_guard{&secret_key, &secret_key_hex};
+
+    // Stamp HLC + node_id BEFORE signing so the signature covers them (the
+    // SignOp convention).
+    if (am_->base_state.hlc_state_initialized) {
+      op->raw()->ordering_system = CRABS_ORDERING_HLC;
+      op->raw()->hlc = crabs_hlc_next(&am_->base_state.hlc_state);
+      strncpy(op->raw()->node_id, am_->base_state.hlc_state.last.node_id,
+              CRABS_MAX_USER_ID - 1);
+    }
+    // R7-04: ops must carry the signer's current key_version (the SignOp
+    // convention).
+    user_t* signer_user = attribute_machine_find_user(am_, op->raw()->signer_id);
+    if (signer_user != NULL) {
+      op->raw()->signer_key_version = signer_user->key_version;
+    }
+    // sig_scheme + key_id are IN the canonical signed bytes
+    // (serialization.c): stamp BEFORE serialization. An explicit keyId wins;
+    // otherwise fall back to the signer's keyring default.
+    std::string resolved_key_id =
+        info.Length() > 3 && !info[3].IsUndefined()
+            ? require_js_string(info[3], ctx, "keyId") : std::string();
+    if (resolved_key_id.empty() && signer_user != NULL &&
+        signer_user->default_key_id[0] != '\0') {
+      resolved_key_id = signer_user->default_key_id;
+    }
+    if (!resolved_key_id.empty()) {
+      strncpy(op->raw()->key_id, resolved_key_id.c_str(),
+              CRABS_MAX_KEY_ID - 1);
+      op->raw()->key_id[CRABS_MAX_KEY_ID - 1] = '\0';
+    }
+    op->raw()->sig_scheme = scheme;
+
+    serialized_buffer_t* ser = crabs_serialize_for_signing(op->raw());
+    if (!ser) throw crabs_error(env, CRABS_ERR_SERIALIZATION_ERROR, ctx);
+    std::vector<uint8_t> signature(signature_size, 0);
+    uint32_t sig_len = 0;
+    crabs_error_e rc = crypto_dispatch_sign(
+        scheme, secret_key.data(), (uint32_t)secret_key.size(),
+        ser->data, ser->len, signature.data(), signature_size, &sig_len);
+    serialized_buffer_destroy(ser);
+    if (rc == CRABS_SUCCESS && sig_len == 0) {
+      // Defensive: the dispatcher guarantees the registry-exact size — a
+      // zero length would store a null signature and fail verification.
+      rc = CRABS_ERR_CRYPTOGRAPHIC_ERROR;
+    }
+    if (rc == CRABS_SUCCESS) {
+      rc = operation_signature_set(op->raw(), signature.data(), sig_len);
+    }
+    if (rc != CRABS_SUCCESS) throw crabs_error(env, rc, ctx);
     return info.This();
   }
 
@@ -7724,10 +7983,14 @@ public:
   Dispatch(const Napi::CallbackInfo& info)
       : Napi::ObjectWrap<Dispatch>(info) {}
 
-private:
+public:
   // The scheme argument: a served scheme NAME or a raw
   // signature_scheme_e id number (0..255). Unknown names refuse with the
-  // served list named; malformed numbers refuse RangeError.
+  // served list named; malformed numbers refuse RangeError. Node's
+  // scheme-tagged user surfaces (registerUserEx / registerKey / signEx /
+  // getUserIdentity — phase-3a Task 5) resolve the SAME name-or-id through
+  // the _node_resolve_scheme_id / _node_scheme_name_by_id wrappers defined
+  // after this class (Node is declared first in this file).
   static uint32_t ResolveSchemeId(Napi::Env env, const Napi::Value& value,
                                   const char* ctx) {
     if (value.IsString()) {
@@ -7755,6 +8018,7 @@ private:
         " or a signature_scheme_e id number");
   }
 
+private:
   // The registry sizes for a scheme, refusing an unserved id (sizes come
   // back 0 from C) with the typed invalid_param shared by the wasm wrapper.
   static void RequireSizes(Napi::Env env, uint32_t scheme_id, const char* ctx,
@@ -7985,6 +8249,21 @@ private:
     return Napi::Boolean::New(env, ok);
   }
 };
+
+// The Task-5 wrappers promised by the declarations before class Node: Node's
+// scheme-tagged user surfaces resolve the same name-or-id convention
+// Dispatch.sign takes and name schemes through the same served-shape table.
+static uint32_t _node_resolve_scheme_id(Napi::Env env,
+                                        const Napi::Value& value,
+                                        const char* ctx) {
+  return Dispatch::ResolveSchemeId(env, value, ctx);
+}
+
+static const char* _node_scheme_name_by_id(signature_scheme_e scheme) {
+  const KeyEnvelope::SchemeKeyShape* scheme_shape =
+      KeyEnvelope::SchemeShapeById(scheme);
+  return scheme_shape != nullptr ? scheme_shape->name : nullptr;
+}
 
 // ============================================================
 // C change-hook trampoline

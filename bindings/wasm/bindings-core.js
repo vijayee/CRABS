@@ -882,6 +882,9 @@ const KEY_ENVELOPE_SCHEME_SHAPES = {
   'ecdsa-p384':      { id: 0x0E, skBytes: 48,   pkBytes: 49 },
   'mldsa65':         { id: 0x09, skBytes: 4032, pkBytes: 1952 },
 };
+// User keyring / identity ceiling (CRABS_MAX_PUBLIC_KEY, crypto_dispatch.h):
+// the ML-DSA-65 public key fits at 1952 and nothing may exceed 2048.
+const CRABS_MAX_PUBLIC_KEY_BYTES = 2048;
 
 // A handle over the C key_envelope_t. mintKeyEnvelope/decryptKeyEnvelope
 // (the Node surface) cover the frozen legacy v3 FLOW; this class is the
@@ -2355,6 +2358,57 @@ class Node {
     wrapRc(rc, 'registerUser');
   }
 
+  // Scheme-generic user registration (phase-3a Task 5,
+  // attribute_machine_register_user_ex): the key installs into the user's
+  // KEYRING as their bootstrap DEFAULT key (id 'bootstrap'); for
+  // 'ecdsa-secp256k1' the legacy [33] slot is ALSO filled, but an
+  // ex-registered user MUST keep signing with key_id+scheme — the legacy op
+  // path refuses once the keyring is non-empty (R8-C-2, fail-closed). Non-
+  // secp identities leave the legacy slot zero-filled: their only wire
+  // identity is the keyring.
+  //
+  // `scheme` follows the Task-1 convention: a scheme NAME ('ecdsa-secp256k1'
+  // |'ecdsa-p384'|'mldsa65') or a raw signature_scheme_e id (0..255). The
+  // exact key length is pre-gated from the registry (instructive error
+  // BEFORE staging); every deeper validation (validator presence, exact
+  // size, privileged-attribute gate, cross-identity exclusivity) is the C
+  // surface's own and surfaces typed.
+  registerUserEx(userId, publicKeyHex, scheme, initialAttrs) {
+    const label = 'registerUserEx';
+    const M = this._M;
+    const schemeId = Dispatch._resolveSchemeId(scheme, label);
+    const pkBytes = M._crabs_wasm_dispatch_public_key_size(schemeId);
+    if (pkBytes === 0) {
+      throw crabsError(0x5003, label);   // invalid_param — unserved scheme id
+    }
+    if (typeof publicKeyHex !== 'string' ||
+        !new RegExp(`^[0-9a-fA-F]{${pkBytes * 2}}$`).test(publicKeyHex)) {
+      throw new TypeError(
+          `${label}: publicKeyHex must be ${pkBytes * 2} hex characters ` +
+          `(${pkBytes}-byte scheme key)`);
+    }
+    const uidPtr = writeString(M, userId);
+    // ALL staging happens INSIDE the try (the Task-4 discipline): a throw
+    // mid-staging must still free what already staged. The pk staging is
+    // zeroized because public keys are publishable, not because they are
+    // secret — it costs nothing and matches the shared idiom.
+    let attrsPtr = 0;
+    let pkPtr = 0;
+    try {
+      attrsPtr = writeString(M, initialAttrs);
+      pkPtr = stageSecretHex(M, publicKeyHex, pkBytes, label, 'publicKeyHex');
+      const rc = M._crabs_wasm_register_user_ex(
+          this._am, uidPtr, schemeId, pkPtr, pkBytes, attrsPtr);
+      wrapRc(rc, label);
+    } finally {
+      freeAll(M, uidPtr, attrsPtr);
+      if (pkPtr) {
+        M.HEAPU8.fill(0, pkPtr, pkPtr + pkBytes);
+        M._free(pkPtr);
+      }
+    }
+  }
+
   grantRole(targetUser, role, value, signerId) {
     const M = this._M;
     const tPtr = writeString(M, targetUser);
@@ -2447,8 +2501,10 @@ class Node {
     const pkHex = (opts.publicKeyHex.length % 2 === 0 &&
                    /^[0-9a-fA-F]+$/.test(opts.publicKeyHex))
       ? opts.publicKeyHex : '';
-    if (pkHex.length === 0 || pkHex.length / 2 > 512) {  // CRABS_MAX_PUBLIC_KEY
-      throw new Error('rotateKey: publicKeyHex must be even-length hex, at most 512 bytes');
+    if (pkHex.length === 0 || pkHex.length / 2 > CRABS_MAX_PUBLIC_KEY_BYTES) {
+      throw new Error(
+          'rotateKey: publicKeyHex must be even-length hex, at most ' +
+          `${CRABS_MAX_PUBLIC_KEY_BYTES} bytes`);
     }
     const M = this._M;
     const userPtr = this._resolveUser('rotateKey', userId);
@@ -2476,9 +2532,13 @@ class Node {
     const STATUS_NAMES = ['active', 'suspended', 'revoked', 'expired'];
     const count = M._crabs_wasm_user_key_count(userPtr) | 0;
     const keys = [];
+    // CRABS_MAX_PUBLIC_KEY staging: a 512-byte window silently turned every
+    // ML-DSA-65 (1952-byte) key into an empty hex readback — the C helper
+    // refuses an over-cap buffer with 0. Staged at the registry ceiling.
     for (let index = 0; index < count; index++) {
-      const pkPtr = M._malloc(512);
-      const pkLen = M._crabs_wasm_user_key_public_key(userPtr, index, pkPtr, 512);
+      const pkPtr = M._malloc(CRABS_MAX_PUBLIC_KEY_BYTES);
+      const pkLen = M._crabs_wasm_user_key_public_key(
+          userPtr, index, pkPtr, CRABS_MAX_PUBLIC_KEY_BYTES);
       const publicKeyHex = pkLen > 0
         ? hexEncode(M.HEAPU8.subarray(pkPtr, pkPtr + pkLen), pkLen) : '';
       M._free(pkPtr);
@@ -2498,6 +2558,96 @@ class Node {
     const M = this._M;
     const userPtr = this._resolveUser('getDefaultKey', userId);
     return readString(M, M._crabs_wasm_user_default_key_id(userPtr)) || '';
+  }
+
+  // Register a NEW keyring key (user_key_register, v1.3 Amendment 3 §4.1;
+  // phase-3a Task 5): scheme-aware from the start — `opts.scheme` follows
+  // the Task-1 name-or-id convention (a KEY_ENVELOPE_SCHEME_SHAPES name or
+  // a raw signature_scheme_e id; DEFAULT 'ecdsa-secp256k1') and
+  // `opts.publicKeyHex` is REQUIRED (mirrors rotateKey: the C register signs
+  // no auto-generated material, so the caller supplies the exact bytes).
+  // First key becomes the user's default; the exact key length is pre-gated
+  // from the registry; every deeper validation (exact size, validator,
+  // bytes-in-use exclusivity) is the C surface's own.
+  registerKey(userId, keyId, opts = {}) {
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts) ||
+        typeof opts.publicKeyHex !== 'string' || opts.publicKeyHex.length === 0) {
+      throw new TypeError('registerKey: opts.publicKeyHex is required (the C register signs no auto-generated material)');
+    }
+    const label = 'registerKey';
+    const M = this._M;
+    const schemeId = Dispatch._resolveSchemeId(
+        opts.scheme === undefined ? 'ecdsa-secp256k1' : opts.scheme, label);
+    const pkBytes = M._crabs_wasm_dispatch_public_key_size(schemeId);
+    if (pkBytes === 0) {
+      throw crabsError(0x5003, label);   // invalid_param — unserved scheme id
+    }
+    if (pkBytes > CRABS_MAX_PUBLIC_KEY_BYTES) {
+      throw new RangeError(
+          `${label}: the scheme key (${pkBytes} bytes) exceeds the keyring ceiling ` +
+          `${CRABS_MAX_PUBLIC_KEY_BYTES}`);
+    }
+    if (typeof opts.publicKeyHex !== 'string' ||
+        !new RegExp(`^[0-9a-fA-F]{${pkBytes * 2}}$`).test(opts.publicKeyHex)) {
+      throw new TypeError(
+          `${label}: opts.publicKeyHex must be ${pkBytes * 2} hex characters ` +
+          `(${pkBytes}-byte scheme key)`);
+    }
+    const userPtr = this._resolveUser(label, userId);
+    // ALL staging INSIDE the try (the Task-4 discipline — same shape as
+    // registerUserEx above).
+    let kidPtr = 0;
+    let labelPtr = 0;
+    let pkPtr = 0;
+    try {
+      kidPtr = writeString(M, keyId);
+      labelPtr = opts.label ? writeString(M, opts.label) : 0;
+      pkPtr = stageSecretHex(M, opts.publicKeyHex, pkBytes, label, 'publicKeyHex');
+      const rc = M._crabs_wasm_user_key_register(
+          userPtr, kidPtr, schemeId, pkPtr, pkBytes, labelPtr);
+      wrapRc(rc, label);
+    } finally {
+      freeAll(M, kidPtr, labelPtr);
+      if (pkPtr) {
+        M.HEAPU8.fill(0, pkPtr, pkPtr + pkBytes);
+        M._free(pkPtr);
+      }
+    }
+  }
+
+  // The v20 identity readback (phase-3a Task 5): the SAME identity the v20
+  // user-slot wire form encodes (a non-zero legacy [33] slot = the
+  // ECDSA_SECP256K1 identity; a zeroed slot = absent on the slot wire) PLUS
+  // the keyring DEFAULT key identity ex-registered users carry (their slot
+  // stays zero-filled by design — the identity lives only in the keyring).
+  // Resolution (mirrors crabs_wasm_user_identity_scheme):
+  //   non-zero legacy slot → scheme 'ecdsa-secp256k1' + the 33 slot bytes;
+  //   keyring default key  → that key's scheme id + its bytes;
+  //   neither              → SCHEME_UNSPECIFIED (0) + '' (no identity now).
+  // Unknown users return undefined (the getUser convention). `scheme` is
+  // the served KEY_ENVELOPE_SCHEME_SHAPES name or the raw numeric id.
+  getUserIdentity(userId) {
+    const M = this._M;
+    const uidPtr = writeString(M, userId);
+    const userPtr = M._crabs_wasm_find_user(this._am, uidPtr);
+    if (uidPtr) M._free(uidPtr);
+    if (!userPtr) return undefined;
+
+    const schemeId = M._crabs_wasm_user_identity_scheme(userPtr) | 0;
+    const pkPtr = M._malloc(CRABS_MAX_PUBLIC_KEY_BYTES);
+    const pkLen = M._crabs_wasm_user_identity_public_key(
+        userPtr, pkPtr, CRABS_MAX_PUBLIC_KEY_BYTES);
+    const publicKeyHex = pkLen > 0
+      ? hexEncode(M.HEAPU8.subarray(pkPtr, pkPtr + pkLen), pkLen) : '';
+    M._free(pkPtr);
+
+    const namedScheme = Object.keys(KEY_ENVELOPE_SCHEME_SHAPES)
+        .find(name => KEY_ENVELOPE_SCHEME_SHAPES[name].id === schemeId);
+    return {
+      scheme: namedScheme !== undefined ? namedScheme : schemeId,
+      schemeId,
+      publicKeyHex,
+    };
   }
 
   // --- Admin demotion + user suspension (parity-fill P3) ---
@@ -3610,6 +3760,58 @@ class Node {
       // memory (the heap never shrinks and dlmalloc recycles chunks
       // verbatim) — zeroize on the success path AND every error path.
       wipeFree(M, privPtr, 32);
+    }
+  }
+
+  // Scheme-aware operation signing (phase-3a Task 5): the same stamp +
+  // serialize + dispatch-sign seam the legacy sign(op, key) drives, but
+  // `opts.scheme` names the vtable (Task-1 name-or-id convention: a scheme
+  // NAME or a raw signature_scheme_e id) and `opts.keyId` names the SIGNER'S
+  // KEYRING KEY the executing machine resolves the Mode-A/B verify against.
+  // opts.secretKeyHex (REQUIRED) must be the EXACT registry secret size for
+  // the scheme — staged inside the try and zeroized on every path (the sign
+  // discipline above). opts.keyId OPTIONAL: when omitted, the C seam stamps
+  // the signer's keyring DEFAULT key (ex-registered users carry the
+  // 'bootstrap' identity), and a signer with an empty default leaves the
+  // field unset — the same fail-closed verify shape the legacy path surfaces.
+  //
+  // MUST be called for any user whose identity is a keyring non-secp key:
+  // the legacy sign(op, key) stays the fixed 32-byte secp path and the
+  // executor refuses its ops the moment the signer's keyring is non-empty
+  // (R8-C-2). After signing, ops carry sig_scheme + key_id IN the signed
+  // canonical bytes — execute()'s Mode-A verify resolves them through the
+  // keyring (state_machine.c → crypto_verify_operation_auth_v2).
+  signEx(op, opts = {}) {
+    if (!op || !op._ptr || op._M !== this._M) {
+      throw new TypeError('signEx: expected an Operation from this module');
+    }
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts) ||
+        typeof opts.secretKeyHex !== 'string' || opts.secretKeyHex.length === 0) {
+      throw new TypeError('signEx: opts.secretKeyHex is required (the C seam signs with the caller\'s key material only)');
+    }
+    if (opts.keyId !== undefined && opts.keyId !== null &&
+        typeof opts.keyId !== 'string') {
+      throw new TypeError('signEx: opts.keyId must be a string key id when given');
+    }
+    const label = 'signEx';
+    const M = this._M;
+    const schemeId = Dispatch._resolveSchemeId(opts.scheme, label);
+    const skBytes = M._crabs_wasm_dispatch_secret_key_size(schemeId);
+    if (skBytes === 0) {
+      throw crabsError(0x5003, label);   // invalid_param — unserved scheme id
+    }
+    const keyId = typeof opts.keyId === 'string' ? opts.keyId : '';
+    // ALL staging inside the try: an OOM throw must still zeroize the secret.
+    let secretKey = 0;
+    try {
+      secretKey = stageSecretHex(M, opts.secretKeyHex, skBytes,
+                                 label, 'opts.secretKeyHex');
+      const rc = M._crabs_wasm_sign_operation_ex(
+          this._am, op._ptr, schemeId, keyId, secretKey, skBytes);
+      wrapRc(rc, label);
+    } finally {
+      if (secretKey) M.HEAPU8.fill(0, secretKey, secretKey + skBytes);
+      freeAll(M, secretKey);
     }
   }
 
