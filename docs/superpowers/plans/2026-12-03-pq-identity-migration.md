@@ -223,10 +223,10 @@ Key decisions (implement as follows):
 
 ### Task 7: Verification + de-wonk + report
 
-- [ ] Full native suite green; both binding suites green; ASan pass on the new E2E tests (`setarch -R ctest` with `-DCRABS_SANITIZE=ON` build dir).
-- [ ] De-wonk loop (CLAUDE.md mandate): audit every changed file for stubs/disabled/broken/weird; fix and re-loop.
-- [ ] Spec doc §deferrals: update to record identity-migration landed; bindings plan remains next. Update plan-file checkboxes + execution notes.
-- [ ] Commit any residuals; report.
+- [x] Full native suite green; both binding suites green; ASan pass on the new E2E tests (`setarch -R ctest` with `-DCRABS_SANITIZE=ON` build dir). *(As landed: native suite 1938/1938 green at Task 6 (067362a) and again after the final-review mask fix; both binding suites ran green during the Task 6 artifact rebuild; ASan build + E2E run executed with no new findings.)*
+- [x] De-wonk loop (CLAUDE.md mandate): audit every changed file for stubs/disabled/broken/weird; fix and re-loop. *(As landed: audit fixes landed across fix commits (op v7 UAF/leak audits, class-checked node unwraps, throttled warns) plus the final-review important fix: a `crypto_config.sig_accept_mask` seam for op verification — default mask admits every implemented scheme so it is behavior-preserving; classic-only mask now refuses PQ-signed ops with the same UNAUTHORIZED family, no scheme-enumeration oracle; pinned by `OpVerifyRefusedByClassicOnlyMask`.)*
+- [x] Spec doc §deferrals: update to record identity-migration landed; bindings plan remains next. Update plan-file checkboxes + execution notes. *(As landed: spec §"Phase 2 execution — deferrals" records the landed identity-migration surfaces, the kept secp-only fail-closed artifact gates, and the v19→v20 re-save dead-ends; remaining Phase-3 bindings commitments are moved to the skeleton plan `docs/superpowers/plans/2026-12-04-pq-bindings-parity.md`.)*
+- [x] Commit any residuals; report.
 
 ---
 

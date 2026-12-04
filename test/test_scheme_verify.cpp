@@ -436,6 +436,10 @@ TEST(TestSchemeVerify, StateMachineDispatchesV2ForSchemeOps) {
   state->config.max_lock_duration_ms = CRABS_DEFAULT_LOCK_MS;
   state->config.max_lock_extensions = CRABS_MAX_LOCK_EXTENDS;
   state->config.allow_force_unlock = true;
+  // Hand-built states get a zeroed crypto_config; the default config seeds
+  // what state_create would (sig_accept_mask admitting every implemented
+  // scheme) — op authorization honors the mask (refuses nothing here).
+  state->crypto_config = crypto_config_default();
 
   uint8_t admin_pk[33] = {0x02};
   memset(admin_pk + 1, 0xAA, 32);

@@ -61,6 +61,11 @@ typedef struct crypto_config_t {
   // field with the installed identity's scheme (P2 Task 5 constraint on
   // state_t.crypto_config, see data_model.h).
   signature_scheme_e   sig_write_scheme;
+  // READ-side seam: the sig accept mask is honored by EVERY seam that
+  // verifies a signature as a read — key-envelope verify_ex (v3/v4 modes),
+  // op authorization (state-machine steps 3 + evidence verification, which
+  // refuse a refused scheme with the same UNAUTHORIZED family a bad
+  // signature produces so the refusal carries no scheme-enumeration oracle).
   uint32_t             sig_accept_mask;
 } crypto_config_t;
 

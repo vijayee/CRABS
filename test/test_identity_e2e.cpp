@@ -429,3 +429,56 @@ TEST(TestIdentityDispatch, DispatchEcdsaMatchesLegacyEcdsaSign) {
 
   crypto_ecdsa_keypair_destroy(keypair);
 }
+
+// Final review (P2 Task 7): op verification must honor
+// crypto_config.sig_accept_mask the same way the key-envelope verify seam
+// does — the mask's READ contract ("accept masks pick what READS are
+// permitted to process") covers op authorization. With the shipped DEFAULT
+// mask every implemented scheme is admitted, so this seam is
+// behavior-preserving; a narrowed (classic-only) mask must stop a
+// ML-DSA-signed op from being processed even though the signing identity
+// itself is healthy. The refusal lands in the same UNAUTHORIZED family a
+// bad signature produces (the op-auth path collapses every authorization
+// refusal into one code — mask refusal gains no scheme-enumeration oracle).
+TEST_F(TestIdentityE2E, OpVerifyRefusedByClassicOnlyMask) {
+  ASSERT_TRUE(_identity_machine_create(DILITHIUM_3, "admin", &machine_env));
+  state_t* state = &machine_env.machine->base_state;
+  state_machine_seed_admin_builtin_policies(state);
+
+  // Baseline: under the default mask (admits every implemented scheme) the
+  // ML-DSA-signed op authorizes and executes.
+  operation_t* accepted = _add_policy_op(state, "mask_accept_policy");
+  ASSERT_NE(accepted, nullptr);
+  ASSERT_EQ(_identity_sign_and_set(machine_env.machine, accepted),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(state, accepted), CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(state, "mask_accept_policy"), nullptr);
+  operation_destroy(accepted);
+
+  // Narrow the read policy to classic-only. The identity can still SIGN
+  // (write-side sig_write_scheme is the identity's scheme); the machine must
+  // refuse to PROCESS the read.
+  crypto_config_t classic_only = crypto_config_classic_only();
+  state_set_crypto_config(state, &classic_only);
+  EXPECT_EQ(state_get_crypto_config(state)->sig_accept_mask,
+            crypto_config_classic_only().sig_accept_mask);
+
+  operation_t* refused = _add_policy_op(state, "mask_refuse_policy");
+  ASSERT_NE(refused, nullptr);
+  ASSERT_EQ(_identity_sign_and_set(machine_env.machine, refused),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(state, refused), CRABS_ERR_UNAUTHORIZED);
+  EXPECT_EQ(state_find_policy(state, "mask_refuse_policy"), nullptr);
+  operation_destroy(refused);
+
+  // Restoring the default mask re-admits the same scheme.
+  crypto_config_t restored = crypto_config_default();
+  state_set_crypto_config(state, &restored);
+  operation_t* admitted_again = _add_policy_op(state, "mask_restore_policy");
+  ASSERT_NE(admitted_again, nullptr);
+  ASSERT_EQ(_identity_sign_and_set(machine_env.machine, admitted_again),
+            CRABS_SUCCESS);
+  EXPECT_EQ(state_machine_execute(state, admitted_again), CRABS_SUCCESS);
+  EXPECT_NE(state_find_policy(state, "mask_restore_policy"), nullptr);
+  operation_destroy(admitted_again);
+}

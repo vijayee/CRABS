@@ -865,6 +865,68 @@ static crabs_error_e _verify_parent_endorsements(
   return CRABS_SUCCESS;
 }
 
+// crypto_config.sig_accept_mask seam for op authorization (§config READ
+// contract: accept masks pick what READS are permitted to process — op
+// verification IS a read, so a machine with a narrowed mask must refuse
+// ops whose authorization would rest on a refused scheme, not just the
+// key-envelope verify seam).
+// Seam decision: the op-auth path collapses EVERY auth failure (unknown
+// user, bad signature, bad policy, R7-14 status collapse) into a single
+// CRABS_ERR_UNAUTHORIZED precisely so callers cannot distinguish refusal
+// causes. A refused scheme therefore maps to that same code — returning a
+// distinct error (e.g. ALG_DISABLED, as the ENVELOPE DECRYPT seam does)
+// would hand callers an enumeration oracle for which schemes the machine
+// accepts, a leak the surrounding path deliberately does not make. The
+// envelope seam differs because decrypt refusal is an algorithm-selection
+// boundary, not an authorization result.
+// Scheme resolution mirrors what the verifier (crypto/_verify_user_signature)
+// would actually resolve:
+//   - explicit op->sig_scheme gates directly (the production signing path —
+//     CLI/wasm tag every op signature with the dispatcher's scheme);
+//   - UNSPECIFIED + key_id resolves the named key: Mode A via the declared
+//     signer's keyring; Mode B (anonymous trial) via every registered user —
+//     a candidate set containing ANY refused-scheme key fails closed (the
+//     op could authorize under that key; duplicate key_ids across schemes
+//     are pathological fleets, and the mask contract reads fail closed);
+//   - UNSPECIFIED + no key_id is the legacy fixed 64-byte secp256k1 trial
+//     (both the v1 verifier branch and the degenerate v2 form resolve to it).
+//   - An unresolvable key_id (no such user/key) defers to the verifier,
+//     which refuses anyway — there is no scheme left to admit.
+static crabs_error_e _op_scheme_accept_mask_check(state_t* state,
+                                                  const operation_t* op,
+                                                  verify_mode_e mode) {
+  const crypto_config_t* config = &state->crypto_config;
+  if (op->sig_scheme != SCHEME_UNSPECIFIED) {
+    return crypto_config_sig_accepts(config, op->sig_scheme)
+        ? CRABS_SUCCESS : CRABS_ERR_UNAUTHORIZED;
+  }
+  if (op->key_id[0] != '\0') {
+    if (mode == VERIFY_MODE_B) {
+      for (const user_t* user = state->attr_machine->users;
+           user != NULL; user = user->next) {
+        for (const user_key_t* key = user->keys;
+             key != NULL; key = key->next) {
+          if (strcmp(key->key_id, op->key_id) == 0 &&
+              !crypto_config_sig_accepts(config, key->scheme)) {
+            return CRABS_ERR_UNAUTHORIZED;
+          }
+        }
+      }
+      return CRABS_SUCCESS;
+    }
+    // Mode A: resolve the declared signer's keyring key.
+    user_t* signer =
+        attribute_machine_find_user(state->attr_machine, op->signer_id);
+    user_key_t* key = (signer != NULL) ? user_key_find(signer, op->key_id)
+                                       : NULL;
+    if (key == NULL) return CRABS_SUCCESS;  // verifier refuses anyway
+    return crypto_config_sig_accepts(config, key->scheme)
+        ? CRABS_SUCCESS : CRABS_ERR_UNAUTHORIZED;
+  }
+  return crypto_config_sig_accepts(config, ECDSA_SECP256K1)
+      ? CRABS_SUCCESS : CRABS_ERR_UNAUTHORIZED;
+}
+
 // Step 3 helper: Authorization (§10.3) — fail closed. Every operation
 // requires a registered policy and a valid signature.
 // Audit L-a: authorize BEFORE the protocol/lock/dedup checks (steps 4-6)
@@ -906,6 +968,14 @@ static crabs_error_e _verify_operation_authorization(state_t* state, const opera
   }
 
   verify_mode_e mode = (op->signer_id[0] != '\0') ? VERIFY_MODE_A : VERIFY_MODE_B;
+
+  // sig_accept_mask seam (see _op_scheme_accept_mask_check): refuse schemes
+  // the machine's config does not admit before any verify work runs, with
+  // the same UNAUTHORIZED family a bad signature produces — no oracle.
+  crabs_error_e mask_rc = _op_scheme_accept_mask_check(state, op, mode);
+  if (mask_rc != CRABS_SUCCESS) {
+    return mask_rc;
+  }
 
   serialized_buffer_t* ser = crabs_serialize_for_signing(op);
   if (ser == NULL) {
@@ -3710,6 +3780,14 @@ static crabs_error_e _verify_evidence_signature(state_t* state,
   // zero bytes which failed the ECDSA trial into UNAUTHORIZED; keep that code.
   if (evidence_op->signature == NULL || evidence_op->signature_len == 0) {
     return CRABS_ERR_UNAUTHORIZED;
+  }
+  // Evidence verification is a READ under the same op-auth resolution, so it
+  // honors crypto_config.sig_accept_mask identically (same seam decision:
+  // refused schemes collapse into UNAUTHORIZED — no oracle).
+  crabs_error_e mask_rc = _op_scheme_accept_mask_check(
+      state, evidence_op, VERIFY_MODE_A);
+  if (mask_rc != CRABS_SUCCESS) {
+    return mask_rc;
   }
   serialized_buffer_t* canonical = crabs_serialize_for_signing(evidence_op);
   if (canonical == NULL) return CRABS_ERR_SERIALIZATION_ERROR;
