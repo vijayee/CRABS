@@ -5694,13 +5694,14 @@ private:
       // from the payload's serial version and verifies under this machine's
       // identity scheme.
       crabs_state_signature_view_t view;
-      const uint8_t* verify_pub = state_node_public_key(&am_->base_state, nullptr);
+      uint32_t verify_pub_len = 0;
+      const uint8_t* verify_pub =
+          state_node_public_key(&am_->base_state, &verify_pub_len);
       if (verify_pub == nullptr ||
           !crabs_state_signed_trailer_view(data, len, &view) ||
           view.sig_scheme != state_node_sig_scheme(&am_->base_state) ||
           crypto_dispatch_verify((signature_scheme_e)view.sig_scheme,
-                                 verify_pub,
-                                 am_->base_state.node_identity.public_key_len,
+                                 verify_pub, verify_pub_len,
                                  data, view.payload_len, view.sig, view.sig_len)
               != CRABS_SUCCESS)
         throw Napi::Error::New(env,

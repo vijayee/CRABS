@@ -3177,14 +3177,25 @@ attribute_machine_t* crabs_wasm_deserialize_state(
     // key lengths through state_set_node_key_ex (deep copies of the borrowed
     // previous-machine buffers).
     if (previous->base_state.node_key_valid) {
-      state_set_node_key_ex(&restored_machine->base_state,
-                            (signature_scheme_e)state_node_sig_scheme(
-                                &previous->base_state),
-                            state_node_private_key(&previous->base_state,
-                                                   NULL),
-                            previous->base_state.node_identity.private_key_len,
-                            state_node_public_key(&previous->base_state, NULL),
-                            previous->base_state.node_identity.public_key_len);
+      // Read both halves through the accessors — reaching into node_identity
+      // directly is forbidden (data_model.h). The two pointers borrow from
+      // the same identity; the NULL gate keeps a degenerate identity from
+      // reaching the setter.
+      uint32_t previous_private_key_len = 0;
+      uint32_t previous_public_key_len = 0;
+      const uint8_t* previous_private_key =
+          state_node_private_key(&previous->base_state,
+                                 &previous_private_key_len);
+      const uint8_t* previous_public_key =
+          state_node_public_key(&previous->base_state,
+                                &previous_public_key_len);
+      if (previous_private_key != NULL && previous_public_key != NULL) {
+        state_set_node_key_ex(&restored_machine->base_state,
+                              (signature_scheme_e)state_node_sig_scheme(
+                                  &previous->base_state),
+                              previous_private_key, previous_private_key_len,
+                              previous_public_key, previous_public_key_len);
+      }
     }
     // The wrapper-owned raft module migrates to the restored machine; the
     // attach call imports the restored state's runtime-only module snapshot

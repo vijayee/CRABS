@@ -5329,10 +5329,10 @@ TEST(TestSerialization, SnapshotV19FixtureStillLoads) {
                    rotated_secp_bytes, 33), 0);
   state_destroy(restored);
 
-  // The same surgery MUST NOT survive at v20 (unknown/unvalidated shape):
-  // a v19-shaped blob stamped as v20 still reads correctly actually — the
-  // v20 reader would misparse the untagged slots. Refuse loudly instead of
-  // guessing: craft that blob and expect NULL.
+  // The same surgery MUST NOT survive at v20: the v20 reader expects
+  // scheme-tagged identity slots (scheme(1) + len(4le) + key), so a v19-shaped
+  // blob re-labeled as v20 carries untagged slots it would misparse. Refuse
+  // loudly instead of guessing: craft that blob and expect NULL.
   std::vector<uint8_t> v20_mispatched(v19_bytes);
   uint32_t v20_version = 20;
   memcpy(v20_mispatched.data() + 4, &v20_version, sizeof(v20_version));
@@ -5340,6 +5340,70 @@ TEST(TestSerialization, SnapshotV19FixtureStillLoads) {
   EXPECT_EQ(crabs_deserialize_state(v20_mispatched.data(), v20_mispatched.size()),
             nullptr)
       << "untagged identity bytes re-labeled as v20 must fail closed";
+}
+
+// The v20 trailer shape scan must require BOTH the scheme byte and the
+// 4-byte registry len field at a candidate position: a shorter registered
+// scheme's candidate tag position lands inside a longer scheme's signature
+// bytes, so a payload/signature byte coincidentally equal to the shorter
+// scheme's id would split the trailer into a wrong shape if the scheme byte
+// alone were trusted.
+TEST(TestSerialization, TrailerShapeRequiresSchemeAndLenMatch) {
+  state_t* state = state_create();
+  ASSERT_NE(state, nullptr);
+
+  // A P-384 trailer: scheme(1)+len(4le)+sig(96). The secp256k1 candidate
+  // (sig 64, registered FIRST) back-computes its tag position 32 bytes into
+  // the P-384 signature.
+  uint8_t p384_private_key[CRABS_P384_SK_SIZE];
+  uint8_t p384_public_key[CRABS_P384_PK_SIZE];
+  ASSERT_EQ(crypto_p384_keypair(p384_public_key, p384_private_key),
+            CRABS_SUCCESS);
+  ASSERT_EQ(state_set_node_key_ex(state, ECDSA_P384,
+                                  p384_private_key, CRABS_P384_SK_SIZE,
+                                  p384_public_key, CRABS_P384_PK_SIZE),
+            CRABS_SUCCESS);
+  serialized_buffer_t* signed_buf = crabs_serialize_state_signed(state);
+  ASSERT_NE(signed_buf, nullptr);
+  std::vector<uint8_t> blob(signed_buf->data, signed_buf->data + signed_buf->len);
+  serialized_buffer_destroy(signed_buf);
+  OPENSSL_cleanse(p384_private_key, sizeof(p384_private_key));
+  state_destroy(state);
+
+  const size_t file_len = blob.size();
+  const uint32_t secp_sig_size = crypto_dispatch_signature_size(ECDSA_SECP256K1);
+  ASSERT_EQ(secp_sig_size, 64u);
+  const size_t p384_tag_offset = file_len - 5 - (size_t)CRABS_P384_SIG_SIZE;
+  const size_t secp_tag_offset = file_len - 5 - secp_sig_size;
+  ASSERT_GT(secp_tag_offset, p384_tag_offset + 5);
+  ASSERT_EQ(blob[p384_tag_offset], (uint8_t)ECDSA_P384);
+
+  crabs_state_signature_view_t view;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(blob.data(), file_len, &view));
+  EXPECT_EQ(view.sig_scheme, ECDSA_P384);
+  EXPECT_EQ(view.sig_len, CRABS_P384_SIG_SIZE);
+  EXPECT_EQ(view.payload_len, p384_tag_offset);
+
+  // Plant secp's scheme id at its candidate position WITH a wrong len field
+  // (63; the registry size is 64). The pair must refuse that candidate and
+  // the honest P-384 shape must still resolve.
+  blob[secp_tag_offset] = (uint8_t)ECDSA_SECP256K1;
+  blob[secp_tag_offset + 1] = 63;
+  blob[secp_tag_offset + 2] = 0;
+  blob[secp_tag_offset + 3] = 0;
+  blob[secp_tag_offset + 4] = 0;
+  ASSERT_TRUE(crabs_state_signed_trailer_view(blob.data(), file_len, &view));
+  EXPECT_EQ(view.sig_scheme, ECDSA_P384);
+  EXPECT_EQ(view.sig_len, CRABS_P384_SIG_SIZE);
+  EXPECT_EQ(view.payload_len, p384_tag_offset);
+
+  // Fail closed when NO candidate's (scheme, len) pair fits: damage the real
+  // P-384 len field too (95 vs 96) while the fake secp scheme byte still
+  // sits at its position — the view refuses instead of splitting on either.
+  std::vector<uint8_t> damaged(blob);
+  damaged[p384_tag_offset + 1] = 95;
+  EXPECT_FALSE(
+      crabs_state_signed_trailer_view(damaged.data(), file_len, &view));
 }
 
 // v20 retired-key gates: a valid secp256k1 retained entry carries its scheme
@@ -5427,8 +5491,9 @@ TEST(TestSerialization, V20IdentityRegionTruncationSweep) {
   // Sweep cuts of 1 up to the size of the whole v20 identity window
   // (pin tag+key 38 + two tagged chain entries 2*46) plus a margin: every
   // such truncation lands inside or after the identity regions and must
-  // refuse (the full-consumption gate). The checksum never travels with the
-  // blob's tail, so the loader cannot be talked into a partial parse.
+  // refuse. The SHA-256 checksum IS the blob's tail, so cuts of ≤32 bytes
+  // damage the checksum region itself and fail its verification; deeper cuts
+  // hit the full-consumption gate instead.
   const size_t max_identity_region_bytes = (size_t)(5 + 33) + 2 * (8 + 5 + 33);
   for (size_t cut = 1; cut <= max_identity_region_bytes + 4; cut++) {
     std::vector<uint8_t> truncated(good_bytes.begin(),

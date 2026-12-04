@@ -1877,16 +1877,19 @@ crabs_error_e lineage_verify_child_provenance(const state_t* parent_state,
   if (manifest_entry->key_version_at_spawn == 0 ||
       manifest_entry->key_version_at_spawn == current_key_version) {
     // Stage the heap-owned node identity into the inline scratch entry so
-    // both resolution arms share one shape.
-    if (parent_state->node_identity.public_key == NULL ||
-        parent_state->node_identity.public_key_len > CRABS_MAX_PUBLIC_KEY) {
+    // both resolution arms share one shape. Read through the accessors —
+    // reaching into node_identity directly is forbidden (data_model.h).
+    uint32_t current_public_key_len = 0;
+    const uint8_t* current_public_key =
+        state_node_public_key(parent_state, &current_public_key_len);
+    if (current_public_key == NULL ||
+        current_public_key_len > CRABS_MAX_PUBLIC_KEY) {
       return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
     }
-    current_as_entry.sig_scheme = parent_state->node_identity.sig_scheme;
-    current_as_entry.public_key_len =
-        parent_state->node_identity.public_key_len;
-    memcpy(current_as_entry.public_key, parent_state->node_identity.public_key,
-           parent_state->node_identity.public_key_len);
+    current_as_entry.sig_scheme = state_node_sig_scheme(parent_state);
+    current_as_entry.public_key_len = current_public_key_len;
+    memcpy(current_as_entry.public_key, current_public_key,
+           current_public_key_len);
     provenance_entry = &current_as_entry;
   } else {
     for (uint32_t retired_index = 0;
@@ -1902,16 +1905,17 @@ crabs_error_e lineage_verify_child_provenance(const state_t* parent_state,
     if (provenance_entry == NULL) {
       // Unknown spawn version: fall back to the CURRENT key (the pre-v19
       // behavior — an honest false negative at worst; see the block comment).
-      if (parent_state->node_identity.public_key == NULL ||
-          parent_state->node_identity.public_key_len > CRABS_MAX_PUBLIC_KEY) {
+      uint32_t current_public_key_len = 0;
+      const uint8_t* current_public_key =
+          state_node_public_key(parent_state, &current_public_key_len);
+      if (current_public_key == NULL ||
+          current_public_key_len > CRABS_MAX_PUBLIC_KEY) {
         return CRABS_ERR_CRYPTOGRAPHIC_ERROR;
       }
-      current_as_entry.sig_scheme = parent_state->node_identity.sig_scheme;
-      current_as_entry.public_key_len =
-          parent_state->node_identity.public_key_len;
-      memcpy(current_as_entry.public_key,
-             parent_state->node_identity.public_key,
-             parent_state->node_identity.public_key_len);
+      current_as_entry.sig_scheme = state_node_sig_scheme(parent_state);
+      current_as_entry.public_key_len = current_public_key_len;
+      memcpy(current_as_entry.public_key, current_public_key,
+             current_public_key_len);
       provenance_entry = &current_as_entry;
     }
   }

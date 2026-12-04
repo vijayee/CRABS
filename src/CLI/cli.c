@@ -944,6 +944,18 @@ cli_result_e cli_cmd_machine_migrate(cli_node_t* node) {
             "ERROR: state has no live node key to register the admin under\n");
     return CLI_ERR_EXEC;
   }
+  // Snapshot v20: the node identity is scheme-generic, but the bootstrap
+  // re-enrollment slot below is register_user's fixed 33-byte secp256k1 form
+  // — feeding a longer (P-384/PQ) identity into it would truncate the key.
+  // Fail closed until scheme-aware user identity (P2 Task 4) widens the
+  // registration surface.
+  if (!state_node_key_is_scheme(&am->base_state, ECDSA_SECP256K1)) {
+    fprintf(stderr,
+            "ERROR: migration re-enrollment needs an ECDSA_SECP256K1 node "
+            "identity; this state's node key uses a different scheme so the "
+            "fixed admin registration slot cannot carry it\n");
+    return CLI_ERR_EXEC;
+  }
 
   crabs_error_e err = attribute_machine_register_user(
       am, admin_id, state_node_public_key(&am->base_state, NULL), "");

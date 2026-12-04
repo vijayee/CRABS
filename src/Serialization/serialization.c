@@ -3623,9 +3623,13 @@ serialized_buffer_t* crabs_serialize_state_sealed_signed(
 
 // Trailer shape resolution for one known scheme: the sig_len is registry-
 // determined, so the scheme byte's position is computable (the sig bytes are
-// last, the scheme(1)+len(4le) tag sits directly before them). The byte at
-// that position must BE the scheme id. A payload must carry at least its
-// magic + version header past the trailer.
+// last, the scheme(1)+len(4le) tag sits directly before them). Both the byte
+// at that position AND the 4-byte len field must match — the scheme byte
+// alone is a 1-in-256 coincidence, and a shorter registered scheme's
+// candidate position can land inside a longer scheme's signature bytes, where
+// a payload byte equal to the shorter scheme's id would otherwise split the
+// trailer into a wrong shape. A payload must carry at least its magic +
+// version header past the trailer.
 static bool _state_trailer_shape_for_scheme(
     const uint8_t* data, size_t file_len, uint8_t sig_scheme, uint32_t sig_size,
     crabs_state_signature_view_t* view_out) {
@@ -3633,10 +3637,18 @@ static bool _state_trailer_shape_for_scheme(
       file_len < 5 + (size_t)sig_size + 8) {
     return false;
   }
-  if (data[file_len - 5 - sig_size] != sig_scheme) {
+  const size_t tag_offset = file_len - 5 - sig_size;
+  if (data[tag_offset] != sig_scheme) {
     return false;
   }
-  view_out->payload_len = file_len - 5 - sig_size;
+  const uint32_t tag_len =
+      (uint32_t)data[tag_offset + 1] | ((uint32_t)data[tag_offset + 2] << 8) |
+      ((uint32_t)data[tag_offset + 3] << 16) |
+      ((uint32_t)data[tag_offset + 4] << 24);
+  if (tag_len != sig_size) {
+    return false;
+  }
+  view_out->payload_len = tag_offset;
   view_out->sig_scheme = sig_scheme;
   view_out->sig = data + file_len - sig_size;
   view_out->sig_len = sig_size;
@@ -3649,7 +3661,8 @@ static bool _state_trailer_shape_for_scheme(
 // the fixed CRABS_SIG_SIZE ECDSA slot. The reader peeks the version field at
 // bytes 4..8 (magic precedes it). The v20 sig length is registry-determined
 // (not a back-offset field — the sig bytes are last), so the shape resolves
-// over the seeded scheme candidates and exactly one can match an honest blob.
+// over the seeded scheme candidates — each must match BOTH its scheme byte and
+// its registry-exact len field — and exactly one can match an honest blob.
 // Returns false when the blob is too short for even a header + trailer or no
 // candidate's shape fits — an unsigned blob reports that shape, never a
 // fabricated view.
